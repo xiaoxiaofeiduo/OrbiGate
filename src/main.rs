@@ -1,3 +1,4 @@
+mod admin_ui;
 mod config;
 mod management;
 mod store;

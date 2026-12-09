@@ -7,6 +7,7 @@ WORKDIR /src
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY migrations ./migrations
 COPY src ./src
+COPY assets/orbigate-logo.png ./assets/orbigate-logo.png
 RUN cargo build --locked --release --bin orbigate
 
 FROM debian:bookworm-slim

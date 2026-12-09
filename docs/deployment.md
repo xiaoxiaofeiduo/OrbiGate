@@ -19,6 +19,8 @@ curl --fail http://127.0.0.1:9090/metrics
 
 网关、管理 API 和指标的宿主机端口仅监听回环地址。PostgreSQL 通过 Compose 内网访问。默认配置连接 DeepSeek 的 Chat Completions、Responses 和 Anthropic Messages 接口。自定义配置可通过 `ORBIGATE_CONFIG_FILE` 挂载。
 
+在宿主机打开 [运维台](http://127.0.0.1:9091/admin/)，用管理密钥连接，可操作配置版本、查询请求和用量费用。
+
 PostgreSQL 数据保存在 `database` 卷。需要记录四段 HTTP 报文时，在自定义配置中设置 `observability.archive_dir = "/var/lib/orbigate"`，容器会使用 `archive` 卷暂存报文，并将完成的归档写入数据库。重启后需继续提供现有配置版本引用的密钥。保留命名卷，并保管好初始化时生成的数据库密码。
 
 ## 版本迁移与升级

@@ -163,6 +163,7 @@ Authenticate management requests with `Authorization: Bearer <management-key>` o
 | Method | Path | Result |
 |---|---|---|
 | GET | `/v1/admin/config` | Active revision and configuration |
+| POST | `/v1/admin/config/validate` | Validate the proposed configuration and expected revision without applying it |
 | PUT | `/v1/admin/config` | Validate and apply a complete configuration using `expected_revision` and `config` fields |
 | GET | `/v1/admin/config/revisions` | Latest 50 revisions with timestamps and source |
 | GET | `/v1/admin/config/revisions/{revision}` | Historical configuration |
@@ -172,6 +173,14 @@ Authenticate management requests with `Authorization: Bearer <management-key>` o
 | GET | `/v1/admin/logs/{request_id}/bodies/{leg}` | Raw bytes for a leg named in the manifest, with the `.body` suffix removed |
 
 To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests immediately. In-flight requests keep their prior routing snapshot. The update rebuilds per-client limits and upstream health counters. Run one management-enabled gateway per configuration database.
+
+### Operations console
+
+Open `http://127.0.0.1:9091/admin/` on the default management listener and enter the management key. The page keeps the key in memory for the current session. The API and report bodies require the key.
+
+- **Configuration and revisions** — Compare the draft or a historical revision with the active configuration. Edit model prices or the full JSON draft, validate it, then publish. To restore a historical configuration, load it into the draft, validate, and publish it as a new revision.
+- **Request investigation** — Open a recent log or enter an `x-request-id`. Review upstream attempts and preview the first 64 KiB of an archived body. The per-leg API serves the full body.
+- **Usage and cost** — Query token categories, costs, and unpriced requests by tenant and calendar period.
 
 The startup TOML's client and upstream credential references define which environment variables the management API may use. Add pre-provisioned references via `management.client_key_envs` and `management.upstream_key_envs` if they are needed after startup. PostgreSQL stores the references and configuration revisions. The gateway resolves their values from the environment when it validates a revision.
 

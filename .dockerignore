@@ -7,3 +7,5 @@
 !migrations/**
 !src/
 !src/**
+!assets/
+!assets/orbigate-logo.png

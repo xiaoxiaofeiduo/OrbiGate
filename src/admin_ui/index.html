@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OrbiGate 运维台</title>
+  <link rel="icon" href="/admin/logo.png" type="image/png">
+  <link rel="stylesheet" href="/admin/ui.css">
+  <script defer src="/admin/ui.js"></script>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand"><img src="/admin/logo.png" alt=""><div><strong>OrbiGate</strong><span>运维台</span></div></div>
+    <nav id="navigation" aria-label="运维功能" hidden>
+      <button type="button" data-panel="config" aria-current="page">配置与版本</button>
+      <button type="button" data-panel="requests">请求排查</button>
+      <button type="button" data-panel="usage">用量与费用</button>
+    </nav>
+    <div class="sidebar-bottom" id="session" hidden>
+      <span class="connection"><i></i> 管理会话已连接</span>
+      <button type="button" id="disconnect">退出</button>
+    </div>
+  </aside>
+
+  <main>
+    <section id="login" class="card login">
+      <h1>连接运维台</h1>
+      <p>使用此网关的管理密钥连接。</p>
+      <form id="login-form">
+        <label for="admin-key">管理密钥</label>
+        <input id="admin-key" type="password" autocomplete="off" required>
+        <button class="primary" type="submit">连接</button>
+      </form>
+      <p class="feedback" id="login-status" role="status"></p>
+    </section>
+
+    <section id="config-panel" hidden>
+      <header class="page-heading">
+        <div><h1>配置与版本</h1><p>校验草稿、比较历史版本，再发布为新版本。</p></div>
+        <div class="actions"><span id="active-revision" class="tag"></span><button id="refresh-config" type="button">刷新版本</button></div>
+      </header>
+      <p id="config-status" class="feedback" role="status"></p>
+      <div class="config-grid">
+        <div class="card editor-card">
+          <div class="card-heading"><h2><label for="draft">配置草稿</label></h2><span class="muted">JSON</span></div>
+          <textarea id="draft" spellcheck="false" autocapitalize="off"></textarea>
+          <div class="actions editor-actions">
+            <button id="reset-draft" type="button">载入当前配置</button>
+            <button id="validate-draft" type="button">校验草稿</button>
+            <button id="publish-draft" class="primary" type="button" disabled>发布新版本</button>
+          </div>
+        </div>
+        <div class="stack">
+          <div class="card">
+            <h2>历史版本</h2>
+            <label for="history">选择要比较的版本</label>
+            <select id="history"></select>
+            <p id="history-meta" class="muted"></p>
+            <button id="restore-draft" type="button" disabled>载入历史版本到草稿</button>
+          </div>
+          <form id="price-form" class="card">
+            <h2>模型价格</h2>
+            <p class="muted">金额为每百万 token 的微货币单位。</p>
+            <label for="price-model">模型</label>
+            <select id="price-model" required></select>
+            <div class="field-grid">
+              <div><label for="price-currency">币种</label><input id="price-currency" maxlength="3" pattern="[A-Z]{3}" placeholder="CNY" required></div>
+              <div><label for="price-input">输入</label><input id="price-input" type="number" min="0" max="9007199254740991" step="1" required></div>
+              <div><label for="price-cached">缓存命中输入</label><input id="price-cached" type="number" min="0" max="9007199254740991" step="1"></div>
+              <div><label for="price-output">输出</label><input id="price-output" type="number" min="0" max="9007199254740991" step="1" required></div>
+            </div>
+            <button type="submit">写入草稿</button>
+          </form>
+        </div>
+      </div>
+      <section class="card diff-card">
+        <div class="card-heading"><h2>配置差异</h2><span id="diff-label" class="muted"></span></div>
+        <div id="diff" class="diff"></div>
+      </section>
+    </section>
+
+    <section id="requests-panel" hidden>
+      <header class="page-heading"><div><h1>请求排查</h1><p>查看请求结果、上游尝试和已归档的报文。</p></div></header>
+      <form id="request-form" class="card compact">
+        <div class="form-row"><div class="grow"><label for="request-id">请求 ID</label><input id="request-id" placeholder="输入 x-request-id" required></div><button class="primary" type="submit">查询请求</button></div>
+        <p id="request-status" class="feedback" role="status"></p>
+        <div id="request-detail" hidden>
+          <dl id="request-summary" class="summary"></dl>
+          <h3>上游尝试</h3>
+          <div id="attempts" class="table-wrap"></div>
+          <h3>报文归档</h3>
+          <p id="archive-state" class="muted"></p>
+          <div id="body-actions" class="actions"></div>
+          <pre id="body-preview" hidden></pre>
+          <details id="request-record"><summary>查看日志与归档明细</summary><pre id="request-json"></pre></details>
+        </div>
+      </form>
+      <section class="card">
+        <div class="card-heading"><h2>近期请求</h2><button id="refresh-logs" type="button">刷新</button></div>
+        <p id="logs-status" class="feedback" role="status"></p>
+        <div id="logs" class="table-wrap"></div>
+        <button id="more-logs" type="button" hidden>加载更多</button>
+      </section>
+    </section>
+
+    <section id="usage-panel" hidden>
+      <header class="page-heading"><div><h1>用量与费用</h1><p>按租户查看各模型的 token 分类和计费汇总。</p></div></header>
+      <section class="card">
+        <form id="usage-form" class="form-row">
+          <div class="grow"><label for="usage-tenant">租户</label><input id="usage-tenant" list="tenants" required><datalist id="tenants"></datalist></div>
+          <div class="grow"><label for="usage-client">客户端（可选）</label><input id="usage-client"></div>
+          <div><label for="usage-period">UTC 自然周期</label><select id="usage-period"><option value="day">日</option><option value="week">周</option><option value="month">月</option><option value="quarter">季度</option></select></div>
+          <button type="submit" class="primary">查询用量</button>
+        </form>
+        <p id="usage-status" class="feedback" role="status"></p>
+        <div id="usage-results" class="table-wrap"></div>
+      </section>
+    </section>
+  </main>
+</body>
+</html>

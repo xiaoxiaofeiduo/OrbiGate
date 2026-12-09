@@ -9,12 +9,12 @@ use axum::{
     body::Body,
     extract::{Path, Query, Request, State},
     http::{
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
-        StatusCode,
+        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
+        HeaderValue, StatusCode,
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, post},
     Json, Router,
 };
 use futures_util::{stream, StreamExt};
@@ -28,6 +28,7 @@ use tower::ServiceExt;
 use uuid::Uuid;
 
 use crate::{
+    admin_ui,
     config::{required_env, CredentialScope, ManagementConfig, RoutingConfig},
     store::{LogPage, LogQuery, Revision, Store},
     tenant_store::UsageQuery,
@@ -102,8 +103,19 @@ pub(crate) async fn start(
         observer: observer.clone(),
     });
     let gateway = Router::new().fallback(dispatch).with_state(state.clone());
-    let admin = Router::new()
+    let admin = admin_router(state).merge(admin_ui::router());
+    Ok(ManagedGateway {
+        gateway,
+        admin,
+        listen: config.listen,
+        observer,
+    })
+}
+
+fn admin_router(state: Arc<Management>) -> Router {
+    Router::new()
         .route("/v1/admin/config", get(current).put(replace))
+        .route("/v1/admin/config/validate", post(validate))
         .route("/v1/admin/config/revisions", get(history))
         .route("/v1/admin/config/revisions/{revision}", get(revision))
         .route("/v1/admin/logs", get(logs))
@@ -113,13 +125,7 @@ pub(crate) async fn start(
         .route("/v1/admin/logs/{request_id}/exchange", get(exchange))
         .route("/v1/admin/logs/{request_id}/bodies/{leg}", get(body))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
-        .with_state(state);
-    Ok(ManagedGateway {
-        gateway,
-        admin,
-        listen: config.listen,
-        observer,
-    })
+        .with_state(state)
 }
 
 fn build(
@@ -158,7 +164,7 @@ async fn authorize(State(state): State<Arc<Management>>, request: Request, next:
             let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
             bool::from(digest.ct_eq(&state.admin_digest))
         });
-    if valid {
+    let mut response = if valid {
         next.run(request).await
     } else {
         (
@@ -170,7 +176,11 @@ async fn authorize(State(state): State<Arc<Management>>, request: Request, next:
             ),
         )
             .into_response()
-    }
+    };
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
 }
 
 type AdminResult<T> = Result<T, AdminError>;
@@ -221,6 +231,28 @@ struct Update {
     config: RoutingConfig,
 }
 
+fn validate_update(state: &Management, update: &Update, current: i64) -> AdminResult<Router> {
+    if update.expected_revision != current {
+        return Err(AdminError::Conflict(current));
+    }
+    build(
+        &update.config,
+        &state.credentials,
+        state.observer.clone(),
+        &state.store,
+    )
+    .map_err(|error| AdminError::BadRequest(error.to_string()))
+}
+
+async fn validate(
+    State(state): State<Arc<Management>>,
+    Json(update): Json<Update>,
+) -> AdminResult<Json<Value>> {
+    let current = state.active.read().unwrap().0.metadata.revision;
+    drop(validate_update(&state, &update, current)?);
+    Ok(Json(json!({"valid": true, "revision": current})))
+}
+
 async fn replace(
     State(state): State<Arc<Management>>,
     Json(update): Json<Update>,
@@ -229,16 +261,7 @@ async fn replace(
     tokio::spawn(async move {
         let _update = state.updates.lock().await;
         let current = state.active.read().unwrap().0.metadata.revision;
-        if update.expected_revision != current {
-            return Err(AdminError::Conflict(current));
-        }
-        let router = build(
-            &update.config,
-            &state.credentials,
-            state.observer.clone(),
-            &state.store,
-        )
-        .map_err(|error| AdminError::BadRequest(error.to_string()))?;
+        let router = validate_update(&state, &update, current)?;
         let Some(revision) = state
             .store
             .replace(current, "management", &update.config)
@@ -431,4 +454,63 @@ async fn body(
         Body::from_stream(chunks),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{body::to_bytes, http::Method};
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_admin_dry_run_does_not_publish_and_history_can_be_reapplied() {
+        crate::store::tests::with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let first = RoutingConfig::default();
+            store.replace(0, "bootstrap", &first).await.unwrap().unwrap();
+            let second: RoutingConfig = serde_json::from_value(json!({
+                "resilience": {"max_attempts": 2}
+            })).unwrap();
+            let active = store.replace(1, "management", &second).await.unwrap().unwrap();
+            let key = "console-test-admin";
+            let observer = Observer::new(None).unwrap();
+            let router = admin_router(Arc::new(Management {
+                store: store.clone(),
+                active: RwLock::new((active, app())),
+                updates: Mutex::new(()),
+                credentials: ManagementConfig::default().credential_scope(&first, key).unwrap(),
+                admin_digest: Sha256::digest(key.as_bytes()).into(),
+                observer,
+            }));
+            let send = |method, path, payload: Value| {
+                let router = router.clone();
+                async move {
+                    router.oneshot(Request::builder().method(method).uri(path)
+                        .header(AUTHORIZATION, format!("Bearer {key}"))
+                        .header(CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string())).unwrap()).await.unwrap()
+                }
+            };
+            let history = send(Method::GET, "/v1/admin/config/revisions/1", Value::Null).await;
+            let history: Value = serde_json::from_slice(&to_bytes(history.into_body(), 64 * 1024).await.unwrap()).unwrap();
+            let restore = json!({"expected_revision": 2, "config": history["config"]});
+            let validation = send(Method::POST, "/v1/admin/config/validate", restore.clone()).await;
+            assert_eq!(validation.status(), StatusCode::OK);
+            assert_eq!(store.history().await.unwrap().len(), 2);
+            let stale = send(Method::POST, "/v1/admin/config/validate",
+                json!({"expected_revision":1, "config":history["config"]})).await;
+            assert_eq!(stale.status(), StatusCode::CONFLICT);
+            let invalid = send(Method::POST, "/v1/admin/config/validate", json!({
+                "expected_revision":2,
+                "config":{"upstream":{"base_url":"file:///tmp/model","model":"test","timeout_secs":1}}
+            })).await;
+            assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(store.history().await.unwrap().len(), 2);
+            let published = send(Method::PUT, "/v1/admin/config", restore).await;
+            assert_eq!(published.status(), StatusCode::OK);
+            let current = store.latest().await.unwrap().unwrap();
+            assert_eq!(current.metadata.revision, 3);
+            assert_eq!(serde_json::to_value(current.config).unwrap(), history["config"]);
+        }).await;
+    }
 }

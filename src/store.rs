@@ -389,7 +389,7 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::future::Future;
 
     use super::*;
@@ -398,7 +398,7 @@ mod tests {
 
     use crate::tenant_store::UsageQuery;
 
-    async fn with_test_schema<F>(test: impl FnOnce(url::Url) -> F)
+    pub(crate) async fn with_test_schema<F>(test: impl FnOnce(url::Url) -> F)
     where
         F: Future<Output = ()> + Send + 'static,
     {
