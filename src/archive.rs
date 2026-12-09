@@ -18,6 +18,8 @@ use serde_json::Value;
 use tokio::sync::{mpsc::Sender, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
+use crate::observe::PersistenceMetrics;
+
 pub struct ArchiveConfig {
     pub directory: PathBuf,
     pub retention: Duration,
@@ -80,7 +82,7 @@ impl Archive {
     pub(crate) fn open(
         mut config: ArchiveConfig,
         outcomes: IntCounterVec,
-        exchange_sink: Option<Sender<ArchivedExchange>>,
+        exchange_sink: Option<(Sender<ArchivedExchange>, PersistenceMetrics)>,
     ) -> io::Result<Self> {
         config.directory.push("orbigate-http");
         private_dir(&config.directory)?;
@@ -143,7 +145,7 @@ fn run(
     rx: mpsc::Receiver<Work>,
     config: ArchiveConfig,
     outcomes: IntCounterVec,
-    exchange_sink: Option<Sender<ArchivedExchange>>,
+    exchange_sink: Option<(Sender<ArchivedExchange>, PersistenceMetrics)>,
 ) {
     let mut open = HashMap::<Uuid, HashMap<Leg, File>>::new();
     let mut used = scan(&config, &open);
@@ -198,14 +200,12 @@ fn run(
                     private_file(&tmp)?.write_all(&data)?;
                     fs::rename(tmp, dir.join("exchange.json"))
                 })();
-                if let Some(sink) = exchange_sink.as_ref().filter(|_| result.is_ok()) {
-                    if sink
-                        .try_send(ArchivedExchange {
-                            request_id: capture.id.to_string(),
-                            directory: dir,
-                        })
-                        .is_err()
-                    {
+                if let Some((sink, metrics)) = exchange_sink.as_ref().filter(|_| result.is_ok()) {
+                    if let Err(error) = sink.try_send(ArchivedExchange {
+                        request_id: capture.id.to_string(),
+                        directory: dir,
+                    }) {
+                        metrics.dropped("exchange", error);
                         tracing::warn!(request_id = %capture.id, "Database archive queue unavailable; the local archive was retained");
                     }
                 }

@@ -17,12 +17,12 @@ use futures_util::stream;
 use http_body::Body as _;
 use http_body_util::{BodyExt, StreamBody};
 use prometheus::{
-    core::Collector, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry,
-    TextEncoder,
+    core::Collector, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, IntGaugeVec,
+    Opts, Registry, TextEncoder,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::mpsc::Sender;
+use tokio::sync::mpsc::{error::TrySendError, Sender};
 use uuid::Uuid;
 
 pub use crate::archive::{ArchiveConfig, ArchivedExchange};
@@ -39,6 +39,25 @@ pub struct PersistenceSinks {
     pub exchanges: Sender<ArchivedExchange>,
 }
 
+#[derive(Clone)]
+pub struct PersistenceMetrics(IntCounterVec);
+
+impl PersistenceMetrics {
+    pub fn record(&self, queue: &'static str, outcome: &'static str) {
+        self.0.with_label_values(&[queue, outcome]).inc();
+    }
+
+    pub(crate) fn dropped<T>(&self, queue: &'static str, error: TrySendError<T>) {
+        self.record(
+            queue,
+            match error {
+                TrySendError::Full(_) => "queue_full",
+                TrySendError::Closed(_) => "queue_closed",
+            },
+        );
+    }
+}
+
 struct Metrics {
     registry: Registry,
     requests: IntCounterVec,
@@ -53,7 +72,9 @@ struct Metrics {
     archive_outcomes: IntCounterVec,
     archive: Option<Archive>,
     archive_enabled: bool,
-    log_sink: Option<Sender<Value>>,
+    persistence: Option<PersistenceSinks>,
+    persistence_outcomes: PersistenceMetrics,
+    persistence_queue_depth: IntGaugeVec,
 }
 
 impl Observer {
@@ -148,11 +169,37 @@ impl Observer {
                 &["state"],
             )?,
         )?;
+        let persistence_outcomes = PersistenceMetrics(registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_persistence_records_total",
+                    "PostgreSQL persistence outcomes by queue",
+                ),
+                &["queue", "outcome"],
+            )?,
+        )?);
+        let persistence_queue_depth = registered(
+            &registry,
+            IntGaugeVec::new(
+                Opts::new(
+                    "orbigate_persistence_queue_depth",
+                    "Records waiting for a PostgreSQL writer",
+                ),
+                &["queue"],
+            )?,
+        )?;
+        if persistence.is_some() {
+            for queue in ["log", "exchange"] {
+                for outcome in ["written", "write_failed", "queue_full", "queue_closed"] {
+                    persistence_outcomes.0.with_label_values(&[queue, outcome]);
+                }
+            }
+        }
         let archive_enabled = archive.is_some();
-        let (log_sink, exchange_sink) = match persistence {
-            Some(sinks) => (Some(sinks.logs), Some(sinks.exchanges)),
-            None => (None, None),
-        };
+        let exchange_sink = persistence
+            .as_ref()
+            .map(|sinks| (sinks.exchanges.clone(), persistence_outcomes.clone()));
         let archive = archive.and_then(|config| {
             match Archive::open(config, archive_outcomes.clone(), exchange_sink) {
                 Ok(archive) => Some(archive),
@@ -176,8 +223,14 @@ impl Observer {
             archive_outcomes,
             archive,
             archive_enabled,
-            log_sink,
+            persistence,
+            persistence_outcomes,
+            persistence_queue_depth,
         })))
+    }
+
+    pub fn persistence_metrics(&self) -> PersistenceMetrics {
+        self.0.persistence_outcomes.clone()
     }
 
     pub fn metrics_router(&self) -> Router {
@@ -213,6 +266,15 @@ fn histogram(
 }
 
 async fn metrics(State(observer): State<Observer>) -> Response {
+    if let Some(sinks) = &observer.0.persistence {
+        let depth = &observer.0.persistence_queue_depth;
+        depth
+            .with_label_values(&["log"])
+            .set((sinks.logs.max_capacity() - sinks.logs.capacity()) as i64);
+        depth
+            .with_label_values(&["exchange"])
+            .set((sinks.exchanges.max_capacity() - sinks.exchanges.capacity()) as i64);
+    }
     let encoder = TextEncoder::new();
     match encoder.encode_to_string(&observer.0.registry.gather()) {
         Ok(body) => ([(CONTENT_TYPE, encoder.format_type())], body).into_response(),
@@ -645,7 +707,7 @@ impl Exchange {
         if let Some(attempt) = data.attempts.last_mut() {
             attempt.outcome = Some(outcome);
         }
-        if let Some(sink) = &metrics.log_sink {
+        if let Some(sinks) = &metrics.persistence {
             let record = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
                 "client": data.client, "endpoint": self.endpoint, "method": self.method, "model": data.model,
@@ -656,7 +718,8 @@ impl Exchange {
                 "usage_final": data.final_usage, "usage_event_limit": data.usage_limit,
                 "archive_state": archive_state,
             });
-            if sink.try_send(record).is_err() {
+            if let Err(error) = sinks.logs.try_send(record) {
+                metrics.persistence_outcomes.dropped("log", error);
                 tracing::warn!(request_id = %self.id, "Database request log queue unavailable");
             }
         }

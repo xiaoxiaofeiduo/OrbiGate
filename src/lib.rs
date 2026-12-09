@@ -10,7 +10,9 @@ mod upstream;
 mod usage;
 
 pub use access::{AccessControl, ClientAccess};
-pub use observe::{ArchiveConfig, ArchivedExchange, Observer, PersistenceSinks};
+pub use observe::{
+    ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
+};
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
 pub use traffic::ClientLimits;

@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     body::Body,
-    extract::{Path, Request, State},
+    extract::{Path, Query, Request, State},
     http::{
         header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
         StatusCode,
@@ -29,7 +29,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{required_env, CredentialScope, ManagementConfig, RoutingConfig},
-    store::{Revision, Store},
+    store::{LogPage, LogQuery, Revision, Store},
 };
 
 pub(crate) struct ManagedGateway {
@@ -68,7 +68,7 @@ pub(crate) async fn start(
             config.database_url_env
         )
     })?;
-    let observer = Observer::with_persistence(archive, Some(store.sinks()))?;
+    let observer = store.observer(archive)?;
 
     let active = if let Some(revision) = store.latest().await? {
         let gateway = build(&revision.config, &credentials, observer.clone())?;
@@ -91,6 +91,7 @@ pub(crate) async fn start(
         revision = active.0.metadata.revision,
         "Loaded gateway configuration from PostgreSQL"
     );
+    store.start_retention(config.log_retention_days, config.body_retention_days);
     let state = Arc::new(Management {
         store,
         active: RwLock::new(active),
@@ -264,8 +265,52 @@ async fn revision(
         .ok_or(AdminError::NotFound)
 }
 
-async fn logs(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
-    Ok(Json(json!({"logs": state.store.logs().await?})))
+async fn logs(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<LogQuery>,
+) -> AdminResult<Json<LogPage>> {
+    const MAX_UNIX_MS: i64 = 253_402_300_799_999;
+    let limit = query.limit.unwrap_or(50);
+    if !(1..=200).contains(&limit) {
+        return Err(AdminError::BadRequest(
+            "limit must be between 1 and 200".into(),
+        ));
+    }
+    if [query.from_ms, query.to_ms]
+        .into_iter()
+        .flatten()
+        .any(|ms| !(0..=MAX_UNIX_MS).contains(&ms))
+        || query
+            .from_ms
+            .zip(query.to_ms)
+            .is_some_and(|(from, to)| from >= to)
+    {
+        return Err(AdminError::BadRequest(
+            "expected valid Unix milliseconds with from_ms earlier than to_ms".into(),
+        ));
+    }
+    if query
+        .client
+        .as_ref()
+        .is_some_and(|name| name.trim().is_empty())
+    {
+        return Err(AdminError::BadRequest("client must not be blank".into()));
+    }
+    let cursor = query
+        .cursor
+        .as_deref()
+        .map(|cursor| {
+            let invalid = || AdminError::BadRequest("invalid log cursor".into());
+            let (micros, id) = cursor.split_once(':').ok_or_else(invalid)?;
+            let micros = micros
+                .parse::<i64>()
+                .ok()
+                .filter(|value| (0..=MAX_UNIX_MS * 1000 + 999).contains(value))
+                .ok_or_else(invalid)?;
+            Ok::<_, AdminError>((micros, request_id(id)?))
+        })
+        .transpose()?;
+    Ok(Json(state.store.logs(query, limit, cursor).await?))
 }
 
 fn request_id(value: &str) -> AdminResult<String> {
@@ -303,20 +348,18 @@ async fn body(
     Path((id, leg)): Path<(String, String)>,
 ) -> AdminResult<Response> {
     let id = request_id(&id)?;
-    let first = state
-        .store
-        .body_chunk(&id, &leg, 0)
+    let mut tx = state.store.body_read().await?;
+    let first = Store::body_chunk(&mut tx, &id, &leg, 0)
         .await?
         .ok_or(AdminError::NotFound)?;
     let remaining = stream::try_unfold(
-        (state.store.clone(), id, leg, 1_i64),
-        |(store, id, leg, number)| async move {
-            match store
-                .body_chunk(&id, &leg, number)
+        (tx, id, leg, 1_i64),
+        |(mut tx, id, leg, number)| async move {
+            match Store::body_chunk(&mut tx, &id, &leg, number)
                 .await
                 .map_err(io::Error::other)?
             {
-                Some(chunk) => Ok::<_, io::Error>(Some((chunk, (store, id, leg, number + 1)))),
+                Some(chunk) => Ok::<_, io::Error>(Some((chunk, (tx, id, leg, number + 1)))),
                 None => Ok(None),
             }
         },

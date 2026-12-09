@@ -145,13 +145,15 @@ Use a private archive directory per gateway process. Completed and abandoned arc
 
 ## PostgreSQL and the management API
 
-Set `ORBIGATE_DATABASE_URL` to the PostgreSQL connection URL and `ORBIGATE_ADMIN_API_KEY` to a separate management key. Enable the management listener in the startup file. The PostgreSQL role needs permission to create the initial tables and to read and insert records. Use certificate verification for remote connections, such as `sslmode=verify-full` in the connection URL.
+Set `ORBIGATE_DATABASE_URL` to the PostgreSQL connection URL and `ORBIGATE_ADMIN_API_KEY` to a separate management key. Enable the management listener in the startup file. The PostgreSQL role needs permission to apply migrations and read and insert records. Enabling retention also requires permission to update exchange manifests and delete expired records. Use certificate verification for remote connections, such as `sslmode=verify-full` in the connection URL.
 
 ```toml
 [management]
 listen = "127.0.0.1:9091"
 database_url_env = "ORBIGATE_DATABASE_URL"
 api_key_env = "ORBIGATE_ADMIN_API_KEY"
+# log_retention_days = 30
+# body_retention_days = 7
 ```
 
 On first startup, OrbiGate saves the routing, client access, traffic limits, and resilience configuration as revision 1. Later startups load the latest PostgreSQL revision. Listener addresses, logging, observability settings, and credentials stay in the startup environment or TOML. Omitting `[management]` keeps TOML-backed configuration.
@@ -164,7 +166,7 @@ Authenticate management requests with `Authorization: Bearer <management-key>` o
 | PUT | `/v1/admin/config` | Validate and apply a complete configuration using `expected_revision` and `config` fields |
 | GET | `/v1/admin/config/revisions` | Latest 50 revisions with timestamps and source |
 | GET | `/v1/admin/config/revisions/{revision}` | Historical configuration |
-| GET | `/v1/admin/logs` | Latest 50 request logs and reported token usage |
+| GET | `/v1/admin/logs` | Request logs and reported token usage, newest first with cursor pagination |
 | GET | `/v1/admin/logs/{request_id}` | One request log by request ID |
 | GET | `/v1/admin/logs/{request_id}/exchange` | Archived exchange manifest when capture was enabled |
 | GET | `/v1/admin/logs/{request_id}/bodies/{leg}` | Raw bytes for a leg named in the manifest, with the `.body` suffix removed |
@@ -173,7 +175,22 @@ To update settings, retrieve the active revision, edit its `config` object, and 
 
 The startup TOML's client and upstream credential references define which environment variables the management API may use. Add pre-provisioned references via `management.client_key_envs` and `management.upstream_key_envs` if they are needed after startup. PostgreSQL stores the references and configuration revisions. The gateway resolves their values from the environment when it validates a revision.
 
-Request completion logs, including gateway rejections and classified usage, are written asynchronously to PostgreSQL. With `archive_dir` enabled, completed local archives are also uploaded, with bodies stored in chunks and each exchange committed as a single transaction. Database queue or write failures are logged while request forwarding continues. The local archive retention settings apply to the filesystem. Manage PostgreSQL retention separately.
+### Filter and page request logs
+
+Use `GET /v1/admin/logs?client=local-client&from_ms=1796774400000&to_ms=1796860800000&limit=25`. All parameters are optional. The time bounds are Unix milliseconds applied to PostgreSQL's record time. The lower bound is inclusive and the upper bound is exclusive. `client` matches the configured client name. `limit` defaults to 50 and accepts 1 through 200.
+
+When the response includes `next_cursor`, pass it as the URL-encoded `cursor` parameter and keep the same filters and limit. The cursor uses the record timestamp and request ID, so newer arrivals do not shift the next page. Use the per-ID routes to read the log, exchange manifest, and individual bodies.
+
+### Retention and persistence health
+
+Request completion logs, including gateway rejections and classified usage, are written asynchronously to PostgreSQL. With `archive_dir` enabled, completed local archives are also uploaded, with bodies stored in chunks and each exchange committed as a single transaction.
+
+Set positive `management.log_retention_days` and `management.body_retention_days` independently. Omit either setting to keep that data indefinitely. Retention runs at startup and removes expired data in batches. Expired bodies return `404` for new downloads and the manifest reports `bodies_expired_at`. When the log retention window also expires, the manifest can be removed. The existing `observability.archive_retention_days` setting controls the local files separately.
+
+- `orbigate_persistence_queue_depth` counts records waiting for the database writer, labeled by queue (`log` or `exchange`).
+- `orbigate_persistence_records_total{queue, outcome}` counts successful writes (`written`), write failures (`write_failed`), and records rejected when the queue is full (`queue_full`) or closed (`queue_closed`).
+
+Forwarding continues during a database outage. Gateway warnings include the affected request ID. Once PostgreSQL is available, new writes resume. Failed writes require separate recovery, with exchange files available locally for the duration of the filesystem retention window.
 
 ## Verify
 

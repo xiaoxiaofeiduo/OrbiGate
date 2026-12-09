@@ -4,7 +4,7 @@ use std::{
     error::Error,
     fs,
     net::SocketAddr,
-    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -37,6 +37,8 @@ pub(crate) struct ManagementConfig {
     pub(crate) listen: SocketAddr,
     pub(crate) database_url_env: String,
     pub(crate) api_key_env: String,
+    pub(crate) log_retention_days: Option<NonZeroU16>,
+    pub(crate) body_retention_days: Option<NonZeroU16>,
     upstream_key_envs: Vec<String>,
     client_key_envs: Vec<String>,
 }
@@ -47,6 +49,8 @@ impl Default for ManagementConfig {
             listen: SocketAddr::from(([127, 0, 0, 1], 9091)),
             database_url_env: "ORBIGATE_DATABASE_URL".into(),
             api_key_env: "ORBIGATE_ADMIN_API_KEY".into(),
+            log_retention_days: None,
+            body_retention_days: None,
             upstream_key_envs: Vec::new(),
             client_key_envs: Vec::new(),
         }

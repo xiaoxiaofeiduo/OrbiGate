@@ -1,14 +1,44 @@
-use std::{io, time::Duration};
+use std::{io, num::NonZeroU16, time::Duration};
 
-use orbigate::{ArchivedExchange, PersistenceSinks};
-use serde::Serialize;
+use orbigate::{ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use sqlx::{postgres::PgPoolOptions, types::Json, PgPool};
+use sqlx::{
+    postgres::{types::PgInterval, PgPoolOptions},
+    types::Json,
+    PgPool, Postgres, Transaction,
+};
 use tokio::{fs, io::AsyncReadExt, sync::mpsc};
 
 use crate::config::RoutingConfig;
 
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+const RETENTION_BATCH: i64 = 500;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct LogQuery {
+    pub(crate) client: Option<String>,
+    pub(crate) from_ms: Option<i64>,
+    pub(crate) to_ms: Option<i64>,
+    pub(crate) limit: Option<u16>,
+    pub(crate) cursor: Option<String>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct LogPage {
+    logs: Vec<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    next_cursor: Option<String>,
+}
+
+fn epoch_interval(microseconds: i64) -> PgInterval {
+    PgInterval {
+        months: 0,
+        days: 0,
+        microseconds,
+    }
+}
 
 #[derive(Clone)]
 pub(crate) struct Store(PgPool);
@@ -107,9 +137,40 @@ impl Store {
         Ok(row.map(Revision::from))
     }
 
-    pub(crate) async fn logs(&self) -> Result<Vec<Value>, sqlx::Error> {
-        sqlx::query_scalar("SELECT record FROM orbigate_request_logs ORDER BY recorded_at DESC, request_id DESC LIMIT 50")
-            .fetch_all(&self.0).await
+    pub(crate) async fn logs(
+        &self,
+        query: LogQuery,
+        limit: u16,
+        cursor: Option<(i64, String)>,
+    ) -> Result<LogPage, sqlx::Error> {
+        let (before_time, before_id) = cursor.unzip();
+        let mut rows: Vec<(Value, i64, String)> = sqlx::query_as(
+            "SELECT record, (extract(epoch FROM recorded_at) * 1000000)::bigint, request_id
+             FROM orbigate_request_logs
+             WHERE ($1::text IS NULL OR record->>'client' = $1)
+               AND ($2::interval IS NULL OR recorded_at >= TIMESTAMPTZ 'epoch' + $2)
+               AND ($3::interval IS NULL OR recorded_at < TIMESTAMPTZ 'epoch' + $3)
+               AND ($4::interval IS NULL OR (recorded_at, request_id) < (TIMESTAMPTZ 'epoch' + $4, $5::text))
+             ORDER BY recorded_at DESC, request_id DESC LIMIT $6",
+        )
+        .bind(query.client)
+        .bind(query.from_ms.map(|ms| epoch_interval(ms * 1000)))
+        .bind(query.to_ms.map(|ms| epoch_interval(ms * 1000)))
+        .bind(before_time.map(epoch_interval))
+        .bind(before_id)
+        .bind(i64::from(limit) + 1)
+        .fetch_all(&self.0)
+        .await?;
+        let next_cursor = if rows.len() > usize::from(limit) {
+            rows.pop();
+            rows.last().map(|(_, time, id)| format!("{time}:{id}"))
+        } else {
+            None
+        };
+        Ok(LogPage {
+            logs: rows.into_iter().map(|(record, _, _)| record).collect(),
+            next_cursor,
+        })
     }
 
     pub(crate) async fn log(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
@@ -120,48 +181,170 @@ impl Store {
     }
 
     pub(crate) async fn exchange(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
-        sqlx::query_scalar("SELECT manifest FROM orbigate_http_exchanges WHERE request_id = $1")
+        sqlx::query_scalar(
+            "SELECT CASE WHEN bodies_expired_at IS NULL THEN manifest
+                         ELSE manifest || jsonb_build_object('bodies_expired_at', bodies_expired_at) END
+             FROM orbigate_http_exchanges WHERE request_id = $1",
+        )
             .bind(id)
             .fetch_optional(&self.0)
             .await
     }
 
+    pub(crate) async fn body_read(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = self.0.begin().await?;
+        // Keep all chunks of a download visible if retention runs during the response.
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
     pub(crate) async fn body_chunk(
-        &self,
+        tx: &mut Transaction<'_, Postgres>,
         id: &str,
         leg: &str,
         number: i64,
     ) -> Result<Option<Vec<u8>>, sqlx::Error> {
         sqlx::query_scalar("SELECT bytes FROM orbigate_http_bodies WHERE request_id = $1 AND leg = $2 AND chunk_number = $3")
-            .bind(id).bind(leg).bind(number).fetch_optional(&self.0).await
+            .bind(id).bind(leg).bind(number).fetch_optional(&mut **tx).await
     }
 
-    pub(crate) fn sinks(&self) -> PersistenceSinks {
-        let (logs, mut log_queue) = mpsc::channel::<Value>(1024);
+    pub(crate) fn observer(
+        &self,
+        archive: Option<ArchiveConfig>,
+    ) -> Result<Observer, prometheus::Error> {
+        let (logs, log_queue) = mpsc::channel::<Value>(1024);
+        let (exchanges, archive_queue) = mpsc::channel::<ArchivedExchange>(64);
+        let observer =
+            Observer::with_persistence(archive, Some(PersistenceSinks { logs, exchanges }))?;
+        self.start_writers(log_queue, archive_queue, observer.persistence_metrics());
+        Ok(observer)
+    }
+
+    fn start_writers(
+        &self,
+        mut log_queue: mpsc::Receiver<Value>,
+        mut archive_queue: mpsc::Receiver<ArchivedExchange>,
+        metrics: PersistenceMetrics,
+    ) {
         let store = self.clone();
+        let log_metrics = metrics.clone();
         tokio::spawn(async move {
             while let Some(record) = log_queue.recv().await {
                 let Some(id) = record["request_id"].as_str() else {
+                    log_metrics.record("log", "write_failed");
                     continue;
                 };
                 if let Err(error) = sqlx::query(
                     "INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING",
                 ).bind(id).bind(&record).execute(&store.0).await {
+                    log_metrics.record("log", "write_failed");
                     tracing::warn!(request_id = id, %error, "Failed to persist request log");
+                } else {
+                    log_metrics.record("log", "written");
                 }
             }
         });
 
-        let (exchanges, mut archive_queue) = mpsc::channel::<ArchivedExchange>(64);
         let store = self.clone();
         tokio::spawn(async move {
             while let Some(exchange) = archive_queue.recv().await {
                 if let Err(error) = store.save_exchange(&exchange).await {
+                    metrics.record("exchange", "write_failed");
                     tracing::warn!(request_id = %exchange.request_id, %error, "Failed to persist HTTP exchange; the local archive was retained");
+                } else {
+                    metrics.record("exchange", "written");
                 }
             }
         });
-        PersistenceSinks { logs, exchanges }
+    }
+
+    pub(crate) fn start_retention(
+        &self,
+        log_days: Option<NonZeroU16>,
+        body_days: Option<NonZeroU16>,
+    ) {
+        if log_days.is_none() && body_days.is_none() {
+            return;
+        }
+        let store = self.clone();
+        let log_days = log_days.map(|days| i32::from(days.get()));
+        let body_days = body_days.map(|days| i32::from(days.get()));
+        tokio::spawn(async move {
+            loop {
+                let more = match store.purge_expired(log_days, body_days).await {
+                    Ok(more) => more,
+                    Err(error) => {
+                        tracing::warn!(%error, "PostgreSQL log retention failed");
+                        false
+                    }
+                };
+                tokio::time::sleep(if more {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(60)
+                })
+                .await;
+            }
+        });
+    }
+
+    async fn purge_expired(
+        &self,
+        log_days: Option<i32>,
+        body_days: Option<i32>,
+    ) -> Result<bool, sqlx::Error> {
+        let mut more = false;
+        if let Some(days) = body_days {
+            let expired: i64 = sqlx::query_scalar(
+                "WITH expired AS (
+                    UPDATE orbigate_http_exchanges SET bodies_expired_at = now()
+                    WHERE bodies_expired_at IS NULL AND request_id IN (
+                        SELECT request_id FROM orbigate_http_exchanges
+                        WHERE bodies_expired_at IS NULL AND recorded_at < now() - make_interval(days => $1)
+                        ORDER BY recorded_at, request_id LIMIT $2
+                    ) RETURNING request_id
+                 ), deleted AS (
+                    DELETE FROM orbigate_http_bodies USING expired
+                    WHERE orbigate_http_bodies.request_id = expired.request_id
+                 )
+                 SELECT count(*) FROM expired",
+            )
+            .bind(days)
+            .bind(RETENTION_BATCH)
+            .fetch_one(&self.0)
+            .await?;
+            more |= expired == RETENTION_BATCH;
+        }
+        if let Some(days) = log_days {
+            let logs = sqlx::query(
+                "DELETE FROM orbigate_request_logs WHERE request_id IN (
+                    SELECT request_id FROM orbigate_request_logs
+                    WHERE recorded_at < now() - make_interval(days => $1)
+                    ORDER BY recorded_at, request_id LIMIT $2
+                 )",
+            )
+            .bind(days)
+            .bind(RETENTION_BATCH)
+            .execute(&self.0)
+            .await?;
+            more |= logs.rows_affected() == RETENTION_BATCH as u64;
+
+            let manifests = sqlx::query(
+                "DELETE FROM orbigate_http_exchanges WHERE request_id IN (
+                    SELECT request_id FROM orbigate_http_exchanges
+                    WHERE bodies_expired_at IS NOT NULL AND recorded_at < now() - make_interval(days => $1)
+                    ORDER BY recorded_at, request_id LIMIT $2
+                 )",
+            )
+            .bind(days)
+            .bind(RETENTION_BATCH)
+            .execute(&self.0)
+            .await?;
+            more |= manifests.rows_affected() == RETENTION_BATCH as u64;
+        }
+        Ok(more)
     }
 
     async fn save_exchange(
@@ -272,7 +455,11 @@ mod tests {
             fs::write(dir.join("client_response.body"), &body)
                 .await
                 .unwrap();
-            let sinks = store.sinks();
+            let (logs, log_queue) = mpsc::channel(1);
+            let (exchanges, exchange_queue) = mpsc::channel(1);
+            let observer = Observer::new(None).unwrap();
+            store.start_writers(log_queue, exchange_queue, observer.persistence_metrics());
+            let sinks = PersistenceSinks { logs, exchanges };
             sinks
                 .logs
                 .send(json!({"request_id":id, "status":200, "usage":{"output":3}}))
@@ -319,8 +506,8 @@ mod tests {
             assert_eq!(restarted.exchange(&id).await.unwrap(), Some(manifest));
             let mut restored = Vec::new();
             let mut chunk_number = 0;
-            while let Some(chunk) = restarted
-                .body_chunk(&id, "client_response", chunk_number)
+            let mut tx = restarted.body_read().await.unwrap();
+            while let Some(chunk) = Store::body_chunk(&mut tx, &id, "client_response", chunk_number)
                 .await
                 .unwrap()
             {
@@ -355,18 +542,121 @@ mod tests {
                 .execute(&legacy.0)
                 .await
                 .unwrap();
+            let manifest = json!({"request_id":"legacy-id", "archive_state":"complete"});
+            sqlx::query(
+                "INSERT INTO orbigate_http_exchanges (request_id, manifest) VALUES ($1, $2)",
+            )
+            .bind("legacy-id")
+            .bind(&manifest)
+            .execute(&legacy.0)
+            .await
+            .unwrap();
 
             let store = Store::connect(url.as_str()).await.unwrap();
             let revision = store.latest().await.unwrap().unwrap();
             assert_eq!(revision.metadata.revision, 1);
             assert_eq!(revision.metadata.activated_by, "legacy");
             assert_eq!(store.log("legacy-id").await.unwrap(), Some(record));
-            let versions: Vec<i64> =
-                sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
-                    .fetch_all(&store.0)
-                    .await
-                    .unwrap();
-            assert!(versions.contains(&1));
+            assert_eq!(store.exchange("legacy-id").await.unwrap(), Some(manifest));
+            let versions: Vec<i64> = sqlx::query_scalar(
+                "SELECT version FROM _sqlx_migrations WHERE success ORDER BY version",
+            )
+            .fetch_all(&store.0)
+            .await
+            .unwrap();
+            assert_eq!(versions, [1, 2]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_filters_and_pages_logs_and_expires_bodies_independently() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let timestamp: i64 = sqlx::query_scalar(
+                "SELECT (extract(epoch FROM date_trunc('second', now() - interval '3 days')) * 1000)::bigint",
+            )
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+            for (id, client, time) in [
+                ("a", "team", timestamp),
+                ("b", "team", timestamp),
+                ("c", "other", timestamp),
+                ("d", "team", timestamp - 1),
+                ("e", "team", timestamp + 2),
+            ] {
+                sqlx::query(
+                    "INSERT INTO orbigate_request_logs (request_id, recorded_at, record)
+                     VALUES ($1, TIMESTAMPTZ 'epoch' + $2, $3)",
+                )
+                .bind(id)
+                .bind(epoch_interval(time * 1000))
+                .bind(json!({"request_id":id, "client":client}))
+                .execute(&store.0)
+                .await
+                .unwrap();
+            }
+            let filter = || LogQuery {
+                client: Some("team".into()),
+                from_ms: Some(timestamp),
+                to_ms: Some(timestamp + 2),
+                limit: None,
+                cursor: None,
+            };
+            let page = store.logs(filter(), 1, None).await.unwrap();
+            assert_eq!(page.logs, [json!({"request_id":"b", "client":"team"})]);
+            assert_eq!(page.next_cursor, Some(format!("{}:b", timestamp * 1000)));
+            let page = store.logs(filter(), 1, Some((timestamp * 1000, "b".into()))).await.unwrap();
+            assert_eq!(page.logs, [json!({"request_id":"a", "client":"team"})]);
+            assert!(page.next_cursor.is_none());
+
+            for (id, age) in [("a", 3), ("b", 0), ("c", 3)] {
+                sqlx::query(
+                    "INSERT INTO orbigate_http_exchanges (request_id, recorded_at, manifest)
+                     VALUES ($1, now() - make_interval(days => $2), $3)",
+                )
+                .bind(id)
+                .bind(age)
+                .bind(json!({"request_id":id}))
+                .execute(&store.0)
+                .await
+                .unwrap();
+            }
+            sqlx::query(
+                "INSERT INTO orbigate_http_bodies (request_id, leg, chunk_number, bytes)
+                 VALUES ('a', 'client_response', 0, '\\x01'),
+                        ('a', 'client_response', 1, '\\x02'),
+                        ('b', 'client_response', 0, '\\x03')",
+            )
+            .execute(&store.0)
+            .await
+            .unwrap();
+
+            let mut active_download = store.body_read().await.unwrap();
+            assert_eq!(Store::body_chunk(&mut active_download, "a", "client_response", 0)
+                .await.unwrap(), Some(vec![1]));
+            assert!(!store.purge_expired(Some(7), Some(1)).await.unwrap());
+            assert_eq!(Store::body_chunk(&mut active_download, "a", "client_response", 1)
+                .await.unwrap(), Some(vec![2]));
+            active_download.rollback().await.unwrap();
+
+            let mut new_download = store.body_read().await.unwrap();
+            assert!(Store::body_chunk(&mut new_download, "a", "client_response", 0)
+                .await.unwrap().is_none());
+            assert_eq!(Store::body_chunk(&mut new_download, "b", "client_response", 0)
+                .await.unwrap(), Some(vec![3]));
+            new_download.rollback().await.unwrap();
+            assert!(store.log("a").await.unwrap().is_some());
+            for id in ["a", "c"] {
+                assert!(store.exchange(id).await.unwrap().unwrap()["bodies_expired_at"].is_string());
+            }
+            assert!(!store.purge_expired(Some(2), Some(1)).await.unwrap());
+            assert!(store.log("a").await.unwrap().is_none());
+            assert!(store.exchange("a").await.unwrap().is_none());
+            assert!(store.log("b").await.unwrap().is_none());
+            assert!(store.exchange("b").await.unwrap().is_some());
         })
         .await;
     }

@@ -7,8 +7,11 @@ use axum::{
     routing::post,
     Router,
 };
-use orbigate::{observed_app, AccessControl, ArchiveConfig, ClientAccess, Observer, Upstream};
+use orbigate::{
+    observed_app, AccessControl, ArchiveConfig, ClientAccess, Observer, PersistenceSinks, Upstream,
+};
 use serde_json::{json, Value};
+use tokio::sync::mpsc;
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -108,6 +111,63 @@ fn sample(exposition: &str, name: &str, expected_labels: &[&str]) -> u64 {
         })
         .unwrap_or_else(|| panic!("metric {name} {expected_labels:?} missing in {exposition}"));
     line.split_whitespace().last().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn reports_persistence_backlog_and_rejected_records_without_blocking_requests() {
+    let (logs, log_rx) = mpsc::channel(1);
+    let (exchanges, _exchange_rx) = mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let app = gateway(
+        Router::new().route(
+            "/v1/chat/completions",
+            post(|| async { axum::Json(json!({"choices": []})) }),
+        ),
+        observer.clone(),
+    )
+    .await;
+    let send = || async {
+        let response = app
+            .clone()
+            .oneshot(request(
+                "/v1/chat/completions",
+                r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}]}"#,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        to_bytes(response.into_body(), 1024).await.unwrap();
+    };
+    send().await;
+    send().await;
+    let exposition = metrics(&observer).await;
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_persistence_queue_depth",
+            &["queue=\"log\""]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_persistence_records_total",
+            &["queue=\"log\"", "outcome=\"queue_full\""]
+        ),
+        1
+    );
+    drop(log_rx);
+    send().await;
+    assert_eq!(
+        sample(
+            &metrics(&observer).await,
+            "orbigate_persistence_records_total",
+            &["queue=\"log\"", "outcome=\"queue_closed\""]
+        ),
+        1
+    );
 }
 
 #[tokio::test]

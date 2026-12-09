@@ -19,3 +19,5 @@ metrics_listen = "0.0.0.0:9090"
 
 [management]
 listen = "0.0.0.0:9091"
+# log_retention_days = 30
+# body_retention_days = 7
