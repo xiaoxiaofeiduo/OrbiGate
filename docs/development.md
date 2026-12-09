@@ -178,6 +178,8 @@ To update settings, retrieve the active revision, edit its `config` object, and 
 
 Open `http://127.0.0.1:9091/admin/` on the default management listener and enter the management key. The page keeps the key in memory for the current session. The API and report bodies require the key.
 
+Use the language menu in the upper-right corner to switch between Simplified Chinese and English before or after signing in. The browser remembers your choice. Switching keeps the current page and draft. To add a language, add a catalog under `src/admin_ui/locales/`, register it in `src/admin_ui/i18n.js`, and expose its static asset in `src/admin_ui.rs`. Reuse message keys and keep named placeholders consistent across catalogs. Run `node --test tests/admin_ui_i18n.mjs` with Node.js 22.12 or later to check the catalogs and localized lists.
+
 - **Configuration and revisions** — Edit upstreams, routing, client access, tenant quotas, and per-model prices through forms. Test an upstream before publishing. Review the draft diff, validate, and publish it. To restore a revision, load it into the draft, validate, and publish it as a new revision.
 - **Request investigation** — Filter the request list or enter an `x-request-id`. Review classified Token usage, upstream attempts, and each archived HTTP leg. Preview the first 64 KiB or download the original archived bytes.
 - **Usage and cost** — Query Token categories, pricing coverage, costs by currency, and interrupted streams by tenant, client, model, and UTC calendar period.

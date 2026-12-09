@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>OrbiGate 管理台</title>
+  <title data-i18n="consoleTitle">OrbiGate</title>
   <link rel="icon" href="/admin/logo.png" type="image/png">
   <link rel="stylesheet" href="/admin/ui.css">
   <script type="module" src="/admin/ui.js"></script>
@@ -11,38 +11,46 @@
 <body>
   <aside class="sidebar">
     <a class="brand" href="#overview"><img src="/admin/logo.png" alt="">OrbiGate</a>
-    <nav id="navigation" aria-label="管理台功能" hidden>
-      <a href="#overview" data-page="overview"><span aria-hidden="true">◷</span>运行总览</a>
-      <p>资源配置</p>
-      <a href="#upstreams" data-page="upstreams"><span aria-hidden="true">◇</span>模型与上游</a>
-      <a href="#clients" data-page="clients"><span aria-hidden="true">▣</span>客户端</a>
-      <a href="#tenants" data-page="tenants"><span aria-hidden="true">♧</span>租户与配额</a>
-      <a href="#prices" data-page="prices"><span aria-hidden="true">￥</span>模型定价</a>
-      <p>运行观测</p>
-      <a href="#requests" data-page="requests"><span aria-hidden="true">▤</span>请求与归档</a>
-      <a href="#usage" data-page="usage"><span aria-hidden="true">▥</span>用量与费用</a>
-      <p>系统管理</p>
-      <a href="#system" data-page="system"><span aria-hidden="true">⚙</span>系统与节点</a>
-      <a href="#release" data-page="release"><span aria-hidden="true">◴</span>发布与历史</a>
+    <nav id="navigation" data-i18n-label="consoleNavigation" hidden>
+      <a href="#overview" data-page="overview"><span aria-hidden="true">◷</span><span data-i18n="overview"></span></a>
+      <p data-i18n="resourceConfiguration"></p>
+      <a href="#upstreams" data-page="upstreams"><span aria-hidden="true">◇</span><span data-i18n="modelsAndUpstreams"></span></a>
+      <a href="#clients" data-page="clients"><span aria-hidden="true">▣</span><span data-i18n="clientsNav"></span></a>
+      <a href="#tenants" data-page="tenants"><span aria-hidden="true">♧</span><span data-i18n="tenantsAndQuotas"></span></a>
+      <a href="#prices" data-page="prices"><span aria-hidden="true">￥</span><span data-i18n="modelPricing"></span></a>
+      <p data-i18n="observability"></p>
+      <a href="#requests" data-page="requests"><span aria-hidden="true">▤</span><span data-i18n="requestsAndArchives"></span></a>
+      <a href="#usage" data-page="usage"><span aria-hidden="true">▥</span><span data-i18n="usageAndCost"></span></a>
+      <p data-i18n="systemManagement"></p>
+      <a href="#system" data-page="system"><span aria-hidden="true">⚙</span><span data-i18n="systemAndNodes"></span></a>
+      <a href="#release" data-page="release"><span aria-hidden="true">◴</span><span data-i18n="releasesAndHistory"></span></a>
     </nav>
   </aside>
   <div class="workspace">
     <header class="topbar">
-      <strong>管理台</strong>
-      <div id="session" class="actions" hidden>
-        <span id="revision-status"></span>
-        <span id="node-status"></span>
-        <a id="draft-status" class="tag info" href="#release" hidden></a>
-        <button type="button" id="disconnect" class="plain">退出</button>
+      <strong data-i18n="console"></strong>
+      <div class="actions header-actions">
+        <div id="session" class="actions" hidden>
+          <span id="revision-status"></span>
+          <span id="node-status"></span>
+          <a id="draft-status" class="tag info" href="#release" hidden></a>
+        </div>
+        <details id="language" class="language">
+          <summary id="language-toggle" data-i18n-label="changeLanguage">
+            <span class="globe" aria-hidden="true"></span><span id="current-language"></span><span class="chevron" aria-hidden="true"></span>
+          </summary>
+          <div id="language-options" class="language-options" role="group" data-i18n-label="languageOptions"></div>
+        </details>
+        <button type="button" id="disconnect" class="plain" data-i18n="signOut" hidden></button>
       </div>
     </header>
     <main>
       <section id="login" class="card login">
-        <h1>连接管理台</h1>
+        <h1 data-i18n="connectConsole"></h1>
         <form id="login-form">
-          <label for="admin-key">管理密钥</label>
+          <label for="admin-key" data-i18n="adminKey"></label>
           <input id="admin-key" type="password" autocomplete="off" required autofocus>
-          <button class="primary" type="submit">连接</button>
+          <button class="primary" type="submit" data-i18n="connect"></button>
         </form>
         <p class="notice" id="login-status" role="status" hidden></p>
       </section>
@@ -53,7 +61,7 @@
     </main>
   </div>
   <dialog id="editor" class="drawer" aria-labelledby="editor-title">
-    <header><h2 id="editor-title"></h2><button id="close-editor" class="plain" type="button" aria-label="关闭">×</button></header>
+    <header><h2 id="editor-title"></h2><button id="close-editor" class="plain" type="button" data-i18n-label="close">×</button></header>
     <div id="editor-content"></div>
   </dialog>
 </body>

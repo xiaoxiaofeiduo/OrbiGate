@@ -1,4 +1,5 @@
 import {$, el, box, button, tag, card, grid, amount, encode, parse} from "/admin/components.js";
+import {t, locale, languages, setLocale, formatList, formatNumber} from "/admin/i18n.js";
 import {resourcePages} from "/admin/resources.js";
 import {operationPages} from "/admin/operations.js";
 
@@ -6,7 +7,7 @@ let session;
 let active;
 let draft;
 let verified;
-let currentPage;
+let nodes;
 let pageRun = 0;
 let editing = false;
 
@@ -27,12 +28,11 @@ const context = {
     const original = session;
     const r = await api("/nodes");
     if (session !== original) return r;
-    const live = r.nodes.filter((node) => node.online);
-    const ready = live.filter((node) => node.revision === active?.revision && !node.blocked_revision);
-    if (r.nodes.length) $("node-status").textContent = `节点已同步 ${ready.length}/${r.nodes.length}`;
+    nodes = r.nodes;
+    paintHeader();
     return r;
   },
-  setDraft(next, label = "已保存草稿，等待发布。") {
+  setDraft(next, label = t("draftSaved")) {
     draft = next;
     verified = null;
     paintHeader();
@@ -60,25 +60,44 @@ function notify(text, error = false, target = $("notice")) {
 }
 
 function paintHeader() {
-  $("revision-status").textContent = active ? `生效版本 r${active.revision}` : "";
+  $("revision-status").textContent = active ? t("activeRevisionNumber", {revision: active.revision}) : "";
   $("draft-status").hidden = !context.changed;
-  $("draft-status").textContent = context.changed ? "有待发布变更" : "";
+  $("draft-status").textContent = context.changed ? t("unpublishedChanges") : "";
+  const total = nodes?.length ?? 0;
+  const ready = nodes?.filter((node) => node.online && node.revision === active?.revision && !node.blocked_revision).length ?? 0;
+  $("node-status").textContent = total ? t("nodesSynced", {ready, total}) : nodes === null ? t("nodeStatusUnavailable") : "";
+}
+
+function refreshNodeStatus() {
+  const original = session;
+  context.refreshNodes().catch(() => {
+    if (original !== session) return;
+    nodes = null;
+    paintHeader();
+  });
 }
 
 async function request(path, {method = "GET", data, signal} = {}) {
-  if (!session) throw new Error("请先连接管理台。");
+  if (!session) throw new Error(t("connectFirst"));
   const options = {method, signal: signal || session.controller.signal, cache: "no-store", redirect: "error"};
   options.headers = {Authorization: "Bearer " + session.key};
   if (data !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = encode(data);
   }
-  const response = await fetch("/v1/admin" + path, options);
+  const response = await fetch("/v1/admin" + path, options).catch((error) => {
+    if (error.name === "AbortError") throw error;
+    throw new Error(t("networkFailed"), {cause: error});
+  });
   if (response.ok) return response;
 
   const body = await response.json().catch(() => ({}));
-  const messages = {401: "管理密钥无效或已失效。", 409: "服务端版本已变化。请刷新版本，核对保留的草稿后重新校验。"};
-  const error = new Error(messages[response.status] || body.error?.message || body.message || `管理请求失败（HTTP ${response.status}）。`);
+  const messages = {400: "invalidRequest", 401: "invalidAdminKey", 404: "resourceNotFound",
+    409: "revisionConflict", 503: "serviceUnavailable"};
+  const key = messages[response.status];
+  const detail = body.error?.message || body.message;
+  const summary = key ? t(key) : t("requestFailed", {status: response.status});
+  const error = new Error(detail && (!key || response.status === 400) ? `${summary} ${detail}` : summary);
   error.status = response.status;
   error.detail = body.error;
   throw error;
@@ -99,7 +118,7 @@ $("editor").addEventListener("close", () => {
 });
 $("close-editor").addEventListener("click", closeDrawer);
 
-function drawer(title, controls, submit, {label = "保存草稿", secondary = [], onRender} = {}) {
+function drawer(title, controls, submit, {label = t("saveDraft"), secondary = [], onRender} = {}) {
   if (editing) return;
   editing = true;
   const form = el("form");
@@ -137,11 +156,11 @@ function drawer(title, controls, submit, {label = "保存草稿", secondary = []
 
 function logout() {
   session?.controller.abort();
-  session = active = draft = verified = undefined;
+  session = active = draft = verified = nodes = undefined;
   pageRun++;
   closeDrawer();
   $("page").replaceChildren();
-  $("navigation").hidden = $("session").hidden = $("console").hidden = true;
+  $("navigation").hidden = $("session").hidden = $("console").hidden = $("disconnect").hidden = true;
   $("login").hidden = false;
   $("admin-key").value = "";
   notify("", false, $("login-status"));
@@ -156,9 +175,9 @@ $("login-form").addEventListener("submit", async (event) => {
   try {
     await context.load();
     $("login").hidden = true;
-    $("navigation").hidden = $("session").hidden = $("console").hidden = false;
+    $("navigation").hidden = $("session").hidden = $("console").hidden = $("disconnect").hidden = false;
     await navigate();
-    context.refreshNodes().catch(() => { $("node-status").textContent = "节点状态暂不可用"; });
+    refreshNodeStatus();
   } catch (error) {
     logout();
     notify(error.message, true, $("login-status"));
@@ -166,36 +185,37 @@ $("login-form").addEventListener("submit", async (event) => {
 });
 
 function changes(prior, edit) {
-  const index = (items, key = "name") => Object.fromEntries((items || []).map((value) => [value[key] || "默认实例", value]));
+  const index = (items, key = "name") => Object.fromEntries((items || []).map((value) => [value[key] || t("defaultInstance"), value]));
   const sources = (config) => index(config.upstream ? [config.upstream] : config.upstreams);
   const groups = [
-    ["上游实例", sources(prior), sources(edit)],
-    ["客户端", index(prior.access?.clients), index(edit.access?.clients)],
-    ["租户与配额", prior.access?.tenants, edit.access?.tenants],
-    ["模型定价", prior.access?.model_prices, edit.access?.model_prices],
-    ["路由策略", {策略: prior.resilience}, {策略: edit.resilience}],
+    [t("upstreamInstances"), sources(prior), sources(edit)],
+    [t("client"), index(prior.access?.clients), index(edit.access?.clients)],
+    [t("tenantsAndQuotas"), prior.access?.tenants, edit.access?.tenants],
+    [t("modelPricing"), prior.access?.model_prices, edit.access?.model_prices],
+    [t("routingPolicy"), {[t("routingPolicy")]: prior.resilience}, {[t("routingPolicy")]: edit.resilience}],
   ];
   const labels = {
-    base_url: "接口地址", anthropic_base_url: "Messages 地址", model: "绑定模型", models: "可用模型",
-    api_key_env: "凭据环境变量", credential_id: "凭据引用", without_credential: "显式禁用凭据", protocols: "协议", timeout_secs: "请求超时",
-    tenant: "租户", requests_per_second: "每秒请求数", max_concurrent_requests: "并发上限",
-    quotas: "配额规则", input_micros_per_million: "输入单价（每百万 Token）",
-    cached_input_micros_per_million: "缓存命中输入单价（每百万 Token）", output_micros_per_million: "输出单价（每百万 Token）",
-    currency: "币种", max_attempts: "最多尝试次数", consecutive_failures: "摘除阈值", cooldown_secs: "冷却时间",
+    name: t("name"),
+    base_url: t("baseUrl"), anthropic_base_url: t("messagesUrlShort"), model: t("boundModels"), models: t("availableModels"),
+    api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
+    tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
+    quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
+    cached_input_micros_per_million: t("cachedPricePerMillion"), output_micros_per_million: t("outputPricePerMillion"),
+    currency: t("currency"), max_attempts: t("maximumAttempts"), consecutive_failures: t("ejectionThreshold"), cooldown_secs: t("cooldown"),
   };
   const rows = [];
   const display = (value, key) => {
-    if (value == null) return "未设置";
+    if (value == null) return t("notSet");
     if (key === "quotas") return value.map((rule, index) => [
-      rule.name || "规则 " + (index + 1), {day: "日", week: "周", month: "月", quarter: "季度"}[rule.period],
+      rule.name || t("numberedRule", {number: index + 1}), {day: t("day"), week: t("week"), month: t("month"), quarter: t("quarter")}[rule.period],
       rule.tokens == null ? null : numTokens(rule.tokens),
       rule.cost_micros == null ? null : `${amount(rule.cost_micros)} ${rule.currency}`,
-      `客户端 ${rule.clients?.join("、") || "全部"}`, `模型 ${rule.models?.join("、") || "全部"}`,
-      rule.aggregation === "each" ? "分别计算" : "合计计算",
-      rule.mode === "enforce" ? "拦截" : "观测",
-    ].filter(Boolean).join(" · ")).join("\n") || "无规则";
+      t("scopedClients", {names: scopeNames(rule.clients)}), t("scopedModels", {names: scopeNames(rule.models)}),
+      rule.aggregation === "each" ? t("each") : t("combined"),
+      rule.mode === "enforce" ? t("enforce") : t("observe"),
+    ].filter(Boolean).join(" · ")).join("\n") || t("noRules");
     if (key.endsWith("_micros_per_million")) return amount(value);
-    if (Array.isArray(value) && value.every((x) => typeof x === "string")) return value.join("、") || "空";
+    if (Array.isArray(value) && value.every((x) => typeof x === "string")) return formatList(value) || t("emptyValue");
     return typeof value === "object" ? encode(value, 2) : String(value);
   };
   for (const [group, before = {}, after = {}] of groups) {
@@ -204,7 +224,7 @@ function changes(prior, edit) {
       const proposed = Object.hasOwn(after, name) ? after[name] : undefined;
       if (same(previous, proposed)) continue;
       const keys = new Set([...Object.keys(previous || {}), ...Object.keys(proposed || {})]);
-      if (!keys.size) rows.push([group, name, "配置项", previous ? "已存在" : "无", proposed ? "已存在" : "无"]);
+      if (!keys.size) rows.push([group, name, t("configurationItem"), previous ? t("exists") : t("none"), proposed ? t("exists") : t("none")]);
       for (const key of keys) {
         if (!same(previous?.[key], proposed?.[key])) {
           rows.push([group, name, labels[key] || key, el("div", display(previous?.[key], key), "diff-value"),
@@ -216,10 +236,11 @@ function changes(prior, edit) {
   return rows;
 }
 
-const numTokens = (count) => count.toLocaleString() + " Token";
+const numTokens = (count) => t("tokenCount", {count: formatNumber(count)});
+const scopeNames = (items) => items?.length ? formatList(items) : t("all");
 
 async function release(view) {
-  const publish = button("发布新版本", async () => {
+  const publish = button(t("publishNewRevision"), async () => {
     if (!verified || !same(verified.config, draft)) return;
     publish.disabled = true;
     try {
@@ -227,10 +248,10 @@ async function release(view) {
       active = result;
       draft = structuredClone(result.config);
       verified = null;
+      nodes = undefined;
       paintHeader();
-      $("node-status").textContent = "";
-      context.refreshNodes().catch(() => { $("node-status").textContent = "节点状态暂不可用"; });
-      notify(`已发布 r${result.revision}。`);
+      refreshNodeStatus();
+      notify(t("publishedRevision", {revision: result.revision}));
       await navigate();
     } catch (error) {
       verified = null;
@@ -238,7 +259,7 @@ async function release(view) {
     }
   }, "primary");
   publish.disabled = !verified || !same(verified.config, draft);
-  const validate = button("校验草稿", async () => {
+  const validate = button(t("validateDraft"), async () => {
     const value = {expected_revision: active.revision, config: structuredClone(draft)};
     validate.disabled = publish.disabled = true;
     try {
@@ -246,7 +267,7 @@ async function release(view) {
       if (same(draft, value.config) && active.revision === value.expected_revision) {
         verified = value;
         publish.disabled = false;
-        notify(`基于 r${active.revision} 的草稿校验通过。`);
+        notify(t("validatedDraft", {revision: active.revision}));
       }
     } catch (error) {
       verified = null;
@@ -254,45 +275,45 @@ async function release(view) {
     } finally { validate.disabled = !context.changed; }
   });
   validate.disabled = !context.changed;
-  const refresh = button("刷新生效版本", async () => {
+  const refresh = button(t("refreshActiveRevision"), async () => {
     try {
       const dirty = context.changed;
       await context.load();
       await navigate();
-      notify(dirty ? "已刷新生效版本，草稿已保留，请重新比较。" : "已刷新生效版本。");
+      notify(dirty ? t("refreshedWithDraft") : t("refreshedRevision"));
     } catch (error) { notify(error.message, true); }
   });
-  const reset = button("放弃草稿", () => drawer("放弃待发布变更", [
-    el("p", "放弃后将载入当前生效的配置。"),
+  const reset = button(t("discardDraft"), () => drawer(t("discardUnpublishedChanges"), [
+    el("p", t("discardDraftHelp")),
   ], async () => {
     await context.commitDraft(structuredClone(active.config));
-    notify("已放弃草稿。");
-  }, {label: "确认放弃"}));
+    notify(t("draftDiscarded"));
+  }, {label: t("confirmDiscardDraft")}));
   reset.disabled = !context.changed;
-  view.heading("发布与历史", refresh, reset, validate, publish);
-  view.main.append(card("待发布变更", grid(["资源", "名称", "字段", "当前值", "草稿值"],
-    changes(active.config, draft), "当前没有待发布变更。")));
+  view.heading(t("releasesAndHistory"), refresh, reset, validate, publish);
+  view.main.append(card(t("pendingChanges"), grid([t("resource"), t("name"), t("field"), t("currentValue"), t("draftValue")],
+    changes(active.config, draft), t("noPendingChanges"))));
   const {revisions} = await api("/config/revisions");
   if (!view.current()) return;
-  view.main.append(card("历史版本", grid(["版本", "时间", "来源", "操作"], revisions.map((revision) => [
+  view.main.append(card(t("revisionHistory"), grid([t("revision"), t("time"), t("source"), t("actions")], revisions.map((revision) => [
     tag("r" + revision.revision, active.revision === revision.revision ? "info" : ""),
     revision.activated_at, revision.activated_by,
-    box("actions", button("比较", async () => {
+    box("actions", button(t("compare"), async () => {
       try {
         const selected = await api("/config/revisions/" + revision.revision);
         if (!view.current()) return;
-        drawer(`比较历史 r${revision.revision} 和当前 r${active.revision}`, [
-          grid(["资源", "名称", "字段", "当前值", "历史值"], changes(active.config, selected.config), "两个版本内容相同。"),
+        drawer(t("compareRevisions", {historical: revision.revision, current: active.revision}), [
+          grid([t("resource"), t("name"), t("field"), t("currentValue"), t("historicalValue")], changes(active.config, selected.config), t("sameRevisionContent")),
         ]);
       } catch (error) { notify(error.message, true); }
-    }, "text-button"), button("恢复到草稿", async () => {
+    }, "text-button"), button(t("restoreToDraft"), async () => {
       try {
         const selected = await api("/config/revisions/" + revision.revision);
         if (!view.current()) return;
-        drawer(`恢复 r${revision.revision}`, [el("p", context.changed
-          ? "载入历史配置会替换当前待发布草稿。完成校验和发布后会生成新版本。"
-          : "完成校验和发布后会生成新版本。")],
-          () => context.commitDraft(structuredClone(selected.config)), {label: "载入草稿"});
+        drawer(t("restoreRevision", {revision: revision.revision}), [el("p", context.changed
+          ? t("restoreReplacesDraft")
+          : t("restoreCreatesRevision"))],
+          () => context.commitDraft(structuredClone(selected.config)), {label: t("loadDraft")});
       } catch (error) { notify(error.message, true); }
     }, "text-button")),
   ]))));
@@ -300,15 +321,16 @@ async function release(view) {
 
 const pages = {...resourcePages(context), ...operationPages(context), release};
 
-async function navigate() {
+const filterSelector = ".filters :is(input, select)[name]";
+
+async function navigate(filterValues) {
   if (!session || !active) return;
   const route = location.hash.slice(1) || "overview";
   const selected = route.split("/")[0];
   const name = Object.hasOwn(pages, selected) ? selected : "overview";
   const run = ++pageRun;
-  currentPage = name;
   for (const link of $("navigation").querySelectorAll("a[data-page]")) {
-    if (link.dataset.page === currentPage) link.setAttribute("aria-current", "page");
+    if (link.dataset.page === name) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
   }
   const main = box("stack");
@@ -319,11 +341,71 @@ async function navigate() {
       main.append(box("page-heading", el("h1", title), box("actions", ...actions)));
     },
   };
-  try { await pages[name](view); }
-  catch (error) {
+  function restoreFilters() {
+    if (!filterValues || !view.current()) return;
+    for (const field of main.querySelectorAll(filterSelector)) {
+      if (!filterValues.has(field.name)) continue;
+      const value = filterValues.get(field.name);
+      filterValues.delete(field.name);
+      if (field.value !== value) {
+        field.value = value;
+        field.dispatchEvent(new Event("input", {bubbles: true}));
+      }
+    }
+  }
+  try {
+    const loading = pages[name](view);
+    restoreFilters();
+    await loading;
+    restoreFilters();
+  } catch (error) {
     if (view.current() && error.name !== "AbortError") notify(error.message, true);
   }
 }
+
+function renderLanguage() {
+  document.documentElement.lang = locale;
+  for (const node of document.querySelectorAll("[data-i18n]")) node.textContent = t(node.dataset.i18n);
+  for (const node of document.querySelectorAll("[data-i18n-label]")) node.setAttribute("aria-label", t(node.dataset.i18nLabel));
+  for (const option of $("language-options").children) {
+    option.setAttribute("aria-pressed", option.lang === locale);
+    if (option.lang === locale) {
+      $("current-language").textContent = option.textContent;
+      $("current-language").lang = locale;
+    }
+  }
+  paintHeader();
+}
+
+const languageMenu = $("language");
+function closeLanguageMenu() {
+  languageMenu.open = false;
+  $("language-toggle").focus();
+}
+
+for (const {code, name} of languages) {
+  const option = button(name, () => {
+    closeLanguageMenu();
+    if (!setLocale(code)) return;
+    const filters = new Map([...$("page").querySelectorAll(filterSelector)].map((field) => [field.name, field.value]));
+    renderLanguage();
+    notify("");
+    notify("", false, $("login-status"));
+    navigate(filters);
+  });
+  option.lang = code;
+  $("language-options").append(option);
+}
+languageMenu.addEventListener("keydown", (event) => {
+  if (languageMenu.open && event.key === "Escape") {
+    event.preventDefault();
+    closeLanguageMenu();
+  }
+});
+document.addEventListener("click", (event) => {
+  if (languageMenu.open && !languageMenu.contains(event.target)) languageMenu.open = false;
+});
+renderLanguage();
 
 window.addEventListener("hashchange", () => {
   if (!session) return;

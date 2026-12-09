@@ -67,8 +67,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             }
             Err(error) => {
                 tracing::warn!(%error, "Could not activate pending node settings; trying the previous settings");
-                saved.failure =
-                    Some("上次待重启设置启动失败，已恢复此前的设置。请查看该节点日志。".into());
+                saved.failure = Some("node_settings_start_failed".into());
                 if let Err(error) = NodeControl::write(path, &saved) {
                     tracing::warn!(%error, "Could not persist the settings fallback");
                 }

@@ -38,6 +38,18 @@ pub(crate) fn router() -> Router {
             get(|| async { javascript(include_str!("admin_ui/operations.js")) }),
         )
         .route(
+            "/admin/i18n.js",
+            get(|| async { javascript(include_str!("admin_ui/i18n.js")) }),
+        )
+        .route(
+            "/admin/locales/zh-CN.js",
+            get(|| async { javascript(include_str!("admin_ui/locales/zh-CN.js")) }),
+        )
+        .route(
+            "/admin/locales/en.js",
+            get(|| async { javascript(include_str!("admin_ui/locales/en.js")) }),
+        )
+        .route(
             "/admin/logo.png",
             get(|| async {
                 (

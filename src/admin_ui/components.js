@@ -1,3 +1,5 @@
+import {t, locale, formatNumber} from "/admin/i18n.js";
+
 export const $ = (id) => document.getElementById(id);
 
 export function el(tag, text, className) {
@@ -82,7 +84,7 @@ export function choices(name, title, items, selected, type = "checkbox") {
   return group;
 }
 
-export function grid(columns, rows, empty = "暂无记录。") {
+export function grid(columns, rows, empty = t("empty")) {
   if (!rows.length) return el("p", empty, "not-found");
   const table = el("table");
   const header = table.createTHead().insertRow();
@@ -121,15 +123,15 @@ export function read(form) {
 
 export function integer(text) {
   if (text === "") return null;
-  if (!/^\d+$/.test(text)) throw new Error("请输入非负整数。");
+  if (!/^\d+$/.test(text)) throw new Error(t("integerRequired"));
   const value = BigInt(text);
-  if (value > 18446744073709551615n) throw new Error("数值超出了可配置范围。");
+  if (value > 18446744073709551615n) throw new Error(t("numberOutOfRange"));
   return value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value;
 }
 
 export function micros(text) {
   if (text === "") return null;
-  if (!/^\d+(?:\.\d{1,6})?$/.test(text)) throw new Error("金额应为非负数，最多保留六位小数。");
+  if (!/^\d+(?:\.\d{1,6})?$/.test(text)) throw new Error(t("amountRequired"));
   const [whole, fraction = ""] = text.split(".");
   return integer((BigInt(whole) * 1000000n + BigInt(fraction.padEnd(6, "0"))).toString());
 }
@@ -146,7 +148,7 @@ export function parse(text) {
   return JSON.parse(text, (_, value, context) => {
     if (typeof value === "number" && Number.isInteger(value) && !Number.isSafeInteger(value)) {
       if (context && /^-?\d+$/.test(context.source)) return BigInt(context.source);
-      throw new Error("此浏览器无法安全编辑当前配置中的大整数，请使用新版浏览器。");
+      throw new Error(t("largeIntegerRead"));
     }
     return value;
   });
@@ -155,10 +157,10 @@ export function parse(text) {
 export function encode(value, spacing) {
   return JSON.stringify(value, (_, item) => {
     if (typeof item !== "bigint") return item;
-    if (!JSON.rawJSON) throw new Error("此浏览器无法安全保存大整数，请使用新版浏览器。");
+    if (!JSON.rawJSON) throw new Error(t("largeIntegerWrite"));
     return JSON.rawJSON(String(item));
   }, spacing);
 }
 
-export const time = (ms) => ms == null ? "—" : new Date(Number(ms)).toLocaleString();
-export const duration = (s) => s == null ? "—" : `${(Number(s) * 1000).toFixed(1)} ms`;
+export const time = (ms) => ms == null ? "—" : new Date(Number(ms)).toLocaleString(locale);
+export const duration = (s) => s == null ? "—" : `${formatNumber(Number(s) * 1000, {minimumFractionDigits: 1, maximumFractionDigits: 1})} ms`;
