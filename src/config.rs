@@ -43,7 +43,8 @@ impl Default for LoggingConfig {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpstreamConfig {
-    base_url: Url,
+    pub(crate) base_url: Url,
+    pub(crate) anthropic_base_url: Option<Url>,
     pub(crate) model: String,
     pub(crate) timeout_secs: NonZeroU64,
     #[serde(skip)]
@@ -84,15 +85,9 @@ impl Config {
         }
 
         if let Some(upstream) = &mut config.upstream {
-            let url = &upstream.base_url;
-            if !matches!(url.scheme(), "http" | "https")
-                || !url.has_host()
-                || !url.username().is_empty()
-                || url.password().is_some()
-                || url.query().is_some()
-                || url.fragment().is_some()
-            {
-                return Err("upstream.base_url must be an HTTP(S) URL without credentials, a query, or a fragment".into());
+            validate_base_url(&upstream.base_url, "upstream.base_url")?;
+            if let Some(url) = &upstream.anthropic_base_url {
+                validate_base_url(url, "upstream.anthropic_base_url")?;
             }
             if upstream.model.trim().is_empty() {
                 return Err("upstream.model must not be blank".into());
@@ -113,6 +108,22 @@ impl Config {
             .map_err(|error| format!("invalid logging.level: {error}"))?;
         Ok(EnvFilter::try_from_default_env().unwrap_or(configured))
     }
+}
+
+fn validate_base_url(url: &Url, name: &str) -> Result<(), Box<dyn Error>> {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return Err(format!(
+            "{name} must be an HTTP(S) URL without credentials, a query, or a fragment"
+        )
+        .into());
+    }
+    Ok(())
 }
 
 fn optional_env(name: &str) -> Result<Option<String>, Box<dyn Error>> {
@@ -146,8 +157,12 @@ mod tests {
         let config = Config::parse(&file, Some("[::1]:8081"), Some("test-key".into())).unwrap();
         assert_eq!(config.server.listen.to_string(), "[::1]:8081");
         let upstream = config.upstream.unwrap();
-        assert_eq!(upstream.base_url.as_str(), "http://127.0.0.1:8000/v1");
-        assert_eq!(upstream.model, "example-model");
+        assert_eq!(upstream.base_url.as_str(), "https://api.deepseek.com/");
+        assert_eq!(
+            upstream.anthropic_base_url.unwrap().as_str(),
+            "https://api.deepseek.com/anthropic/v1"
+        );
+        assert_eq!(upstream.model, "deepseek-flash");
         assert_eq!(upstream.timeout_secs.get(), 30);
         assert_eq!(upstream.api_key.as_deref(), Some("test-key"));
     }
@@ -164,10 +179,16 @@ mod tests {
         }
 
         for (original, invalid) in [
-            ("http://127.0.0.1:8000/v1", "ftp://127.0.0.1/v1"),
-            ("http://127.0.0.1:8000/v1", "http://user:pass@localhost/v1"),
-            ("http://127.0.0.1:8000/v1", "http://localhost/v1?token=test"),
-            ("example-model", " "),
+            ("https://api.deepseek.com\"", "ftp://localhost/v1\""),
+            (
+                "https://api.deepseek.com\"",
+                "http://user:pass@localhost/v1\"",
+            ),
+            (
+                "https://api.deepseek.com/anthropic/v1",
+                "http://localhost/v1?token=test",
+            ),
+            ("deepseek-flash", " "),
             ("timeout_secs = 30", "timeout_secs = 0"),
         ] {
             let input = EXAMPLE.replace(original, invalid);

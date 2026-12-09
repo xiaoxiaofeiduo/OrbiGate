@@ -2,7 +2,7 @@
 
 ## Project Structure
 
-OrbiGate is a Rust 2021 AI gateway with an Axum HTTP server. `src/main.rs` starts the server and configures tracing. `src/lib.rs` exposes the application router and contains the current tests. Add HTTP routes and handlers under `src/api/`.
+OrbiGate is a Rust 2021 AI gateway with an Axum HTTP server. `src/main.rs` starts the server and configures tracing. `src/lib.rs` exposes the application router. Add HTTP routes and handlers under `src/api/`. Gateway integration tests live in `tests/`.
 
 `assets/` contains the project logo. `docs/` contains the development and architecture guides. Load `config/example.toml` with `ORBIGATE_CONFIG` and override its listen address with `ORBIGATE_LISTEN`.
 

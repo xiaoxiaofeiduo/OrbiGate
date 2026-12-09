@@ -1,7 +1,14 @@
 mod api;
+mod upstream;
+
+pub use upstream::Upstream;
 
 pub fn app() -> axum::Router {
     api::router()
+}
+
+pub fn app_with_upstream(upstream: Upstream) -> axum::Router {
+    app().merge(api::upstream_routes(upstream))
 }
 
 #[cfg(test)]

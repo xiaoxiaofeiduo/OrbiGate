@@ -2,7 +2,7 @@
 
 ## Current scaffold
 
-The initial executable is a single Rust application. It exposes a small Axum HTTP server and a `GET /healthz` endpoint. This is intentionally minimal: establish a working, testable core before adding provider, routing, storage, or management subsystems.
+The executable is a single Rust application. The Axum server exposes `GET /healthz`. With an upstream configured, it also lists the configured model and forwards native Chat Completions, Responses, and Anthropic Messages requests through a shared HTTP client. Forwarding currently supports non-streaming requests.
 
 ## Intended logical boundaries
 
