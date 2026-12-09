@@ -6,7 +6,7 @@ use reqwest::{
     redirect::Policy,
     Client, Response, StatusCode,
 };
-use serde::{de::IgnoredAny, Deserialize};
+use serde::{de::IgnoredAny, Deserialize, Serialize};
 use serde_json::Value;
 use tokio::time::timeout;
 use url::Url;
@@ -15,7 +15,7 @@ use crate::{archive::Leg, observe::Exchange, usage::UsageAccumulator};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum Protocol {
     ChatCompletions,

@@ -22,9 +22,10 @@ use prometheus::{
 };
 use serde::Serialize;
 use serde_json::{json, Value};
+use tokio::sync::mpsc::Sender;
 use uuid::Uuid;
 
-pub use crate::archive::ArchiveConfig;
+pub use crate::archive::{ArchiveConfig, ArchivedExchange};
 use crate::{
     archive::{Archive, Capture, Leg},
     usage::Usage,
@@ -32,6 +33,11 @@ use crate::{
 
 #[derive(Clone)]
 pub struct Observer(Arc<Metrics>);
+
+pub struct PersistenceSinks {
+    pub logs: Sender<Value>,
+    pub exchanges: Sender<ArchivedExchange>,
+}
 
 struct Metrics {
     registry: Registry,
@@ -47,10 +53,18 @@ struct Metrics {
     archive_outcomes: IntCounterVec,
     archive: Option<Archive>,
     archive_enabled: bool,
+    log_sink: Option<Sender<Value>>,
 }
 
 impl Observer {
     pub fn new(archive: Option<ArchiveConfig>) -> Result<Self, prometheus::Error> {
+        Self::with_persistence(archive, None)
+    }
+
+    pub fn with_persistence(
+        archive: Option<ArchiveConfig>,
+        persistence: Option<PersistenceSinks>,
+    ) -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
         let requests = registered(
             &registry,
@@ -135,16 +149,19 @@ impl Observer {
             )?,
         )?;
         let archive_enabled = archive.is_some();
-        let archive =
-            archive.and_then(
-                |config| match Archive::open(config, archive_outcomes.clone()) {
-                    Ok(archive) => Some(archive),
-                    Err(error) => {
-                        tracing::warn!(%error, "HTTP archive unavailable");
-                        None
-                    }
-                },
-            );
+        let (log_sink, exchange_sink) = match persistence {
+            Some(sinks) => (Some(sinks.logs), Some(sinks.exchanges)),
+            None => (None, None),
+        };
+        let archive = archive.and_then(|config| {
+            match Archive::open(config, archive_outcomes.clone(), exchange_sink) {
+                Ok(archive) => Some(archive),
+                Err(error) => {
+                    tracing::warn!(%error, "HTTP archive unavailable");
+                    None
+                }
+            }
+        });
         Ok(Self(Arc::new(Metrics {
             registry,
             requests,
@@ -159,6 +176,7 @@ impl Observer {
             archive_outcomes,
             archive,
             archive_enabled,
+            log_sink,
         })))
     }
 
@@ -624,12 +642,28 @@ impl Exchange {
             attempts = data.attempts.len(), archive_state, "Gateway request finished"
         );
 
+        if let Some(attempt) = data.attempts.last_mut() {
+            attempt.outcome = Some(outcome);
+        }
+        if let Some(sink) = &metrics.log_sink {
+            let record = json!({
+                "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
+                "client": data.client, "endpoint": self.endpoint, "method": self.method, "model": data.model,
+                "upstream": data.upstream, "upstream_attempts": data.attempts, "stream": data.stream,
+                "status": data.status, "upstream_status": data.upstream_status, "outcome": outcome,
+                "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
+                "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage,
+                "usage_final": data.final_usage, "usage_event_limit": data.usage_limit,
+                "archive_state": archive_state,
+            });
+            if sink.try_send(record).is_err() {
+                tracing::warn!(request_id = %self.id, "Database request log queue unavailable");
+            }
+        }
+
         if let (Some(archive), Some(capture)) = (&metrics.archive, data.capture.take()) {
             let mut legs = serde_json::Map::new();
             let mut all_complete = complete;
-            if let Some(attempt) = data.attempts.last_mut() {
-                attempt.outcome = Some(outcome);
-            }
             let retry_legs = (2..=data.attempts.len())
                 .flat_map(|number| [Leg::UpstreamRequest(number), Leg::UpstreamResponse(number)]);
             for leg in Leg::ALL.into_iter().chain(retry_legs) {

@@ -1,0 +1,327 @@
+use std::{io, time::Duration};
+
+use orbigate::{ArchivedExchange, PersistenceSinks};
+use serde::Serialize;
+use serde_json::Value;
+use sqlx::{postgres::PgPoolOptions, types::Json, PgPool};
+use tokio::{fs, io::AsyncReadExt, sync::mpsc};
+
+use crate::config::RoutingConfig;
+
+const SCHEMA: &str = include_str!("../migrations/0001_management.sql");
+
+#[derive(Clone)]
+pub(crate) struct Store(PgPool);
+
+#[derive(Clone, Serialize)]
+pub(crate) struct Revision {
+    #[serde(flatten)]
+    pub(crate) metadata: RevisionMetadata,
+    pub(crate) config: RoutingConfig,
+}
+
+#[derive(Clone, Serialize)]
+pub(crate) struct RevisionMetadata {
+    pub(crate) revision: i64,
+    activated_at: String,
+    activated_by: String,
+}
+
+impl From<(i64, String, String, Json<RoutingConfig>)> for Revision {
+    fn from(
+        (revision, activated_at, activated_by, Json(config)): (
+            i64,
+            String,
+            String,
+            Json<RoutingConfig>,
+        ),
+    ) -> Self {
+        Self {
+            metadata: RevisionMetadata {
+                revision,
+                activated_at,
+                activated_by,
+            },
+            config,
+        }
+    }
+}
+
+impl Store {
+    pub(crate) async fn connect(url: &str) -> Result<Self, sqlx::Error> {
+        let pool = PgPoolOptions::new()
+            .max_connections(8)
+            .acquire_timeout(Duration::from_secs(5))
+            .connect(url)
+            .await?;
+        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        Ok(Self(pool))
+    }
+
+    pub(crate) async fn latest(&self) -> Result<Option<Revision>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
+            "SELECT revision, activated_at::text, activated_by, config FROM orbigate_config_revisions ORDER BY revision DESC LIMIT 1",
+        ).fetch_optional(&self.0).await?;
+        Ok(row.map(Revision::from))
+    }
+
+    pub(crate) async fn revision(&self, revision: i64) -> Result<Option<Revision>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
+            "SELECT revision, activated_at::text, activated_by, config FROM orbigate_config_revisions WHERE revision = $1",
+        ).bind(revision).fetch_optional(&self.0).await?;
+        Ok(row.map(Revision::from))
+    }
+
+    pub(crate) async fn history(&self) -> Result<Vec<RevisionMetadata>, sqlx::Error> {
+        let rows = sqlx::query_as::<_, (i64, String, String)>(
+            "SELECT revision, activated_at::text, activated_by FROM orbigate_config_revisions ORDER BY revision DESC LIMIT 50",
+        ).fetch_all(&self.0).await?;
+        Ok(rows
+            .into_iter()
+            .map(|(revision, activated_at, activated_by)| RevisionMetadata {
+                revision,
+                activated_at,
+                activated_by,
+            })
+            .collect())
+    }
+
+    pub(crate) async fn replace(
+        &self,
+        expected: i64,
+        actor: &str,
+        config: &RoutingConfig,
+    ) -> Result<Option<Revision>, sqlx::Error> {
+        let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
+            "INSERT INTO orbigate_config_revisions (revision, activated_by, config)
+             SELECT $1::bigint + 1, $2, $3
+             WHERE (SELECT COALESCE(MAX(revision), 0) FROM orbigate_config_revisions) = $1::bigint
+             ON CONFLICT (revision) DO NOTHING
+             RETURNING revision, activated_at::text, activated_by, config",
+        )
+        .bind(expected)
+        .bind(actor)
+        .bind(Json(config))
+        .fetch_optional(&self.0)
+        .await?;
+        Ok(row.map(Revision::from))
+    }
+
+    pub(crate) async fn logs(&self) -> Result<Vec<Value>, sqlx::Error> {
+        sqlx::query_scalar("SELECT record FROM orbigate_request_logs ORDER BY recorded_at DESC, request_id DESC LIMIT 50")
+            .fetch_all(&self.0).await
+    }
+
+    pub(crate) async fn log(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
+        sqlx::query_scalar("SELECT record FROM orbigate_request_logs WHERE request_id = $1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+    }
+
+    pub(crate) async fn exchange(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
+        sqlx::query_scalar("SELECT manifest FROM orbigate_http_exchanges WHERE request_id = $1")
+            .bind(id)
+            .fetch_optional(&self.0)
+            .await
+    }
+
+    pub(crate) async fn body_chunk(
+        &self,
+        id: &str,
+        leg: &str,
+        number: i64,
+    ) -> Result<Option<Vec<u8>>, sqlx::Error> {
+        sqlx::query_scalar("SELECT bytes FROM orbigate_http_bodies WHERE request_id = $1 AND leg = $2 AND chunk_number = $3")
+            .bind(id).bind(leg).bind(number).fetch_optional(&self.0).await
+    }
+
+    pub(crate) fn sinks(&self) -> PersistenceSinks {
+        let (logs, mut log_queue) = mpsc::channel::<Value>(1024);
+        let store = self.clone();
+        tokio::spawn(async move {
+            while let Some(record) = log_queue.recv().await {
+                let Some(id) = record["request_id"].as_str() else {
+                    continue;
+                };
+                if let Err(error) = sqlx::query(
+                    "INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING",
+                ).bind(id).bind(&record).execute(&store.0).await {
+                    tracing::warn!(request_id = id, %error, "Failed to persist request log");
+                }
+            }
+        });
+
+        let (exchanges, mut archive_queue) = mpsc::channel::<ArchivedExchange>(64);
+        let store = self.clone();
+        tokio::spawn(async move {
+            while let Some(exchange) = archive_queue.recv().await {
+                if let Err(error) = store.save_exchange(&exchange).await {
+                    tracing::warn!(request_id = %exchange.request_id, %error, "Failed to persist HTTP exchange; the local archive was retained");
+                }
+            }
+        });
+        PersistenceSinks { logs, exchanges }
+    }
+
+    async fn save_exchange(
+        &self,
+        exchange: &ArchivedExchange,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(exchange.directory.join("exchange.json")).await?)?;
+        if manifest["request_id"].as_str() != Some(&exchange.request_id) {
+            return Err(io::Error::other("archive manifest request ID mismatch").into());
+        }
+        let mut tx = self.0.begin().await?;
+        sqlx::query("INSERT INTO orbigate_http_exchanges (request_id, manifest) VALUES ($1, $2)")
+            .bind(&exchange.request_id)
+            .bind(&manifest)
+            .execute(&mut *tx)
+            .await?;
+        let mut entries = fs::read_dir(&exchange.directory).await?;
+        let mut buffer = vec![0u8; 64 * 1024];
+        while let Some(entry) = entries.next_entry().await? {
+            let name = entry.file_name();
+            let Some(leg) = name.to_str().and_then(|name| name.strip_suffix(".body")) else {
+                continue;
+            };
+            if !entry.file_type().await?.is_file() {
+                continue;
+            }
+            let mut input = fs::File::open(entry.path()).await?;
+            let mut chunk_number = 0_i64;
+            loop {
+                let count = input.read(&mut buffer).await?;
+                if count == 0 {
+                    break;
+                }
+                sqlx::query("INSERT INTO orbigate_http_bodies (request_id, leg, chunk_number, bytes) VALUES ($1, $2, $3, $4)")
+                    .bind(&exchange.request_id).bind(leg).bind(chunk_number).bind(&buffer[..count])
+                    .execute(&mut *tx).await?;
+                chunk_number += 1;
+            }
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_preserves_revisions_request_logs_and_archive_chunks() {
+        let database = std::env::var("ORBIGATE_TEST_DATABASE_URL").unwrap();
+        let root = PgPoolOptions::new().connect(&database).await.unwrap();
+        // The identifier consists of a fixed prefix and generated hexadecimal digits.
+        let schema = format!("orbigate_test_{}", uuid::Uuid::new_v4().simple());
+        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
+            .execute(&root)
+            .await
+            .unwrap();
+        let mut url = url::Url::parse(&database).unwrap();
+        url.query_pairs_mut()
+            .append_pair("options", &format!("-csearch_path={schema}"));
+
+        let fixture = tokio::spawn(async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let config = RoutingConfig::default();
+            assert_eq!(
+                store
+                    .replace(0, "bootstrap", &config)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .metadata
+                    .revision,
+                1
+            );
+            let (left, right) = tokio::join!(
+                store.replace(1, "management", &config),
+                store.replace(1, "management", &config)
+            );
+            assert_ne!(left.unwrap().is_some(), right.unwrap().is_some());
+            assert_eq!(store.latest().await.unwrap().unwrap().metadata.revision, 2);
+
+            let id = uuid::Uuid::new_v4().to_string();
+            let dir = std::env::temp_dir().join(format!("orbigate-store-{id}"));
+            fs::create_dir(&dir).await.unwrap();
+            let body = vec![b'a'; 70_000];
+            let manifest = json!({"request_id":id,"archive_state":"complete"});
+            fs::write(dir.join("exchange.json"), manifest.to_string())
+                .await
+                .unwrap();
+            fs::write(dir.join("client_response.body"), &body)
+                .await
+                .unwrap();
+            let sinks = store.sinks();
+            sinks
+                .logs
+                .send(json!({"request_id":id, "status":200, "usage":{"output":3}}))
+                .await
+                .unwrap();
+            sinks
+                .exchanges
+                .send(ArchivedExchange {
+                    request_id: id.clone(),
+                    directory: dir.clone(),
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(3), async {
+                loop {
+                    if store.log(&id).await.unwrap().is_some()
+                        && store.exchange(&id).await.unwrap().is_some()
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .unwrap();
+            drop(sinks);
+            fs::remove_dir_all(dir).await.unwrap();
+
+            let restarted = Store::connect(url.as_str()).await.unwrap();
+            assert_eq!(
+                restarted
+                    .history()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .map(|row| row.revision)
+                    .collect::<Vec<_>>(),
+                [2, 1]
+            );
+            assert_eq!(
+                restarted.log(&id).await.unwrap().unwrap()["usage"]["output"],
+                3
+            );
+            assert_eq!(restarted.exchange(&id).await.unwrap(), Some(manifest));
+            let mut restored = Vec::new();
+            let mut chunk_number = 0;
+            while let Some(chunk) = restarted
+                .body_chunk(&id, "client_response", chunk_number)
+                .await
+                .unwrap()
+            {
+                restored.extend(chunk);
+                chunk_number += 1;
+            }
+            assert!(chunk_number >= 2);
+            assert_eq!(restored, body);
+        })
+        .await;
+
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await
+            .unwrap();
+        fixture.unwrap();
+    }
+}

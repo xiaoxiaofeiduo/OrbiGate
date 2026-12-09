@@ -12,6 +12,8 @@ Optional traffic limits apply per client. Passive health is shared by routes tha
 
 Model routes share a request ID across logs, metrics collection, and the optional HTTP exchange archive. The SSE relay observes terminal events and provider usage while forwarding the original bytes. Prometheus scraping and archive storage are independently configured.
 
+The optional management listener stores append-only configuration revisions in PostgreSQL and swaps the active router after a successful commit. Database log and exchange writers consume separate queues. Exchange bodies are stored separately from request metadata and can be read by request ID and capture leg.
+
 ## Intended logical boundaries
 
 - **API:** HTTP routes, request/response types, and streaming protocol boundaries.

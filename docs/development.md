@@ -143,6 +143,38 @@ When fallback makes another attempt, the manifest adds `upstream_attempts` in di
 
 Use a private archive directory per gateway process. Completed and abandoned archives age out based on their directory modification time. Cleanup runs at startup and periodically. The default retention is seven days and the default archive byte limit is 1 GiB. When the write queue or disk budget is exhausted, requests continue and archive failures are reported in logs and `orbigate_archive_exchanges_total`. A manifest is published after the write queue processes its body data. An incomplete exchange is marked partial or failed if the manifest can be written.
 
+## PostgreSQL and the management API
+
+Set `ORBIGATE_DATABASE_URL` to the PostgreSQL connection URL and `ORBIGATE_ADMIN_API_KEY` to a separate management key. Enable the management listener in the startup file. The PostgreSQL role needs permission to create the initial tables and to read and insert records. Use certificate verification for remote connections, such as `sslmode=verify-full` in the connection URL.
+
+```toml
+[management]
+listen = "127.0.0.1:9091"
+database_url_env = "ORBIGATE_DATABASE_URL"
+api_key_env = "ORBIGATE_ADMIN_API_KEY"
+```
+
+On first startup, OrbiGate saves the routing, client access, traffic limits, and resilience configuration as revision 1. Later startups load the latest PostgreSQL revision. Listener addresses, logging, observability settings, and credentials stay in the startup environment or TOML. Omitting `[management]` keeps TOML-backed configuration.
+
+Authenticate management requests with `Authorization: Bearer <management-key>` on the management listener.
+
+| Method | Path | Result |
+|---|---|---|
+| GET | `/v1/admin/config` | Active revision and configuration |
+| PUT | `/v1/admin/config` | Validate and apply a complete configuration using `expected_revision` and `config` fields |
+| GET | `/v1/admin/config/revisions` | Latest 50 revisions with timestamps and source |
+| GET | `/v1/admin/config/revisions/{revision}` | Historical configuration |
+| GET | `/v1/admin/logs` | Latest 50 request logs and reported token usage |
+| GET | `/v1/admin/logs/{request_id}` | One request log by request ID |
+| GET | `/v1/admin/logs/{request_id}/exchange` | Archived exchange manifest when capture was enabled |
+| GET | `/v1/admin/logs/{request_id}/bodies/{leg}` | Raw bytes for a leg named in the manifest, with the `.body` suffix removed |
+
+To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests immediately. In-flight requests keep their prior routing snapshot. The update rebuilds per-client limits and upstream health counters. Run one management-enabled gateway per configuration database.
+
+The startup TOML's client and upstream credential references define which environment variables the management API may use. Add pre-provisioned references via `management.client_key_envs` and `management.upstream_key_envs` if they are needed after startup. PostgreSQL stores the references and configuration revisions. The gateway resolves their values from the environment when it validates a revision.
+
+Request completion logs, including gateway rejections and classified usage, are written asynchronously to PostgreSQL. With `archive_dir` enabled, completed local archives are also uploaded, with bodies stored in chunks and each exchange committed as a single transaction. Database queue or write failures are logged while request forwarding continues. The local archive retention settings apply to the filesystem. Manage PostgreSQL retention separately.
+
 ## Verify
 
 ```bash
@@ -150,6 +182,8 @@ cargo fmt --all -- --check
 cargo check --all-targets
 cargo test --all-targets
 ```
+
+With `ORBIGATE_TEST_DATABASE_URL` set to a PostgreSQL test database, run `cargo test --bin orbigate postgres_preserves_revisions_request_logs_and_archive_chunks -- --ignored`. The test creates and removes its own schema.
 
 ## Health check
 

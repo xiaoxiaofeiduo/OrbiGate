@@ -1,5 +1,10 @@
 mod config;
+mod management;
+mod store;
 
+use std::{io, net::SocketAddr};
+
+use axum::Router;
 use config::Config;
 use orbigate::{app, routed_app, Observer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
@@ -12,26 +17,47 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let observer = Observer::new(config.observability.archive()?)?;
-    let gateway = if let Some((pool, access)) = config.take_routes()? {
-        routed_app(pool, access, observer.clone())
+    let archive = config.observability.archive()?;
+    let routing = config.take_routing();
+    let (gateway, observer, admin) = if let Some(settings) = config.management.take() {
+        let managed = management::start(settings, routing, archive).await?;
+        (
+            managed.gateway,
+            managed.observer,
+            Some((managed.listen, managed.admin)),
+        )
     } else {
-        app()
+        let observer = Observer::new(archive)?;
+        let gateway = match routing.build(None)? {
+            Some((pool, access)) => routed_app(pool, access, observer.clone()),
+            None => app(),
+        };
+        (gateway, observer, None)
     };
 
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "OrbiGate is listening");
-    if let Some(metrics_listen) = config.observability.metrics_listen {
-        let metrics = tokio::net::TcpListener::bind(metrics_listen).await?;
-        let metrics_addr = metrics.local_addr()?;
-        tracing::info!(%metrics_addr, "Prometheus metrics listener ready");
-        tokio::try_join!(
-            axum::serve(listener, gateway),
-            axum::serve(metrics, observer.metrics_router())
-        )?;
-    } else {
-        axum::serve(listener, gateway).await?;
-    }
+    let metrics = config
+        .observability
+        .metrics_listen
+        .map(|addr| (addr, observer.metrics_router()));
+    tokio::try_join!(
+        axum::serve(listener, gateway),
+        serve_auxiliary(metrics, "Prometheus metrics"),
+        serve_auxiliary(admin, "Management API")
+    )?;
     Ok(())
+}
+
+async fn serve_auxiliary(
+    service: Option<(SocketAddr, Router)>,
+    name: &'static str,
+) -> io::Result<()> {
+    let Some((listen, router)) = service else {
+        return Ok(());
+    };
+    let listener = tokio::net::TcpListener::bind(listen).await?;
+    tracing::info!(service = name, addr = %listener.local_addr()?, "Auxiliary listener ready");
+    axum::serve(listener, router).await
 }

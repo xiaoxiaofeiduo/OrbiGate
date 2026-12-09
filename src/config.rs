@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env,
     error::Error,
     fs,
@@ -12,7 +13,8 @@ use orbigate::{
     AccessControl, ArchiveConfig, ClientAccess, ClientLimits, Protocol, ResiliencePolicy, Upstream,
     UpstreamInstance, UpstreamPool,
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
@@ -26,9 +28,117 @@ pub(crate) struct Config {
     access: AccessConfig,
     pub(crate) observability: ObservabilityConfig,
     resilience: ResilienceConfig,
+    pub(crate) management: Option<ManagementConfig>,
 }
 
 #[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ManagementConfig {
+    pub(crate) listen: SocketAddr,
+    pub(crate) database_url_env: String,
+    pub(crate) api_key_env: String,
+    upstream_key_envs: Vec<String>,
+    client_key_envs: Vec<String>,
+}
+
+impl Default for ManagementConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], 9091)),
+            database_url_env: "ORBIGATE_DATABASE_URL".into(),
+            api_key_env: "ORBIGATE_ADMIN_API_KEY".into(),
+            upstream_key_envs: Vec::new(),
+            client_key_envs: Vec::new(),
+        }
+    }
+}
+
+pub(crate) struct CredentialScope {
+    upstream: HashSet<String>,
+    clients: HashSet<String>,
+    admin_digest: [u8; 32],
+}
+
+impl ManagementConfig {
+    pub(crate) fn credential_scope(
+        &self,
+        bootstrap: &RoutingConfig,
+        admin_key: &str,
+    ) -> Result<CredentialScope, String> {
+        let mut upstream: HashSet<_> = self.upstream_key_envs.iter().cloned().collect();
+        upstream.extend(
+            bootstrap
+                .upstreams
+                .iter()
+                .filter_map(|source| source.api_key_env.clone()),
+        );
+        if let Some(source) = &bootstrap.upstream {
+            upstream.insert(
+                source
+                    .api_key_env
+                    .clone()
+                    .unwrap_or_else(|| "ORBIGATE_UPSTREAM_API_KEY".into()),
+            );
+        }
+        let mut clients: HashSet<_> = self.client_key_envs.iter().cloned().collect();
+        clients.extend(
+            bootstrap
+                .access
+                .clients
+                .iter()
+                .map(|client| client.api_key_env.clone()),
+        );
+        if self.database_url_env == self.api_key_env
+            || upstream
+                .union(&clients)
+                .any(|name| name == &self.database_url_env || name == &self.api_key_env)
+            || !upstream.is_disjoint(&clients)
+        {
+            return Err("management, PostgreSQL, upstream, and gateway clients require separate credential references".into());
+        }
+        Ok(CredentialScope {
+            upstream,
+            clients,
+            admin_digest: Sha256::digest(admin_key.as_bytes()).into(),
+        })
+    }
+}
+
+impl CredentialScope {
+    fn check(&self, name: &str, upstream: bool) -> Result<(), String> {
+        let allowed = if upstream {
+            &self.upstream
+        } else {
+            &self.clients
+        };
+        if !allowed.contains(name) {
+            return Err(format!(
+                "credential reference {name} is outside the management credential scope"
+            ));
+        }
+        Ok(())
+    }
+
+    fn check_value(&self, value: &str) -> Result<(), String> {
+        if self.admin_digest == <[u8; 32]>::from(Sha256::digest(value.as_bytes())) {
+            return Err(
+                "gateway and upstream credentials must be separate from the management key".into(),
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct RoutingConfig {
+    upstream: Option<UpstreamConfig>,
+    upstreams: Vec<UpstreamConfig>,
+    access: AccessConfig,
+    resilience: ResilienceConfig,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct ResilienceConfig {
     max_attempts: NonZeroUsize,
@@ -87,13 +197,13 @@ impl ObservabilityConfig {
     }
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AccessConfig {
     clients: Vec<ClientConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     name: String,
@@ -104,15 +214,25 @@ struct ClientConfig {
 }
 
 impl AccessConfig {
-    fn load(&self, upstream_keys: &[String]) -> Result<AccessControl, Box<dyn Error>> {
+    fn load(
+        &self,
+        upstream_keys: &[String],
+        scope: Option<&CredentialScope>,
+    ) -> Result<AccessControl, Box<dyn Error>> {
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
+            if let Some(scope) = scope {
+                scope.check(&client.api_key_env, false)?;
+            }
             let key = optional_env(&client.api_key_env)?.ok_or_else(|| {
                 format!(
                     "{} must be set for gateway client {}",
                     client.api_key_env, client.name
                 )
             })?;
+            if let Some(scope) = scope {
+                scope.check_value(&key)?;
+            }
             if upstream_keys.contains(&key) {
                 return Err(format!(
                     "gateway client {} must use a separate key from the upstream",
@@ -161,7 +281,7 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct UpstreamConfig {
     name: Option<String>,
@@ -199,10 +319,16 @@ impl UpstreamConfig {
         Ok(())
     }
 
-    fn build(self) -> Result<(UpstreamInstance, Option<String>), Box<dyn Error>> {
+    fn build(
+        self,
+        scope: Option<&CredentialScope>,
+    ) -> Result<(UpstreamInstance, Option<String>), Box<dyn Error>> {
         let name = self.name.unwrap_or_else(|| "default".into());
         let key = match self.api_key_env {
             Some(env) => {
+                if let Some(scope) = scope {
+                    scope.check(&env, true)?;
+                }
                 let key = optional_env(&env)?
                     .ok_or_else(|| format!("{env} must be set for upstream {name}"))?;
                 validate_key(&env, &key)?;
@@ -210,6 +336,9 @@ impl UpstreamConfig {
             }
             None => self.api_key,
         };
+        if let (Some(scope), Some(key)) = (scope, key.as_deref()) {
+            scope.check_value(key)?;
+        }
         let models = match self.model {
             Some(model) => vec![model],
             None => self.models,
@@ -268,13 +397,8 @@ impl Config {
                 .map_err(|_| "ORBIGATE_LISTEN must be an IP address and port")?;
         }
 
+        validate_sources(config.upstream.as_ref(), &config.upstreams)?;
         if let Some(upstream) = &mut config.upstream {
-            if !config.upstreams.is_empty() {
-                return Err(
-                    "choose one upstream configuration format ([upstream] or [[upstreams]])".into(),
-                );
-            }
-            upstream.validate()?;
             if upstream.api_key_env.is_none() {
                 if let Some(key) = &api_key {
                     validate_key("ORBIGATE_UPSTREAM_API_KEY", key)?;
@@ -282,26 +406,51 @@ impl Config {
                 upstream.api_key = api_key;
             }
         }
-        for upstream in &config.upstreams {
-            if upstream
-                .name
-                .as_deref()
-                .is_none_or(|name| name.trim().is_empty())
-            {
-                return Err("each [[upstreams]] entry needs a nonempty name".into());
-            }
-            upstream.validate()?;
-        }
-
         Ok(config)
     }
 
+    pub(crate) fn take_routing(&mut self) -> RoutingConfig {
+        RoutingConfig {
+            upstream: self.upstream.take(),
+            upstreams: std::mem::take(&mut self.upstreams),
+            access: std::mem::take(&mut self.access),
+            resilience: std::mem::take(&mut self.resilience),
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn take_routes(
         &mut self,
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
-        let sources = match self.upstream.take() {
+        self.take_routing().build(None)
+    }
+
+    pub(crate) fn log_filter(&self) -> Result<EnvFilter, Box<dyn Error>> {
+        let configured = EnvFilter::try_new(&self.logging.level)
+            .map_err(|error| format!("invalid logging.level: {error}"))?;
+        Ok(EnvFilter::try_from_default_env().unwrap_or(configured))
+    }
+}
+
+impl RoutingConfig {
+    pub(crate) fn build(
+        self,
+        scope: Option<&CredentialScope>,
+    ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
+        validate_sources(self.upstream.as_ref(), &self.upstreams)?;
+        let sources = match self.upstream {
+            Some(mut upstream) if scope.is_some() && upstream.api_key_env.is_none() => {
+                if let Some(key) = optional_env("ORBIGATE_UPSTREAM_API_KEY")? {
+                    if let Some(scope) = scope {
+                        scope.check("ORBIGATE_UPSTREAM_API_KEY", true)?;
+                    }
+                    validate_key("ORBIGATE_UPSTREAM_API_KEY", &key)?;
+                    upstream.api_key = Some(key);
+                }
+                vec![upstream]
+            }
             Some(upstream) => vec![upstream],
-            None => std::mem::take(&mut self.upstreams),
+            None => self.upstreams,
         };
         if sources.is_empty() {
             return Ok(None);
@@ -309,7 +458,7 @@ impl Config {
         let mut instances = Vec::with_capacity(sources.len());
         let mut keys = Vec::new();
         for source in sources {
-            let (instance, key) = source.build()?;
+            let (instance, key) = source.build(scope)?;
             instances.push(instance);
             keys.extend(key);
         }
@@ -318,15 +467,34 @@ impl Config {
             consecutive_failures: self.resilience.consecutive_failures,
             cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
         });
-        let access = self.access.load(&keys)?;
+        let access = self.access.load(&keys, scope)?;
         Ok(Some((pool, access)))
     }
+}
 
-    pub(crate) fn log_filter(&self) -> Result<EnvFilter, Box<dyn Error>> {
-        let configured = EnvFilter::try_new(&self.logging.level)
-            .map_err(|error| format!("invalid logging.level: {error}"))?;
-        Ok(EnvFilter::try_from_default_env().unwrap_or(configured))
+fn validate_sources(
+    upstream: Option<&UpstreamConfig>,
+    upstreams: &[UpstreamConfig],
+) -> Result<(), Box<dyn Error>> {
+    if let Some(upstream) = upstream {
+        if !upstreams.is_empty() {
+            return Err(
+                "choose one upstream configuration format ([upstream] or [[upstreams]])".into(),
+            );
+        }
+        upstream.validate()?;
     }
+    for upstream in upstreams {
+        if upstream
+            .name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err("each [[upstreams]] entry needs a nonempty name".into());
+        }
+        upstream.validate()?;
+    }
+    Ok(())
 }
 
 fn validate_key(env: &str, value: &str) -> Result<(), Box<dyn Error>> {
@@ -354,6 +522,12 @@ fn validate_base_url(url: &Url, name: &str) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+pub(crate) fn required_env(name: &str) -> Result<String, Box<dyn Error>> {
+    optional_env(name)?
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| format!("{name} must be set").into())
+}
+
 fn optional_env(name: &str) -> Result<Option<String>, Box<dyn Error>> {
     match env::var(name) {
         Ok(value) => Ok(Some(value)),
@@ -364,11 +538,43 @@ fn optional_env(name: &str) -> Result<Option<String>, Box<dyn Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::Config;
+    use super::{Config, ManagementConfig, RoutingConfig};
     use orbigate::Protocol;
 
     const EXAMPLE: &str = include_str!("../config/example.toml");
     const NAMED_UPSTREAM: &str = "\n[[upstreams]]\nname = 'first'\nbase_url = 'http://127.0.0.1:8001/v1'\nmodels = ['shared', 'first-only']\nprotocols = ['chat_completions']\ntimeout_secs = 30\n";
+
+    #[test]
+    fn persistent_configuration_excludes_legacy_key_material() {
+        let mut config = Config::parse(EXAMPLE, None, Some("private-test-value".into())).unwrap();
+        let serialized = serde_json::to_string(&config.take_routing()).unwrap();
+        assert!(!serialized.contains("private-test-value"));
+        assert!(!serialized.contains("\"api_key\":"));
+        let restored: RoutingConfig = serde_json::from_str(&serialized).unwrap();
+        assert!(restored.upstream.unwrap().api_key.is_none());
+    }
+
+    #[test]
+    fn management_limits_configuration_to_separate_bootstrap_credential_scopes() {
+        let mut config = Config::parse(EXAMPLE, None, None).unwrap();
+        let routing = config.take_routing();
+        let settings = ManagementConfig::default();
+        let scope = settings
+            .credential_scope(&routing, "management-key")
+            .unwrap();
+        assert!(scope.check("ORBIGATE_GATEWAY_API_KEY", false).is_ok());
+        assert!(scope.check("ORBIGATE_GATEWAY_API_KEY", true).is_err());
+        assert!(scope.check("ORBIGATE_DATABASE_URL", true).is_err());
+        assert!(scope.check("ORBIGATE_ADMIN_API_KEY", false).is_err());
+        assert!(scope.check_value("management-key").is_err());
+        let settings = ManagementConfig {
+            upstream_key_envs: vec!["ORBIGATE_DATABASE_URL".into()],
+            ..settings
+        };
+        assert!(settings
+            .credential_scope(&routing, "management-key")
+            .is_err());
+    }
 
     #[test]
     fn empty_config_uses_existing_defaults() {

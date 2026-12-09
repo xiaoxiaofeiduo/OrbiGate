@@ -29,3 +29,11 @@ models = ["deepseek-flash"]
 # archive_dir = "/path/to/private/archive"
 # archive_retention_days = 7
 # archive_max_bytes = 1073741824
+
+# Enable PostgreSQL and the separate management listener when needed.
+# [management]
+# listen = "127.0.0.1:9091"
+# database_url_env = "ORBIGATE_DATABASE_URL"
+# api_key_env = "ORBIGATE_ADMIN_API_KEY"
+# upstream_key_envs = []
+# client_key_envs = []

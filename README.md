@@ -15,7 +15,7 @@
 
 OrbiGate is an open-source, Rust-based AI Gateway and management platform. It aims to provide a unified entry point for model providers and self-hosted inference services, with routing, access control, traffic governance, and observability.
 
-> **Project status:** Early development. The capabilities below describe the intended direction; they are not all implemented yet.
+> OrbiGate is in early development. A single-node gateway and management API are available for evaluation.
 
 ### Goals
 
@@ -26,17 +26,18 @@ OrbiGate is an open-source, Rust-based AI Gateway and management platform. It ai
 - Expose operational metrics and structured traces.
 - Keep the core small, modular, and maintainable.
 
-### Planned capabilities
+### Capabilities
 
-| Area | Planned capabilities | Status |
+| Area | Capabilities | Status |
 |---|---|---|
-| Gateway API | OpenAI-compatible chat and model endpoints; streaming | Planned |
-| Providers | Hosted providers and self-hosted inference endpoints | Planned |
+| Gateway API | Models, Chat Completions, Responses, Anthropic Messages, and SSE | Available |
+| Providers | Configurable hosted and self-hosted endpoints that support the gateway protocols | Available |
 | Routing | Model and protocol routing, round-robin instance selection | Available |
 | Resilience | Timeouts, bounded fallback, passive upstream ejection | Available |
-| Access | API keys, tenants, quotas, rate limits | Planned |
+| Access | Client API keys, model permissions, and per-client rate and concurrency limits | Available |
+| Tenant governance | Tenant isolation and usage quotas | Planned |
 | Observability | Request logs, Prometheus metrics, token usage, optional exchange archive | Available |
-| Management | Provider, model, route, and tenant management APIs | Planned |
+| Management | Versioned gateway configuration and request log API backed by PostgreSQL | Available |
 
 ### Initial technology direction
 
@@ -44,8 +45,8 @@ OrbiGate is an open-source, Rust-based AI Gateway and management platform. It ai
 - Tokio
 - Axum / Hyper
 - Serde
-- PostgreSQL (planned for persistent configuration and usage data)
-- Prometheus and `tracing` (planned for observability)
+- PostgreSQL for persistent configuration, request logs, and usage data
+- Prometheus and `tracing` for observability
 
 Dependencies will be introduced when the corresponding feature is implemented. Avoid adding infrastructure before it is needed.
 
@@ -103,7 +104,7 @@ License selection is pending. No license grant is made by this initial scaffold.
 
 OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平台，目标是为托管模型供应商和自部署推理服务提供统一接入入口，并逐步提供模型路由、访问控制、流量治理和可观测能力。
 
-> **项目状态：** 初始开发阶段。下列能力是项目规划，不代表已经实现。
+> OrbiGate 处于早期开发阶段，单节点网关和管理 API 已可试用。
 
 ### 项目目标
 
@@ -114,17 +115,18 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 - 暴露运行指标和结构化追踪信息。
 - 保持核心实现简洁、模块化、易维护。
 
-### 规划能力
+### 功能与进度
 
-| 领域 | 规划能力 | 状态 |
+| 领域 | 能力 | 状态 |
 |---|---|---|
-| 网关 API | OpenAI 兼容接口、流式响应 | 规划中 |
-| Provider | 云端供应商及自部署推理服务适配 | 规划中 |
+| 网关 API | 模型列表、Chat Completions、Responses、Anthropic Messages 和 SSE 流式响应 | 已支持 |
+| Provider | 可配置支持对应协议的云端与自部署推理服务 | 已支持 |
 | 路由 | 按模型和协议选择实例、轮询负载均衡 | 已支持 |
 | 可靠性 | 超时、受控回退、上游故障摘除 | 已支持 |
-| 访问控制 | API Key、租户、配额、限流 | 规划中 |
+| 访问控制 | 客户端 API Key、模型权限、按客户端限流和并发限制 | 已支持 |
+| 租户治理 | 租户隔离与用量配额 | 规划中 |
 | 可观测性 | 请求日志、Prometheus 指标、分类 token 用量、可选报文归档 | 已支持 |
-| 管理能力 | 供应商、模型、路由和租户管理 API | 规划中 |
+| 管理能力 | PostgreSQL 配置版本管理和请求日志查询 | 已支持 |
 
 ### 初始技术方向
 
@@ -132,8 +134,8 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 - Tokio
 - Axum / Hyper
 - Serde
-- PostgreSQL（规划用于持久化配置和用量数据）
-- Prometheus 与 `tracing`（规划用于可观测性）
+- PostgreSQL 持久化配置、请求日志和用量数据
+- Prometheus 与 `tracing` 提供可观测性
 
 按功能实际需要逐步引入依赖，避免提前增加不必要的基础设施。
 
