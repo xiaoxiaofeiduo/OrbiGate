@@ -5,33 +5,66 @@ use futures_util::stream;
 use reqwest::Response;
 use tokio::time::timeout;
 
-use crate::upstream::Protocol;
+use crate::{
+    archive::Leg,
+    observe::{Exchange, Observation},
+    upstream::Protocol,
+    usage::UsageAccumulator,
+};
 
-pub(crate) fn body(response: Response, protocol: Protocol, read_timeout: Duration) -> Body {
+const MAX_EVENT_BYTES: usize = 1024 * 1024;
+
+pub(crate) fn body(
+    response: Response,
+    protocol: Protocol,
+    read_timeout: Duration,
+    observation: Option<Observation>,
+) -> Body {
     Body::from_stream(stream::try_unfold(
-        (response, EndEvent::default()),
-        move |(mut response, mut end)| async move {
+        (response, EndEvent::default(), observation),
+        move |(mut response, mut end, observation)| async move {
+            let context = observation.as_deref();
             let chunk = match timeout(read_timeout, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) if end.finished => {
+                    if let Some(context) = context {
+                        context.end_leg(Leg::UpstreamResponse);
+                    }
+                    return Ok(None);
+                }
                 _ if end.finished => return Ok(None),
                 Ok(Ok(None)) => {
+                    if let Some(context) = context {
+                        context.outcome("stream_truncated");
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "upstream SSE ended before a terminal event",
-                    ))
+                    ));
                 }
-                Ok(Err(error)) => return Err(io::Error::other(error)),
+                Ok(Err(error)) => {
+                    if let Some(context) = context {
+                        context.outcome("upstream_stream_error");
+                    }
+                    return Err(io::Error::other(error));
+                }
                 Err(_) => {
+                    if let Some(context) = context {
+                        context.outcome("stream_timeout");
+                    }
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,
                         "upstream SSE read timed out",
-                    ))
+                    ));
                 }
             };
-            if !end.finished {
-                end.observe(protocol, &chunk);
+            if let Some(context) = context.filter(|context| context.capturing()) {
+                context.body(Leg::UpstreamResponse, chunk.clone());
             }
-            Ok(Some((chunk, (response, end))))
+            if !end.finished {
+                end.observe(protocol, &chunk, context);
+            }
+            Ok(Some((chunk, (response, end, observation))))
         },
     ))
 }
@@ -39,29 +72,39 @@ pub(crate) fn body(response: Response, protocol: Protocol, read_timeout: Duratio
 #[derive(Default)]
 struct EndEvent {
     line: Vec<u8>,
+    line_overflow: bool,
     saw_line: bool,
     after_cr: bool,
     has_data: bool,
     done_data: bool,
-    terminal_name: bool,
+    event: Vec<u8>,
+    data: Vec<u8>,
+    event_limit: bool,
+    usage: UsageAccumulator,
     finished: bool,
 }
 
 impl EndEvent {
-    fn observe(&mut self, protocol: Protocol, chunk: &[u8]) {
+    fn observe(&mut self, protocol: Protocol, chunk: &[u8], context: Option<&Exchange>) {
+        let limit = if context.is_some() {
+            MAX_EVENT_BYTES + 6
+        } else {
+            64
+        };
         for &byte in chunk {
             match byte {
                 b'\r' => {
-                    self.finish_line(protocol);
+                    self.finish_line(protocol, context);
                     self.after_cr = true;
                 }
                 b'\n' if self.after_cr => self.after_cr = false,
-                b'\n' => self.finish_line(protocol),
+                b'\n' => self.finish_line(protocol, context),
                 _ => {
                     self.after_cr = false;
-                    // Terminal fields are short. Long data lines still pass through unchanged.
-                    if self.line.len() < 64 {
+                    if self.line.len() < limit {
                         self.line.push(byte);
+                    } else {
+                        self.line_overflow = true;
                     }
                 }
             }
@@ -71,17 +114,63 @@ impl EndEvent {
         }
     }
 
-    fn finish_line(&mut self, protocol: Protocol) {
+    fn finish_line(&mut self, protocol: Protocol, context: Option<&Exchange>) {
         let mut line = self.line.as_slice();
         if !self.saw_line {
             line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
             self.saw_line = true;
         }
         if line.is_empty() {
-            self.finished = self.has_data && (self.terminal_name || self.done_data);
+            let mut terminal = match self.event.as_slice() {
+                b"error" => Some("upstream_stream_error"),
+                b"response.incomplete" if protocol == Protocol::Responses => {
+                    Some("upstream_incomplete")
+                }
+                b"response.failed" if protocol == Protocol::Responses => {
+                    Some("upstream_stream_error")
+                }
+                b"response.completed" if protocol == Protocol::Responses => Some("success"),
+                b"message_stop" if protocol == Protocol::Messages => Some("success"),
+                _ if self.done_data => Some("success"),
+                _ => None,
+            };
+            if let Some(context) = context.filter(|_| self.has_data) {
+                let event = if self.event_limit {
+                    context.usage_limit();
+                    Default::default()
+                } else {
+                    self.usage.observe(protocol, &self.data)
+                };
+                if event.error {
+                    terminal = Some("upstream_stream_error");
+                }
+                if !self.done_data
+                    && !event.ping
+                    && !event.error
+                    && self.event != b"ping"
+                    && self.event != b"error"
+                    && (!self.data.is_empty() || self.event_limit)
+                {
+                    context.first_event();
+                }
+                if let Some(outcome) = terminal.filter(|outcome| *outcome != "success") {
+                    context.outcome(outcome);
+                }
+                if event.has_usage || terminal.is_some() {
+                    context.usage(
+                        self.usage.usage(protocol),
+                        terminal.is_some()
+                            && !self.event_limit
+                            && ((!event.error && self.event != b"error") || event.has_usage),
+                    );
+                }
+            }
+            self.finished = self.has_data && terminal.is_some();
             self.has_data = false;
             self.done_data = false;
-            self.terminal_name = false;
+            self.event.clear();
+            self.data.clear();
+            self.event_limit = false;
         } else {
             let mut parts = line.splitn(2, |&byte| byte == b':');
             let field = parts.next().unwrap_or_default();
@@ -89,26 +178,33 @@ impl EndEvent {
             let value = value.strip_prefix(b" ").unwrap_or(value);
             match field {
                 b"event" => {
-                    self.terminal_name = value == b"error"
-                        || match protocol {
-                            Protocol::ChatCompletions => false,
-                            Protocol::Responses => matches!(
-                                value,
-                                b"response.completed" | b"response.incomplete" | b"response.failed"
-                            ),
-                            Protocol::Messages => value == b"message_stop",
-                        };
+                    self.event.clear();
+                    if value.len() <= 64 {
+                        self.event.extend_from_slice(value);
+                    }
                 }
                 b"data" => {
                     self.done_data = protocol == Protocol::ChatCompletions
                         && !self.has_data
                         && value == b"[DONE]";
+                    if context.is_some() && !self.event_limit {
+                        let combined = self.data.len() + value.len() + usize::from(self.has_data);
+                        if combined > MAX_EVENT_BYTES || self.line_overflow {
+                            self.event_limit = true;
+                        } else {
+                            if self.has_data {
+                                self.data.push(b'\n');
+                            }
+                            self.data.extend_from_slice(value);
+                        }
+                    }
                     self.has_data = true;
                 }
                 _ => {}
             }
         }
         self.line.clear();
+        self.line_overflow = false;
     }
 }
 
@@ -132,7 +228,7 @@ mod tests {
         ] {
             let mut end = EndEvent::default();
             for byte in event.chunks(1) {
-                end.observe(protocol, byte);
+                end.observe(protocol, byte, None);
             }
             assert!(end.finished);
         }
@@ -144,6 +240,7 @@ mod tests {
         end.observe(
             Protocol::ChatCompletions,
             b": data: [DONE]\n\ndata: [DONE]\ndata: second line\n\n",
+            None,
         );
         assert!(!end.finished);
 
@@ -151,6 +248,7 @@ mod tests {
         end.observe(
             Protocol::Messages,
             b"event: message_stop\n\nevent: message_delta\ndata: {\"text\":\"message_stop\"}\n\n",
+            None,
         );
         assert!(!end.finished);
     }

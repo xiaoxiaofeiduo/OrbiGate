@@ -14,6 +14,7 @@ use axum::{
 use serde_json::{json, Value};
 
 use crate::{
+    observe::{self, Observation},
     sse,
     upstream::{Protocol, UpstreamError, UpstreamResponse},
     AccessControl, ClientAccess, Upstream,
@@ -72,6 +73,9 @@ async fn authenticate(
         return ([(WWW_AUTHENTICATE, "Bearer")], response).into_response();
     };
     tracing::debug!(client = %client.name(), "Gateway client authenticated");
+    if let Some(observation) = request.extensions().get::<Observation>().cloned() {
+        request = observe::authenticated(&observation, request, client.name());
+    }
     request.extensions_mut().insert(client);
     next.run(request).await
 }
@@ -100,22 +104,41 @@ async fn models(
 async fn chat_completions(
     State(upstream): State<Upstream>,
     client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    forward(upstream, Protocol::ChatCompletions, None, client, request).await
+    forward(
+        upstream,
+        Protocol::ChatCompletions,
+        None,
+        client,
+        observation,
+        request,
+    )
+    .await
 }
 
 async fn responses(
     State(upstream): State<Upstream>,
     client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    forward(upstream, Protocol::Responses, None, client, request).await
+    forward(
+        upstream,
+        Protocol::Responses,
+        None,
+        client,
+        observation,
+        request,
+    )
+    .await
 }
 
 async fn messages(
     State(upstream): State<Upstream>,
     client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
     headers: HeaderMap,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
@@ -124,6 +147,7 @@ async fn messages(
         Protocol::Messages,
         Some(&headers),
         client,
+        observation,
         request,
     )
     .await
@@ -134,8 +158,10 @@ async fn forward(
     protocol: Protocol,
     headers: Option<&HeaderMap>,
     client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let observation = observation.map(|Extension(observation)| observation);
     let Json(request) = match request {
         Ok(payload) => payload,
         Err(error) => {
@@ -155,6 +181,11 @@ async fn forward(
             "model must be a nonempty string",
         );
     };
+    if let (Some(observation), Some(stream)) =
+        (&observation, request.get("stream").and_then(Value::as_bool))
+    {
+        observation.stream_requested(stream);
+    }
     if client.is_some_and(|Extension(client)| !client.allows(model)) {
         return api_error(
             protocol,
@@ -197,7 +228,20 @@ async fn forward(
         }
     };
 
-    match upstream.forward(protocol, &request, headers, stream).await {
+    if let Some(observation) = &observation {
+        observation.configure(upstream.model(), stream);
+    }
+    let response = upstream
+        .forward(protocol, &request, headers, stream, observation.as_deref())
+        .await;
+    if let (Some(observation), Err(error)) = (&observation, &response) {
+        observation.outcome(match error {
+            UpstreamError::Timeout => "upstream_timeout",
+            UpstreamError::Transport => "upstream_transport_error",
+            UpstreamError::BadGateway => "upstream_invalid_response",
+        });
+    }
+    match response {
         Ok(UpstreamResponse::Json(status, body)) => {
             (status, [(CONTENT_TYPE, "application/json")], body).into_response()
         }
@@ -208,7 +252,7 @@ async fn forward(
         }) => (
             response.status(),
             [(CONTENT_TYPE, content_type)],
-            sse::body(response, protocol, read_timeout),
+            sse::body(response, protocol, read_timeout, observation),
         )
             .into_response(),
         Err(UpstreamError::Timeout) => api_error(
@@ -217,7 +261,7 @@ async fn forward(
             "upstream_timeout",
             "The upstream request timed out",
         ),
-        Err(UpstreamError::BadGateway) => api_error(
+        Err(UpstreamError::BadGateway | UpstreamError::Transport) => api_error(
             protocol,
             StatusCode::BAD_GATEWAY,
             "upstream_error",

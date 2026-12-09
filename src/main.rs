@@ -3,7 +3,7 @@ mod config;
 use std::time::Duration;
 
 use config::Config;
-use orbigate::{app, app_with_access, Upstream};
+use orbigate::{app, observed_app, Observer, Upstream};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -14,6 +14,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
+    let observer = Observer::new(config.observability.archive()?)?;
     let gateway = if let Some(upstream) = config.upstream {
         let access = config.access.load(upstream.api_key.as_deref())?;
         let timeout_secs = upstream.timeout_secs.get();
@@ -30,7 +31,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             api_key_configured = upstream.api_key.is_some(),
             "Upstream configuration loaded"
         );
-        app_with_access(provider, access)
+        observed_app(provider, access, observer.clone())
     } else {
         app()
     };
@@ -38,6 +39,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
     let addr = listener.local_addr()?;
     tracing::info!(%addr, "OrbiGate is listening");
-    axum::serve(listener, gateway).await?;
+    if let Some(metrics_listen) = config.observability.metrics_listen {
+        let metrics = tokio::net::TcpListener::bind(metrics_listen).await?;
+        let metrics_addr = metrics.local_addr()?;
+        tracing::info!(%metrics_addr, "Prometheus metrics listener ready");
+        tokio::try_join!(
+            axum::serve(listener, gateway),
+            axum::serve(metrics, observer.metrics_router())
+        )?;
+    } else {
+        axum::serve(listener, gateway).await?;
+    }
     Ok(())
 }

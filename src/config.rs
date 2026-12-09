@@ -1,6 +1,14 @@
-use std::{env, error::Error, fs, net::SocketAddr, num::NonZeroU64, path::Path};
+use std::{
+    env,
+    error::Error,
+    fs,
+    net::SocketAddr,
+    num::NonZeroU64,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
-use orbigate::{AccessControl, ClientAccess};
+use orbigate::{AccessControl, ArchiveConfig, ClientAccess};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -12,6 +20,48 @@ pub(crate) struct Config {
     logging: LoggingConfig,
     pub(crate) upstream: Option<UpstreamConfig>,
     pub(crate) access: AccessConfig,
+    pub(crate) observability: ObservabilityConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct ObservabilityConfig {
+    pub(crate) metrics_listen: Option<SocketAddr>,
+    archive_dir: Option<PathBuf>,
+    archive_retention_days: NonZeroU64,
+    archive_max_bytes: NonZeroU64,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            metrics_listen: None,
+            archive_dir: None,
+            archive_retention_days: NonZeroU64::new(7).unwrap(),
+            archive_max_bytes: NonZeroU64::new(1024 * 1024 * 1024).unwrap(),
+        }
+    }
+}
+
+impl ObservabilityConfig {
+    pub(crate) fn archive(&self) -> Result<Option<ArchiveConfig>, Box<dyn Error>> {
+        let Some(directory) = &self.archive_dir else {
+            return Ok(None);
+        };
+        if directory.as_os_str().is_empty() {
+            return Err("observability.archive_dir must not be empty".into());
+        }
+        let seconds = self
+            .archive_retention_days
+            .get()
+            .checked_mul(86_400)
+            .ok_or("observability.archive_retention_days is too large")?;
+        Ok(Some(ArchiveConfig {
+            directory: directory.clone(),
+            retention: Duration::from_secs(seconds),
+            max_bytes: self.archive_max_bytes.get(),
+        }))
+    }
 }
 
 #[derive(Default, Deserialize)]

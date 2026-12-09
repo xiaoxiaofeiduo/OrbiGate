@@ -1,5 +1,6 @@
 use std::{error::Error, time::Duration};
 
+use axum::body::Bytes;
 use reqwest::{
     header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE},
     redirect::Policy,
@@ -9,6 +10,8 @@ use serde::de::IgnoredAny;
 use serde_json::Value;
 use tokio::time::timeout;
 use url::Url;
+
+use crate::{archive::Leg, observe::Exchange, usage::UsageAccumulator};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
@@ -70,6 +73,7 @@ impl Upstream {
         request: &Value,
         incoming_headers: Option<&HeaderMap>,
         stream: bool,
+        observation: Option<&Exchange>,
     ) -> Result<UpstreamResponse, UpstreamError> {
         let url = match protocol {
             Protocol::ChatCompletions => &self.chat_url,
@@ -103,19 +107,43 @@ impl Upstream {
         } else if let Some(bearer) = &self.bearer {
             outgoing = outgoing.header(AUTHORIZATION, bearer.clone());
         }
+        if !stream {
+            outgoing = outgoing.timeout(self.timeout);
+        }
+        let outgoing = outgoing.build()?;
+        if let Some(observation) = observation {
+            observation.begin_upstream();
+            if observation.capturing() {
+                observation.head(
+                    Leg::UpstreamRequest,
+                    outgoing.method().to_string(),
+                    Some(outgoing.url().to_string()),
+                    outgoing.headers(),
+                );
+                if let Some(bytes) = outgoing.body().and_then(reqwest::Body::as_bytes) {
+                    observation.body(Leg::UpstreamRequest, Bytes::copy_from_slice(bytes));
+                    observation.end_leg(Leg::UpstreamRequest);
+                }
+            }
+        }
+        let send = self.client.execute(outgoing);
         let response = if stream {
-            timeout(self.timeout, outgoing.send())
+            timeout(self.timeout, send)
                 .await
                 .map_err(|_| UpstreamError::Timeout)??
         } else {
-            outgoing.timeout(self.timeout).send().await?
+            send.await?
         };
         let status = response.status();
+        if let Some(observation) = observation {
+            observation.upstream_headers(status, response.headers());
+        }
         if !(status.is_success() || status.is_client_error() || status.is_server_error()) {
+            self.capture_rejected(response, observation).await;
             return Err(UpstreamError::BadGateway);
         }
         if stream && status.is_success() {
-            let content_type = response
+            let Some(content_type) = response
                 .headers()
                 .get(CONTENT_TYPE)
                 .filter(|value| {
@@ -126,7 +154,10 @@ impl Upstream {
                         .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"))
                 })
                 .cloned()
-                .ok_or(UpstreamError::BadGateway)?;
+            else {
+                self.capture_rejected(response, observation).await;
+                return Err(UpstreamError::BadGateway);
+            };
             return Ok(UpstreamResponse::Events {
                 response,
                 content_type,
@@ -135,23 +166,43 @@ impl Upstream {
         }
 
         let body = if stream {
-            timeout(self.timeout, read_json(response))
+            timeout(self.timeout, read_json(response, observation))
                 .await
                 .map_err(|_| UpstreamError::Timeout)??
         } else {
-            read_json(response).await?
+            read_json(response, observation).await?
         };
+        if let Some(observation) = observation.filter(|_| status.is_success()) {
+            let mut usage = UsageAccumulator::default();
+            usage.observe(protocol, &body);
+            observation.usage(usage.usage(protocol), true);
+        }
         Ok(UpstreamResponse::Json(status, body))
+    }
+
+    async fn capture_rejected(&self, response: Response, observation: Option<&Exchange>) {
+        if let Some(observation) = observation.filter(|observation| observation.capturing()) {
+            let _ = timeout(self.timeout, read_json(response, Some(observation))).await;
+        }
     }
 }
 
-async fn read_json(mut response: Response) -> Result<Vec<u8>, UpstreamError> {
+async fn read_json(
+    mut response: Response,
+    observation: Option<&Exchange>,
+) -> Result<Vec<u8>, UpstreamError> {
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
+        if let Some(observation) = observation.filter(|observation| observation.capturing()) {
+            observation.body(Leg::UpstreamResponse, chunk.clone());
+        }
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(UpstreamError::BadGateway);
         }
         body.extend_from_slice(&chunk);
+    }
+    if let Some(observation) = observation {
+        observation.end_leg(Leg::UpstreamResponse);
     }
     serde_json::from_slice::<IgnoredAny>(&body).map_err(|_| UpstreamError::BadGateway)?;
     Ok(body)
@@ -182,6 +233,7 @@ pub(crate) enum UpstreamResponse {
 
 pub(crate) enum UpstreamError {
     Timeout,
+    Transport,
     BadGateway,
 }
 
@@ -190,7 +242,7 @@ impl From<reqwest::Error> for UpstreamError {
         if error.is_timeout() {
             Self::Timeout
         } else {
-            Self::BadGateway
+            Self::Transport
         }
     }
 }

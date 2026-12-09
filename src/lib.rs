@@ -1,9 +1,13 @@
 mod access;
 mod api;
+mod archive;
+mod observe;
 mod sse;
 mod upstream;
+mod usage;
 
 pub use access::{AccessControl, ClientAccess};
+pub use observe::{ArchiveConfig, Observer};
 pub use upstream::Upstream;
 
 pub fn app() -> axum::Router {
@@ -17,6 +21,14 @@ pub fn app_with_upstream(upstream: Upstream) -> axum::Router {
 
 pub fn app_with_access(upstream: Upstream, access: AccessControl) -> axum::Router {
     app().merge(api::protected_upstream_routes(upstream, access))
+}
+
+pub fn observed_app(upstream: Upstream, access: AccessControl, observer: Observer) -> axum::Router {
+    app().merge(
+        api::protected_upstream_routes(upstream, access).route_layer(
+            axum::middleware::from_fn_with_state(observer, observe::request),
+        ),
+    )
 }
 
 #[cfg(test)]

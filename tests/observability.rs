@@ -1,0 +1,527 @@
+use std::{fs, path::PathBuf, time::Duration};
+
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+    response::Response,
+    routing::post,
+    Router,
+};
+use orbigate::{observed_app, AccessControl, ArchiveConfig, ClientAccess, Observer, Upstream};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+const AUTH: &str = "Bearer gateway-test-key";
+
+struct Directory(PathBuf);
+
+impl Directory {
+    fn new() -> Self {
+        Self(std::env::temp_dir().join(format!("orbigate-observe-{}", Uuid::new_v4())))
+    }
+
+    async fn manifest(&self, id: &str) -> (PathBuf, Value) {
+        let path = self.0.join("orbigate-http").join(id);
+        let manifest = path.join("exchange.json");
+        let data = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(data) = fs::read(&manifest) {
+                    break data;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("archive manifest");
+        (path, serde_json::from_slice(&data).unwrap())
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn gateway(mock: Router, observer: Observer) -> Router {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let upstream = Upstream::new(
+        format!("http://{address}/v1").parse().unwrap(),
+        None,
+        "test-model".into(),
+        Duration::from_secs(2),
+        Some("provider-test-key"),
+    )
+    .unwrap();
+    let client = ClientAccess::new(
+        "local".into(),
+        "gateway-test-key",
+        vec!["test-model".into()],
+    )
+    .unwrap();
+    observed_app(
+        upstream,
+        AccessControl::new(vec![client]).unwrap(),
+        observer,
+    )
+}
+
+fn request(path: &str, input: &str) -> Request<Body> {
+    Request::post(path)
+        .header(header::AUTHORIZATION, AUTH)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(input.to_owned()))
+        .unwrap()
+}
+
+fn request_id(response: &Response) -> String {
+    let id = response.headers()["x-request-id"].to_str().unwrap();
+    Uuid::parse_str(id).unwrap().to_string()
+}
+
+async fn metrics(observer: &Observer) -> String {
+    let response = observer
+        .metrics_router()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    String::from_utf8(
+        to_bytes(response.into_body(), 256 * 1024)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap()
+}
+
+fn sample(exposition: &str, name: &str, expected_labels: &[&str]) -> u64 {
+    let line = exposition
+        .lines()
+        .find(|line| {
+            line.strip_prefix(name)
+                .is_some_and(|rest| rest.starts_with('{') || rest.starts_with(' '))
+                && expected_labels.iter().all(|label| line.contains(label))
+        })
+        .unwrap_or_else(|| panic!("metric {name} {expected_labels:?} missing in {exposition}"));
+    line.split_whitespace().last().unwrap().parse().unwrap()
+}
+
+#[tokio::test]
+async fn archives_four_http_legs_and_correlates_usage_and_auth_failures() {
+    const INPUT: &str =
+        r#" { "model": "test-model", "messages":[{"role":"user","content":"hi"}] } "#;
+    const OUTPUT: &str = r#" {"usage":{"prompt_tokens":12,"prompt_cache_hit_tokens":7,"completion_tokens":4},"choices":[]} "#;
+    let directory = Directory::new();
+    let observer = Observer::new(Some(ArchiveConfig {
+        directory: directory.0.clone(),
+        retention: Duration::from_secs(3600),
+        max_bytes: 1024 * 1024,
+    }))
+    .unwrap();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(
+            |headers: axum::http::HeaderMap, body: axum::body::Bytes| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer provider-test-key");
+                let input: Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(input["model"], "test-model");
+                ([(header::CONTENT_TYPE, "application/json")], OUTPUT)
+            },
+        ),
+    );
+    let gateway = gateway(mock, observer.clone()).await;
+
+    let denied = gateway
+        .clone()
+        .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
+    let denied_id = request_id(&denied);
+
+    let response = gateway
+        .oneshot(request(
+            "/v1/chat/completions?api_key=do-not-save&keep=yes",
+            INPUT,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let id = request_id(&response);
+    assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), OUTPUT);
+    let (dir, manifest) = directory.manifest(&id).await;
+    assert_eq!(manifest["archive_state"], "complete");
+    assert_eq!(manifest["request_id"], id);
+    assert_eq!(
+        manifest["usage"],
+        json!({"input":12,"input_cache_hit":7,"output":4})
+    );
+    for leg in [
+        "client_request",
+        "upstream_request",
+        "upstream_response",
+        "client_response",
+    ] {
+        assert_eq!(manifest["stages"][leg]["state"], "complete");
+        assert!(dir.join(format!("{leg}.body")).is_file());
+    }
+    assert_eq!(
+        fs::read(dir.join("client_request.body")).unwrap(),
+        INPUT.as_bytes()
+    );
+    assert_eq!(
+        fs::read(dir.join("upstream_response.body")).unwrap(),
+        OUTPUT.as_bytes()
+    );
+    assert_eq!(
+        fs::read(dir.join("client_response.body")).unwrap(),
+        OUTPUT.as_bytes()
+    );
+    let forwarded = fs::read(dir.join("upstream_request.body")).unwrap();
+    assert_ne!(forwarded, INPUT.as_bytes());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&forwarded).unwrap(),
+        serde_json::from_str::<Value>(INPUT).unwrap()
+    );
+    let metadata = manifest.to_string();
+    assert!(!metadata.contains("gateway-test-key"));
+    assert!(!metadata.contains("provider-test-key"));
+    assert!(!metadata.contains("do-not-save"));
+    assert!(metadata.contains("keep=yes"));
+    assert!(!dir.parent().unwrap().join(denied_id).exists());
+
+    let exposition = metrics(&observer).await;
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_requests_total",
+            &["outcome=\"unauthenticated\""]
+        ),
+        1
+    );
+    assert_eq!(sample(&exposition, "orbigate_requests_in_flight", &[]), 0);
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"input\""]
+        ),
+        12
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"input_cache_hit\""]
+        ),
+        7
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"output\""]
+        ),
+        4
+    );
+    assert!(!exposition.contains(&id));
+}
+
+#[tokio::test]
+async fn attributes_sse_usage_per_category_once_and_counts_truncation() {
+    let observer = Observer::new(None).unwrap();
+    let mock = Router::new()
+        .route("/v1/chat/completions", post(|| async {
+            ([(header::CONTENT_TYPE, "text/event-stream")], "data: {\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":5}}\n\ndata: [DONE]\n\n")
+        }))
+        .route("/v1/responses", post(|| async {
+            ([(header::CONTENT_TYPE, "text/event-stream")], "event: response.completed\ndata: {\"response\":{\"usage\":{\"input_tokens\":8,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":2}}}\n\n")
+        }))
+        .route("/v1/messages", post(|axum::Json(input): axum::Json<Value>| async move {
+            let start = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}\n\n";
+            let update = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":4}}\n\n";
+            let stop = if input["max_tokens"] == 8 { "event: message_stop\ndata: {}\n\n" } else { "" };
+            ([(header::CONTENT_TYPE, "text/event-stream")], format!("{start}{update}{stop}"))
+        }));
+    let gateway = gateway(mock, observer.clone()).await;
+    for (route, body, complete) in [
+        (
+            "/v1/chat/completions",
+            r#"{"model":"test-model","stream":true,"messages":[{}]}"#,
+            true,
+        ),
+        (
+            "/v1/responses",
+            r#"{"model":"test-model","stream":true,"input":"test"}"#,
+            true,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"test-model","stream":true,"messages":[{}],"max_tokens":8}"#,
+            true,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"test-model","stream":true,"messages":[{}],"max_tokens":9}"#,
+            false,
+        ),
+    ] {
+        let response = gateway.clone().oneshot(request(route, body)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(to_bytes(response.into_body(), 4096).await.is_ok(), complete);
+    }
+    let exposition = metrics(&observer).await;
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_usage_records_total",
+            &[
+                "category=\"input_cache_hit\"",
+                "endpoint=\"chat_completions\"",
+                "state=\"missing\""
+            ]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_usage_records_total",
+            &[
+                "category=\"input_cache_hit\"",
+                "endpoint=\"responses\"",
+                "state=\"reported\""
+            ]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_usage_records_total",
+            &[
+                "category=\"output\"",
+                "endpoint=\"messages\"",
+                "state=\"partial\""
+            ]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"input\"", "endpoint=\"messages\""]
+        ),
+        10
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"output\"", "endpoint=\"messages\""]
+        ),
+        4
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_requests_total",
+            &["outcome=\"stream_truncated\""]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_sse_first_event_seconds_count",
+            &["endpoint=\"messages\""]
+        ),
+        2
+    );
+    assert_eq!(sample(&exposition, "orbigate_requests_in_flight", &[]), 0);
+}
+
+#[tokio::test]
+async fn archive_budget_failure_leaves_the_gateway_response_usable() {
+    let directory = Directory::new();
+    let observer = Observer::new(Some(ArchiveConfig {
+        directory: directory.0.clone(),
+        retention: Duration::from_secs(3600),
+        max_bytes: 1,
+    }))
+    .unwrap();
+    let mock = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                r#"{"object":"response"}"#,
+            )
+        }),
+    );
+    let response = gateway(mock, observer.clone())
+        .await
+        .oneshot(request(
+            "/v1/responses",
+            r#"{"model":"test-model","input":"test"}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await.unwrap(),
+        r#"{"object":"response"}"#
+    );
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if metrics(&observer)
+                .await
+                .contains("orbigate_archive_exchanges_total{state=\"failed\"} 1")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn client_disconnect_cancels_upstream_and_records_partial_archive() {
+    use axum::body::Bytes;
+    use futures_util::{stream, StreamExt};
+    use std::{convert::Infallible, future::pending};
+    use tokio::sync::mpsc;
+
+    struct SignalOnDrop(mpsc::UnboundedSender<()>);
+    impl Drop for SignalOnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    const FIRST: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    let (closed, mut disconnected) = mpsc::unbounded_channel();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(move || async move {
+            let signal = SignalOnDrop(closed);
+            let wait = async move {
+                let _signal = signal;
+                pending::<Result<Bytes, Infallible>>().await
+            };
+            let chunks = stream::iter([Ok::<_, Infallible>(Bytes::from_static(FIRST.as_bytes()))])
+                .chain(stream::once(wait));
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+        }),
+    );
+    let directory = Directory::new();
+    let observer = Observer::new(Some(ArchiveConfig {
+        directory: directory.0.clone(),
+        retention: Duration::from_secs(3600),
+        max_bytes: 1024 * 1024,
+    }))
+    .unwrap();
+    let response = gateway(mock, observer.clone())
+        .await
+        .oneshot(request(
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{}],"stream":true}"#,
+        ))
+        .await
+        .unwrap();
+    let id = request_id(&response);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), FIRST);
+    drop(body);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), disconnected.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+
+    let (path, manifest) = directory.manifest(&id).await;
+    assert_eq!(manifest["archive_state"], "partial");
+    assert_eq!(manifest["outcome"], "client_cancelled");
+    for leg in ["upstream_response", "client_response"] {
+        assert_eq!(manifest["stages"][leg]["state"], "partial");
+        assert_eq!(
+            fs::read(path.join(format!("{leg}.body"))).unwrap(),
+            FIRST.as_bytes()
+        );
+    }
+    let exposition = metrics(&observer).await;
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_requests_total",
+            &["outcome=\"client_cancelled\""]
+        ),
+        1
+    );
+    assert_eq!(sample(&exposition, "orbigate_requests_in_flight", &[]), 0);
+}
+
+#[tokio::test]
+async fn records_local_rejection_and_upstream_timeout_distinctly() {
+    let observer = Observer::new(None).unwrap();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async { std::future::pending::<axum::Json<Value>>().await }),
+    );
+    let gateway = gateway(mock, observer.clone()).await;
+    let forbidden = gateway
+        .clone()
+        .oneshot(request(
+            "/v1/chat/completions",
+            r#"{"model":"other","messages":[{}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let rejected_id = request_id(&forbidden);
+    let timed_out = gateway
+        .oneshot(request(
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{}]}"#,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_ne!(rejected_id, request_id(&timed_out));
+    let exposition = metrics(&observer).await;
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_requests_total",
+            &["outcome=\"forbidden\""]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_requests_total",
+            &["outcome=\"upstream_timeout\""]
+        ),
+        1
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_usage_records_total",
+            &["category=\"input\"", "state=\"missing\""]
+        ),
+        1
+    );
+}

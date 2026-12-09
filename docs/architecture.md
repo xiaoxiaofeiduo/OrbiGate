@@ -6,6 +6,8 @@ The executable is a single Rust application. The Axum server exposes `GET /healt
 
 The server authenticates model routes using named clients and checks each client's model grants before publishing the model list or forwarding a request. The HTTP client uses the separately configured upstream credential.
 
+Model routes share a request ID across logs, metrics collection, and the optional HTTP exchange archive. The SSE relay observes terminal events and provider usage while forwarding the original bytes. Prometheus scraping and archive storage are independently configured.
+
 ## Intended logical boundaries
 
 - **API:** HTTP routes, request/response types, and streaming protocol boundaries.

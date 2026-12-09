@@ -1,0 +1,658 @@
+use std::{
+    sync::{Arc, Mutex},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    body::{Body, Bytes},
+    extract::{Request, State},
+    http::{header::CONTENT_TYPE, HeaderMap, HeaderValue, StatusCode},
+    middleware::Next,
+    response::{IntoResponse, Response},
+    routing::get,
+    Router,
+};
+use futures_util::stream;
+use http_body::Body as _;
+use http_body_util::{BodyExt, StreamBody};
+use prometheus::{
+    core::Collector, Encoder, HistogramOpts, HistogramVec, IntCounterVec, IntGauge, Opts, Registry,
+    TextEncoder,
+};
+use serde::Serialize;
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+pub use crate::archive::ArchiveConfig;
+use crate::{
+    archive::{Archive, Capture, Leg},
+    usage::Usage,
+};
+
+#[derive(Clone)]
+pub struct Observer(Arc<Metrics>);
+
+struct Metrics {
+    registry: Registry,
+    requests: IntCounterVec,
+    duration: HistogramVec,
+    headers: HistogramVec,
+    first_event: HistogramVec,
+    in_flight: IntGauge,
+    tokens: IntCounterVec,
+    cache_comparable: IntCounterVec,
+    usage: IntCounterVec,
+    archive_outcomes: IntCounterVec,
+    archive: Option<Archive>,
+    archive_enabled: bool,
+}
+
+impl Observer {
+    pub fn new(archive: Option<ArchiveConfig>) -> Result<Self, prometheus::Error> {
+        let registry = Registry::new();
+        let requests = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_requests_total",
+                    "Completed or cancelled model API requests",
+                ),
+                &["endpoint", "stream", "outcome"],
+            )?,
+        )?;
+        let duration = histogram(
+            &registry,
+            "orbigate_request_duration_seconds",
+            "Elapsed time at the gateway",
+            &["endpoint", "stream"],
+        )?;
+        let headers = histogram(
+            &registry,
+            "orbigate_upstream_response_headers_seconds",
+            "Time to upstream response headers",
+            &["endpoint", "stream"],
+        )?;
+        let first_event = histogram(
+            &registry,
+            "orbigate_sse_first_event_seconds",
+            "Time to first complete SSE data event",
+            &["endpoint"],
+        )?;
+        let in_flight = registered(
+            &registry,
+            IntGauge::new("orbigate_requests_in_flight", "Active model API requests")?,
+        )?;
+        let tokens = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_upstream_tokens_total",
+                    "Final provider-reported token usage",
+                ),
+                &["endpoint", "model", "category"],
+            )?,
+        )?;
+        let cache_comparable = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_cache_comparable_tokens_total",
+                    "Tokens from requests reporting both input and cached input",
+                ),
+                &["endpoint", "model", "category"],
+            )?,
+        )?;
+        let usage = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_usage_records_total",
+                    "Token reporting coverage for upstream attempts",
+                ),
+                &["endpoint", "stream", "category", "state"],
+            )?,
+        )?;
+        let archive_outcomes = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_archive_exchanges_total",
+                    "HTTP exchange archive outcomes",
+                ),
+                &["state"],
+            )?,
+        )?;
+        let archive_enabled = archive.is_some();
+        let archive =
+            archive.and_then(
+                |config| match Archive::open(config, archive_outcomes.clone()) {
+                    Ok(archive) => Some(archive),
+                    Err(error) => {
+                        tracing::warn!(%error, "HTTP archive unavailable");
+                        None
+                    }
+                },
+            );
+        Ok(Self(Arc::new(Metrics {
+            registry,
+            requests,
+            duration,
+            headers,
+            first_event,
+            in_flight,
+            tokens,
+            cache_comparable,
+            usage,
+            archive_outcomes,
+            archive,
+            archive_enabled,
+        })))
+    }
+
+    pub fn metrics_router(&self) -> Router {
+        Router::new()
+            .route("/metrics", get(metrics))
+            .with_state(self.clone())
+    }
+}
+
+fn registered<T: Collector + Clone + 'static>(
+    registry: &Registry,
+    metric: T,
+) -> Result<T, prometheus::Error> {
+    registry.register(Box::new(metric.clone()))?;
+    Ok(metric)
+}
+
+fn histogram(
+    registry: &Registry,
+    name: &str,
+    help: &str,
+    labels: &[&str],
+) -> Result<HistogramVec, prometheus::Error> {
+    registered(
+        registry,
+        HistogramVec::new(
+            HistogramOpts::new(name, help).buckets(vec![
+                0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1., 2.5, 5., 10., 30., 60., 120.,
+            ]),
+            labels,
+        )?,
+    )
+}
+
+async fn metrics(State(observer): State<Observer>) -> Response {
+    let encoder = TextEncoder::new();
+    match encoder.encode_to_string(&observer.0.registry.gather()) {
+        Ok(body) => ([(CONTENT_TYPE, encoder.format_type())], body).into_response(),
+        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    }
+}
+
+pub(crate) type Observation = Arc<Exchange>;
+
+pub(crate) struct Exchange {
+    id: Uuid,
+    started: Instant,
+    started_unix_ms: u64,
+    endpoint: &'static str,
+    method: String,
+    observer: Observer,
+    data: Mutex<Record>,
+}
+
+#[derive(Default)]
+struct Record {
+    client: Option<String>,
+    model: Option<String>,
+    stream: Option<bool>,
+    status: Option<u16>,
+    upstream_status: Option<u16>,
+    upstream_started: Option<Instant>,
+    header_seconds: Option<f64>,
+    first_event_seconds: Option<f64>,
+    outcome: Option<&'static str>,
+    usage: Usage,
+    final_usage: bool,
+    usage_limit: bool,
+    capture: Option<Arc<Capture>>,
+    legs: [Option<Stage>; 4],
+}
+
+#[derive(Serialize)]
+struct Stage {
+    method_or_status: String,
+    target: Option<String>,
+    headers: Vec<Header>,
+    trailers: Vec<Header>,
+    bytes: u64,
+    complete: bool,
+    observed_at_seconds: f64,
+}
+
+#[derive(Serialize)]
+struct Header {
+    name: String,
+    value: Value,
+}
+
+pub(crate) async fn request(
+    State(observer): State<Observer>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let endpoint = match request.uri().path() {
+        "/v1/chat/completions" => "chat_completions",
+        "/v1/responses" => "responses",
+        "/v1/messages" => "messages",
+        _ => "models",
+    };
+    observer.0.in_flight.inc();
+    let context = Arc::new(Exchange {
+        id: Uuid::new_v4(),
+        started: Instant::now(),
+        started_unix_ms: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64,
+        endpoint,
+        method: request.method().to_string(),
+        observer,
+        data: Mutex::new(Record::default()),
+    });
+    let mut guard = Finish {
+        context: context.clone(),
+        complete: false,
+    };
+    request.extensions_mut().insert(context.clone());
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        "x-request-id",
+        HeaderValue::from_str(&context.id.to_string()).expect("request UUID is a header value"),
+    );
+    let status = response.status();
+    let stream = {
+        let mut data = context.data.lock().unwrap();
+        data.status = Some(status.as_u16());
+        data.stream == Some(true) && status.is_success()
+    };
+    context.head(
+        Leg::ClientResponse,
+        status.as_u16().to_string(),
+        None,
+        response.headers(),
+    );
+    if stream || context.capturing() {
+        let (parts, body) = response.into_parts();
+        return Response::from_parts(parts, tap(body, context, Leg::ClientResponse, Some(guard)));
+    }
+
+    guard.complete = true;
+    response
+}
+
+struct Finish {
+    context: Observation,
+    complete: bool,
+}
+
+impl Drop for Finish {
+    fn drop(&mut self) {
+        self.context.finish(self.complete);
+    }
+}
+
+pub(crate) fn authenticated(context: &Observation, mut request: Request, client: &str) -> Request {
+    {
+        let mut data = context.data.lock().unwrap();
+        data.client = Some(client.to_owned());
+        data.capture = context
+            .observer
+            .0
+            .archive
+            .as_ref()
+            .and_then(|archive| archive.begin(context.id));
+    }
+    if context.capturing() {
+        context.head(
+            Leg::ClientRequest,
+            request.method().to_string(),
+            Some(redact_target(&request.uri().to_string())),
+            request.headers(),
+        );
+        let (parts, body) = request.into_parts();
+        request = Request::from_parts(parts, tap(body, context.clone(), Leg::ClientRequest, None));
+    }
+    request
+}
+
+fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) -> Body {
+    if body.is_end_stream() {
+        context.end_leg(leg);
+        if let Some(guard) = guard.as_mut() {
+            guard.complete = true;
+        }
+        return body;
+    }
+    Body::new(StreamBody::new(stream::try_unfold(
+        (body, context, guard),
+        move |(mut body, context, mut guard)| async move {
+            let Some(frame) = body.frame().await.transpose()? else {
+                context.end_leg(leg);
+                if let Some(guard) = guard.as_mut() {
+                    guard.complete = true;
+                }
+                return Ok::<_, axum::Error>(None);
+            };
+            if let Some(bytes) = frame.data_ref() {
+                context.body(leg, bytes.clone());
+            }
+            if let Some(trailers) = frame.trailers_ref() {
+                context.trailers(leg, trailers);
+            }
+            if body.is_end_stream() {
+                context.end_leg(leg);
+                if let Some(guard) = guard.as_mut() {
+                    guard.complete = true;
+                }
+            }
+            Ok(Some((frame, (body, context, guard))))
+        },
+    )))
+}
+
+impl Exchange {
+    pub(crate) fn configure(&self, model: &str, stream: bool) {
+        let mut data = self.data.lock().unwrap();
+        data.model = Some(model.to_owned());
+        data.stream = Some(stream);
+    }
+
+    pub(crate) fn stream_requested(&self, stream: bool) {
+        self.data.lock().unwrap().stream = Some(stream);
+    }
+
+    pub(crate) fn begin_upstream(&self) {
+        self.data.lock().unwrap().upstream_started = Some(Instant::now());
+    }
+
+    pub(crate) fn upstream_headers(&self, status: StatusCode, headers: &HeaderMap) {
+        let mut data = self.data.lock().unwrap();
+        data.upstream_status = Some(status.as_u16());
+        data.header_seconds = data
+            .upstream_started
+            .map(|start| start.elapsed().as_secs_f64());
+        drop(data);
+        self.head(
+            Leg::UpstreamResponse,
+            status.as_u16().to_string(),
+            None,
+            headers,
+        );
+    }
+
+    pub(crate) fn first_event(&self) {
+        self.data
+            .lock()
+            .unwrap()
+            .first_event_seconds
+            .get_or_insert_with(|| self.started.elapsed().as_secs_f64());
+    }
+
+    pub(crate) fn outcome(&self, outcome: &'static str) {
+        self.data.lock().unwrap().outcome = Some(outcome);
+    }
+
+    pub(crate) fn usage(&self, usage: Usage, final_usage: bool) {
+        let mut data = self.data.lock().unwrap();
+        data.usage = usage;
+        data.final_usage = final_usage;
+    }
+
+    pub(crate) fn usage_limit(&self) {
+        self.data.lock().unwrap().usage_limit = true;
+    }
+
+    pub(crate) fn capturing(&self) -> bool {
+        self.data.lock().unwrap().capture.is_some()
+    }
+
+    pub(crate) fn head(
+        &self,
+        leg: Leg,
+        method_or_status: String,
+        target: Option<String>,
+        headers: &HeaderMap,
+    ) {
+        let mut data = self.data.lock().unwrap();
+        if data.capture.is_some() {
+            data.legs[leg as usize] = Some(Stage {
+                method_or_status,
+                target,
+                headers: safe_headers(headers),
+                trailers: Vec::new(),
+                bytes: 0,
+                complete: false,
+                observed_at_seconds: self.started.elapsed().as_secs_f64(),
+            });
+        }
+    }
+
+    pub(crate) fn body(&self, leg: Leg, bytes: Bytes) {
+        let mut data = self.data.lock().unwrap();
+        if let Some(stage) = &mut data.legs[leg as usize] {
+            stage.bytes += bytes.len() as u64;
+        }
+        if let (Some(archive), Some(capture)) = (&self.observer.0.archive, &data.capture) {
+            archive.body(capture, leg, bytes);
+        }
+    }
+
+    fn trailers(&self, leg: Leg, trailers: &HeaderMap) {
+        if let Some(stage) = &mut self.data.lock().unwrap().legs[leg as usize] {
+            stage.trailers = safe_headers(trailers);
+        }
+    }
+
+    pub(crate) fn end_leg(&self, leg: Leg) {
+        let mut data = self.data.lock().unwrap();
+        if let Some(stage) = data.legs[leg as usize]
+            .as_mut()
+            .filter(|stage| !stage.complete)
+        {
+            stage.complete = true;
+            if let (Some(archive), Some(capture)) = (&self.observer.0.archive, &data.capture) {
+                archive.end_leg(capture, leg);
+            }
+        }
+    }
+
+    fn finish(&self, complete: bool) {
+        let mut data = self.data.lock().unwrap();
+        let metrics = &self.observer.0;
+        let duration = self.started.elapsed().as_secs_f64();
+        let mode = match data.stream {
+            Some(true) => "true",
+            Some(false) => "false",
+            None => "unknown",
+        };
+        let outcome =
+            data.outcome
+                .unwrap_or_else(|| match (complete, data.status, data.upstream_status) {
+                    (false, _, _) => "client_cancelled",
+                    (_, Some(401), _) => "unauthenticated",
+                    (_, Some(403), _) => "forbidden",
+                    (_, _, Some(400..=499)) => "upstream_4xx",
+                    (_, _, Some(500..=599)) => "upstream_5xx",
+                    (_, Some(400..=499), _) => "client_error",
+                    (_, Some(500..=599), _) => "gateway_error",
+                    _ => "success",
+                });
+        metrics.in_flight.dec();
+        metrics
+            .requests
+            .with_label_values(&[self.endpoint, mode, outcome])
+            .inc();
+        metrics
+            .duration
+            .with_label_values(&[self.endpoint, mode])
+            .observe(duration);
+        if let Some(seconds) = data.header_seconds {
+            metrics
+                .headers
+                .with_label_values(&[self.endpoint, mode])
+                .observe(seconds);
+        }
+        if let Some(seconds) = data.first_event_seconds {
+            metrics
+                .first_event
+                .with_label_values(&[self.endpoint])
+                .observe(seconds);
+        }
+        if let Some(model) = data
+            .model
+            .as_deref()
+            .filter(|_| data.upstream_started.is_some())
+        {
+            for (category, value) in data.usage.fields() {
+                let state = match (data.final_usage, value) {
+                    (true, Some(value)) => {
+                        metrics
+                            .tokens
+                            .with_label_values(&[self.endpoint, model, category])
+                            .inc_by(value);
+                        "reported"
+                    }
+                    (false, Some(_)) => "partial",
+                    (_, None) => "missing",
+                };
+                metrics
+                    .usage
+                    .with_label_values(&[self.endpoint, mode, category, state])
+                    .inc();
+            }
+            if let (true, Some(input), Some(hit)) = (
+                data.final_usage,
+                data.usage.input,
+                data.usage.input_cache_hit,
+            ) {
+                for (category, tokens) in [("input", input), ("input_cache_hit", hit)] {
+                    metrics
+                        .cache_comparable
+                        .with_label_values(&[self.endpoint, model, category])
+                        .inc_by(tokens);
+                }
+            }
+        }
+
+        let archive_state = if data.capture.is_some() {
+            "queued"
+        } else if metrics.archive_enabled && data.client.is_some() {
+            metrics
+                .archive_outcomes
+                .with_label_values(&["failed"])
+                .inc();
+            tracing::warn!(request_id = %self.id, "HTTP exchange could not enter archive queue");
+            "failed"
+        } else {
+            "metadata_only"
+        };
+        tracing::info!(
+            request_id = %self.id, endpoint = self.endpoint, method = %self.method, stream = mode,
+            client = data.client.as_deref(), model = data.model.as_deref(),
+            status = data.status, upstream_status = data.upstream_status, outcome, duration,
+            upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
+            input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
+            output_tokens = data.usage.output, usage_final = data.final_usage, usage_event_limit = data.usage_limit,
+            archive_state, "Gateway request finished"
+        );
+
+        if let (Some(archive), Some(capture)) = (&metrics.archive, data.capture.take()) {
+            let mut legs = serde_json::Map::new();
+            let mut all_complete = complete;
+            for leg in Leg::ALL {
+                let stage = &data.legs[leg as usize];
+                all_complete &= stage.as_ref().is_none_or(|stage| stage.complete);
+                let value = stage.as_ref().map_or_else(
+                    || json!({"state": match leg {
+                        Leg::UpstreamRequest | Leg::UpstreamResponse if data.upstream_started.is_none() => "not_attempted",
+                        Leg::UpstreamResponse => "not_received",
+                        _ => "not_observed",
+                    }}),
+                    |stage| {
+                        json!({
+                            "state": if stage.complete { "complete" } else { "partial" },
+                            "body_file": (stage.bytes > 0).then(|| format!("{}.body", leg.name())),
+                            "http": stage,
+                        })
+                    },
+                );
+                legs.insert(leg.name().to_owned(), value);
+            }
+            let queued = archive.finish(capture, json!({
+                "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "endpoint": self.endpoint,
+                "model": data.model, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
+                "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
+                "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,
+                "usage_event_limit": data.usage_limit, "stages": legs,
+            }), all_complete);
+            if !queued {
+                metrics
+                    .archive_outcomes
+                    .with_label_values(&["failed"])
+                    .inc();
+            }
+        }
+    }
+}
+
+fn safe_headers(headers: &HeaderMap) -> Vec<Header> {
+    headers
+        .iter()
+        .map(|(name, value)| Header {
+            name: name.to_string(),
+            value: if value.is_sensitive()
+                || name.as_str().ends_with("-api-key")
+                || name.as_str().ends_with("-auth-token")
+                || matches!(
+                    name.as_str(),
+                    "authorization"
+                        | "proxy-authorization"
+                        | "x-api-key"
+                        | "api-key"
+                        | "cookie"
+                        | "set-cookie"
+                ) {
+                json!("[redacted]")
+            } else {
+                value
+                    .to_str()
+                    .map_or_else(|_| json!(value.as_bytes()), |text| json!(text))
+            },
+        })
+        .collect()
+}
+
+fn redact_target(target: &str) -> String {
+    let Some((path, query)) = target.split_once('?') else {
+        return target.to_owned();
+    };
+    let values = query
+        .split('&')
+        .map(|part| {
+            let key = url::form_urlencoded::parse(part.as_bytes())
+                .next()
+                .map(|(key, _)| key.to_ascii_lowercase());
+            if matches!(
+                key.as_deref(),
+                Some("key" | "api_key" | "api-key" | "token" | "access_token")
+            ) {
+                format!("{}=[redacted]", part.split('=').next().unwrap_or_default())
+            } else {
+                part.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("&");
+    format!("{path}?{values}")
+}

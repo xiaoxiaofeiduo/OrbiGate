@@ -15,3 +15,9 @@ timeout_secs = 30
 name = "local-client"
 api_key_env = "ORBIGATE_GATEWAY_API_KEY"
 models = ["deepseek-flash"]
+
+[observability]
+# metrics_listen = "127.0.0.1:9090"
+# archive_dir = "/path/to/private/archive"
+# archive_retention_days = 7
+# archive_max_bytes = 1073741824
