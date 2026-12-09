@@ -2,7 +2,7 @@ use std::{
     convert::Infallible,
     future::pending,
     net::SocketAddr,
-    num::{NonZeroU64, NonZeroUsize},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -18,7 +18,11 @@ use axum::{
     Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use orbigate::{app_with_access, app_with_upstream, AccessControl, ClientAccess, Upstream};
+use orbigate::{
+    app_with_access, app_with_upstream, routed_app, AccessControl, ClientAccess, ClientLimits,
+    ModelTrafficPolicy, Observer, Protocol, ResiliencePolicy, Upstream, UpstreamInstance,
+    UpstreamPool,
+};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
 use tower::ServiceExt;
@@ -114,6 +118,282 @@ async fn response_json(response: Response) -> Value {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn routes_native_token_counting_with_provider_aliases_and_client_permissions() {
+    let primary = upstream(
+        Router::new().route(
+            RESPONSES,
+            post(|Json(body): Json<Value>| async move {
+                let status = if body["test_failover"] == true {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                };
+                (status, Json(json!({"source":"primary"})))
+            }),
+        ),
+        Duration::from_secs(2),
+        None,
+    )
+    .await;
+    let native = Router::new()
+        .route(
+            RESPONSES,
+            post(|| async { Json(json!({"source":"backup"})) }),
+        )
+        .route(
+            "/v1/responses/input_tokens",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer upstream-key");
+                assert_eq!(body["model"], "provider-model");
+                assert_eq!(body["input"], "Hello");
+                assert!(body.get("max_output_tokens").is_none());
+                Json(if body["test_invalid"] == true {
+                    json!({"input_tokens":"invalid"})
+                } else {
+                    json!({"object":"response.input_tokens", "input_tokens":21})
+                })
+            }),
+        )
+        .route(
+            "/anthropic/v1/messages/count_tokens",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert_eq!(headers["x-api-key"], "upstream-key");
+                assert_eq!(headers["anthropic-version"], "2023-06-01");
+                assert_eq!(headers["anthropic-beta"], "fixture-feature");
+                assert!(!headers.contains_key(header::AUTHORIZATION));
+                assert_eq!(body["model"], "provider-model");
+                assert!(body.get("max_tokens").is_none());
+                Json(json!({"input_tokens":34}))
+            }),
+        );
+    let counting = upstream(native, Duration::from_secs(2), Some("upstream-key"))
+        .await
+        .with_model_aliases([(MODEL.into(), "provider-model".into())].into())
+        .unwrap()
+        .with_token_counting(&[Protocol::Responses, Protocol::Messages])
+        .unwrap()
+        .with_priority(10);
+    let pool = UpstreamPool::new(vec![
+        UpstreamInstance {
+            name: "primary".into(),
+            upstream: primary,
+            protocols: Protocol::ALL.to_vec(),
+        },
+        UpstreamInstance {
+            name: "counting".into(),
+            upstream: counting,
+            protocols: Protocol::ALL.to_vec(),
+        },
+    ])
+    .unwrap()
+    .with_resilience(ResiliencePolicy {
+        max_attempts: NonZeroUsize::new(2).unwrap(),
+        consecutive_failures: NonZeroU32::new(1),
+        ..Default::default()
+    });
+    let access = AccessControl::new(vec![
+        ClientAccess::new("test".into(), "caller-key", vec![MODEL.into()])
+            .unwrap()
+            .with_request_limits(
+                NonZeroUsize::new(256),
+                NonZeroU64::new(32),
+                Default::default(),
+            )
+            .unwrap(),
+        ClientAccess::new("rate".into(), "rate-key", vec![MODEL.into()])
+            .unwrap()
+            .with_limits(ClientLimits {
+                requests_per_second: NonZeroU32::new(1),
+                ..Default::default()
+            })
+            .unwrap(),
+        ClientAccess::new("restricted".into(), "restricted-key", vec![MODEL.into()])
+            .unwrap()
+            .with_model_traffic(
+                [(
+                    MODEL.into(),
+                    ModelTrafficPolicy {
+                        protocols: Some(vec![Protocol::Responses]),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            )
+            .unwrap(),
+    ])
+    .unwrap();
+    let gateway = routed_app(pool, access, Observer::new(None).unwrap());
+    let responses_count = "/v1/responses/input_tokens";
+    let messages_count = "/v1/messages/count_tokens";
+    let send = |request| gateway.clone().oneshot(request);
+    let body = json!({"model":MODEL,"input":"Hello"});
+    let count = send(
+        generation_request(responses_count)
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.status(), 200);
+    assert_eq!(response_json(count).await["input_tokens"], 21);
+    let rate_limited_client = |path| {
+        Request::post(path)
+            .header(header::AUTHORIZATION, "Bearer rate-key")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    assert_eq!(
+        send(rate_limited_client(responses_count))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        send(rate_limited_client(RESPONSES)).await.unwrap().status(),
+        429
+    );
+    let malformed = json!({"model":MODEL,"input":"Hello","test_invalid":true});
+    let count = send(
+        generation_request(responses_count)
+            .body(Body::from(malformed.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(count.status(), 502);
+    let unavailable = send(
+        generation_request(responses_count)
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(unavailable.status(), 503);
+    let generation = json!({"model":MODEL,"input":"Hello","max_output_tokens":32});
+    let result = send(
+        generation_request(RESPONSES)
+            .body(Body::from(generation.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_json(result).await["source"], "primary");
+    let mut failover = generation;
+    failover["test_failover"] = json!(true);
+    let result = send(
+        generation_request(RESPONSES)
+            .body(Body::from(failover.to_string()))
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response_json(result).await["source"], "backup");
+
+    let messages = |key: &str| {
+        Request::post(messages_count)
+            .header("x-api-key", key)
+            .header("anthropic-beta", "fixture-feature")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload().to_string()))
+            .unwrap()
+    };
+    let counted = send(messages("caller-key")).await.unwrap();
+    assert_eq!(response_json(counted).await["input_tokens"], 34);
+    assert_eq!(
+        send(messages("restricted-key")).await.unwrap().status(),
+        403
+    );
+    let unauthorized = send(messages("invalid-key")).await.unwrap();
+    assert_eq!(unauthorized.status(), 401);
+    assert_eq!(
+        response_json(unauthorized).await["error"]["type"],
+        "authentication_error"
+    );
+
+    let default = protected_gateway(Router::new()).await;
+    let disabled = default.oneshot(messages("caller-key")).await.unwrap();
+    assert_eq!(disabled.status(), 404);
+}
+
+#[tokio::test]
+async fn requests_chat_stream_usage_only_when_enabled_and_unspecified() {
+    let mock = Router::new()
+        .route(
+            CHAT,
+            post(|Json(body): Json<Value>| async move {
+                use axum::response::IntoResponse;
+                if body["stream"] == true {
+                    event_stream(format!(
+                        "data: {}\n\ndata: [DONE]\n\n",
+                        body["stream_options"]
+                    ))
+                } else {
+                    Json(body).into_response()
+                }
+            }),
+        )
+        .route(
+            RESPONSES,
+            post(|Json(body): Json<Value>| async move {
+                assert!(body.get("stream_options").is_none());
+                event_stream("event: response.completed\ndata: {}\n\n")
+            }),
+        );
+    let upstream = upstream(mock, Duration::from_secs(2), None).await;
+    for enabled in [true, false] {
+        let gateway = app_with_upstream(upstream.clone().with_chat_stream_usage(enabled));
+        for (options, expected) in [
+            (
+                None,
+                if enabled {
+                    json!({"include_usage":true})
+                } else {
+                    Value::Null
+                },
+            ),
+            (
+                Some(json!({"include_usage":false})),
+                json!({"include_usage":false}),
+            ),
+            (
+                Some(json!({"include_obfuscation":false})),
+                if enabled {
+                    json!({"include_obfuscation":false,"include_usage":true})
+                } else {
+                    json!({"include_obfuscation":false})
+                },
+            ),
+        ] {
+            let mut request = streaming_payload(CHAT);
+            if let Some(options) = options {
+                request["stream_options"] = options;
+            }
+            let response = gateway
+                .clone()
+                .oneshot(chat_request(request.to_string()))
+                .await
+                .unwrap();
+            let body = to_bytes(response.into_body(), 4096).await.unwrap();
+            assert_eq!(body, format!("data: {expected}\n\ndata: [DONE]\n\n"));
+        }
+        let json = gateway
+            .clone()
+            .oneshot(chat_request(payload().to_string()))
+            .await
+            .unwrap();
+        assert!(response_json(json).await.get("stream_options").is_none());
+        let response = gateway.oneshot(streaming_request(RESPONSES)).await.unwrap();
+        assert_eq!(response.status(), 200);
+        assert_eq!(
+            to_bytes(response.into_body(), 4096).await.unwrap(),
+            "event: response.completed\ndata: {}\n\n"
+        );
+    }
 }
 
 #[tokio::test]

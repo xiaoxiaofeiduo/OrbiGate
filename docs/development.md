@@ -59,7 +59,7 @@ models = ["shared-model", "model-a"]
 
 Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. A model with no instance for the requested protocol returns `404`. By default, a failed attempt is returned to the caller.
 
-### Configure model aliases and primary/backup instances
+### Configure model aliases, priorities, and weights
 
 In the console, open **Models and upstreams** to edit an instance. Enter the client model IDs and optionally set the upstream model ID for each. On each instance, set its priority to control the order in which it serves traffic. In TOML, the following fields belong to an existing `[upstream]` or `[[upstreams]]` entry.
 
@@ -67,11 +67,15 @@ In the console, open **Models and upstreams** to edit an instance. Enter the cli
 models = ["shared-model"]
 model_aliases = { "shared-model" = "provider-model-v2" }
 priority = 0
+weight = 4
+model_weights = { "shared-model" = 2 }
 ```
 
 Clients use `shared-model` for model discovery, access grants, pricing and quotas. The gateway forwards `provider-model-v2` in the request and records the actual upstream model in each attempt. Native JSON responses and SSE events keep the model IDs returned by the provider.
 
-Lower priority values receive traffic first. Set a higher value, such as `10`, on the backup. Instances at the same priority use round-robin for the requested model and protocol. An omitted priority defaults to `0`. Set `resilience.max_attempts` to allow fallback when a primary fails before streaming starts. Wait until all nodes run the upgraded version before publishing the new fields.
+Lower priority values receive traffic first. Set a higher value, such as `10`, on the backup. An omitted priority defaults to `0`. Among eligible instances at the same priority, each gateway distributes initial requests for the same public model and endpoint in proportion to their weights. With weights `3` and `1`, the first instance receives three of every four initial requests while both are healthy. A model weight overrides the instance default for that model. Weights range from 1 to 65,535 and default to `1`.
+
+When a circuit opens, the remaining instances at that priority share traffic using their configured weights. Eligible lower-priority instances serve requests when the preferred group has no available instance or a retry reaches the backup. Set `resilience.max_attempts` to allow fallback when a primary fails before streaming starts. Weight changes apply to new requests after the node loads the revision. Upgrade all nodes before publishing these fields.
 
 ### Configure gateway clients
 
@@ -102,6 +106,14 @@ model_traffic = { "shared-model" = { protocols = ["chat_completions", "responses
 ```
 
 A client without a model policy retains its existing access and limits. Set at least one unique protocol when restricting a model. A disallowed protocol returns `403`. Requests for the same model share its rate and concurrency limits across protocols. A rate or concurrency rejection consumes no rate allowance. SSE releases both concurrency slots on completion or disconnect. Upgrade all nodes before publishing a revision that uses `model_traffic`.
+
+### Restrict upstreams by tenant and client
+
+In **Tenants and quotas → Edit tenant upstreams**, choose the upstream instance names that can serve each public model for that tenant. Clients still need an explicit grant to the model. In **Clients**, expand a model's traffic policy to narrow the tenant's list for that client. An unset client list inherits its tenant's list. When neither list is set, all instances that serve the model are eligible.
+
+The equivalent TOML fields are `model_upstreams = { "shared-model" = ["internal-a", "internal-b"] }` in `[access.tenants.analytics]`, and `model_upstreams = { "shared-model" = ["internal-a"] }` in the corresponding `[[access.clients]]` entry. Each named instance must serve the model, and the list must leave at least one generation protocol available to the client. Validation rejects a client list outside the tenant's list.
+
+Generation and token-count requests use the restricted set for every attempt. The eligible instances retain their priorities, weights and circuit state. If the model endpoint exists elsewhere in the gateway but the set excludes all its instances, the request receives `403`. In-flight SSE keeps the route selected at startup. Upgrade every node before publishing these fields and wait for the revision to be active on all nodes before sending traffic that requires the new restriction.
 
 In **Clients → Traffic limit scope**, choose **Per node** (the default) or **Shared across nodes**. Per-node counters reset with the gateway process. Shared counters require PostgreSQL management and use the database clock for fixed one-second windows. Shared mode applies to both the client total and its per-model rates and concurrency. Set `traffic_scope = "cluster"` on the existing client entry for a TOML bootstrap. Upgrade every node and drain the client's active requests before switching scopes. Resume traffic once all nodes have applied the new revision.
 
@@ -142,6 +154,14 @@ curl http://127.0.0.1:8080/v1/messages \
 
 Use the configured model ID on each route. Each route forwards its native request fields and passes through upstream JSON responses and their status codes. Redirects, invalid JSON, and JSON response bodies above 16 MiB return `502`.
 
+### Count input tokens
+
+OrbiGate supports `POST /v1/responses/input_tokens` for the OpenAI-compatible Responses API and `POST /v1/messages/count_tokens` for the Anthropic-compatible Messages API. In **Models and upstreams**, enable the corresponding **Input token counting** options on instances that implement those endpoints. **Test connection** checks each enabled counting endpoint. The equivalent TOML upstream setting is `token_count_protocols = ["responses", "messages"]`. [Responses input token reference](https://developers.openai.com/api/reference/resources/responses/subresources/input_tokens/methods/count) · [Messages count tokens reference](https://platform.claude.com/docs/en/api/messages/count_tokens)
+
+Send the public `model` ID and the protocol's count request body. The gateway uses the configured provider model alias and upstream credential. Counting requests use the same client authentication, model grants, body limits, request rate, and concurrency limits as generation requests. Each counting endpoint has its own upstream routing and circuit state. A model with no eligible counting endpoint returns `404`.
+
+Request details and HTTP archives show the provider's `input_tokens` count separately from generation usage. The gateway's generation ledger and period quotas exclude counts. Vendor-specific limits and the accuracy of the count still apply. [Claude token counting behavior](https://platform.claude.com/docs/en/build-with-claude/token-counting)
+
 ### Stream responses
 
 Set `stream: true` on any of the three generation routes. With `curl`, use `-N` to see SSE events as they arrive.
@@ -154,6 +174,8 @@ curl -N http://127.0.0.1:8080/v1/responses \
 ```
 
 `timeout_secs` caps the full upstream request for JSON responses. For SSE, it caps the wait for response headers and each upstream read. A timeout before streaming starts returns `504`. If the stream stalls or ends before its protocol's terminal event, the response body fails. Disconnecting the client releases the upstream response.
+
+On a compatible Chat Completions upstream, enable **Request final Chat Completions usage** to send `stream_options.include_usage = true` when a streaming caller leaves it unspecified. The equivalent TOML upstream setting is `request_chat_stream_usage = true`. Explicit caller values are preserved. Upstream usage chunks are forwarded to the caller. Upgrade all nodes before publishing these upstream settings. [OpenAI Chat Completions options](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) · [DeepSeek Chat Completions options](https://api-docs.deepseek.com/api/create-chat-completion/)
 
 ## Observability
 
@@ -281,13 +303,19 @@ The prices above are illustrative. One currency unit equals one million micros. 
 - **Period** — `day`, `week`, `month`, or `quarter`. All are UTC calendar windows. Weeks start on Monday.
 - **Scope** — `clients` and `models` filter the tenant's traffic. Omit a list to include the full dimension.
 - **Aggregation** — `total` shares the threshold across the selected scope. `each` gives each named client or model its own threshold. When both lists are present, each client/model pair has its own threshold.
-- **Mode** — `observe` reports threshold hits while accepting traffic. Switch a rule to `enforce` to return `429` when any threshold of a matching enforced rule is reached. If several rules block a request, `Retry-After` reflects the latest reset. Requests subject to enforcement receive `503` while their quota cannot be read.
+- **Mode** — `observe` reports threshold hits while accepting traffic. `enforce` blocks when settled or reserved usage reaches a threshold. `reserve` also checks whether the new request's full budget fits before forwarding. Requests subject to enforcement receive `503` while PostgreSQL is unavailable.
 
-Use `GET /v1/admin/usage?tenant=analytics&period=month` to read totals by model and currency. You can add `client`, `model`, or `at_ms` to narrow the query or select a historical window. Use `GET /v1/admin/quotas?tenant=analytics&client=service-a&model=deepseek-flash` to view current matching rules and their utilization.
+Use `GET /v1/admin/usage?tenant=analytics&period=month` to read totals by model and currency. You can add `client`, `model`, or `at_ms` to narrow the query or select a historical window. Use `GET /v1/admin/quotas?tenant=analytics&client=service-a&model=deepseek-flash` to view matching rules with settled and reserved Tokens and cost.
 
-The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. New entries use the UTC day the request started, including delayed writes. Records without a request start timestamp use the database record date. Aggregate rows survive request log expiration and restarts. Pricing and coverage changes affect new observations.
+The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. Reserved requests settle on their UTC admission day. Other requests use their start day, or their database record date if no start time is available. Aggregate rows survive request log expiration and restarts.
 
-Enforcement checks committed usage before upstream forwarding. Concurrent requests admitted before settlement can take a window above its threshold. Shared concurrency can reduce the exposure. A strict Token or cost cap requires a usage reservation and a dependable upper bound on provider usage before forwarding.
+### Reserve a quota budget before forwarding
+
+In **Tenants and quotas**, set the rule to **Reserve before forwarding** and enter an input Token budget. The equivalent configuration inside the rule is `mode = "reserve"` and `reserve_input_tokens = 8192`. Use the largest billable input the upstream can accept for a request in the rule's scope. If several reservation rules apply, OrbiGate uses their largest configured input budget. The caller must also declare the protocol's output limit. Chat Completions counts all requested choices. Where supported, request streamed usage so SSE can settle from the provider's final usage report.
+
+PostgreSQL atomically checks and reserves the combined Token budget across nodes. Fee reservations use the higher of the regular and cached input prices, plus the output budget at the configured output price. When final usage arrives, the ledger records actual Tokens and cost and releases unused budget. Missing usage after cancellation, upstream failure or node failure leaves the unverified part reserved until the applicable period resets. A reservation covers one upstream attempt. Requests that cannot fit receive `429`. `Retry-After` is one second when pending reservations account for the shortfall, or the rule's reset when remaining settled capacity cannot fit the request.
+
+The limit depends on the configured input bound and on upstream compliance with the declared output limit. If reported usage exceeds the reserved budget, the ledger records the full amount. Upgrade all nodes and drain affected traffic before enabling the mode for a shared tenant. Concurrent requests under the existing `enforce` mode can exceed a threshold before their usage is recorded.
 
 ## Verify
 

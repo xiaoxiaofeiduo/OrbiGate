@@ -13,7 +13,10 @@ const auditActions = {
   "archive.body": "readArchiveBody", "node.stage": "saveNodeSettings", "node.discard": "discardPendingSettings",
   "upstream.probe": "upstreamProbe",
 };
-const protocolName = (name) => ({chat_completions: "Chat Completions", responses: "Responses", messages: "Messages"}[name] || name);
+const tokenCountEndpoints = {responses_input_tokens: "Responses", messages_count_tokens: "Messages"};
+const protocolName = (name) => Object.hasOwn(tokenCountEndpoints, name)
+  ? `${tokenCountEndpoints[name]} · ${t("inputTokenCounting")}`
+  : ({chat_completions: "Chat Completions", responses: "Responses", messages: "Messages"}[name] || name);
 const outcomes = {
   success: "success", upstream_timeout: "upstreamTimeout",
   client_cancelled: "clientCancelled", stream_truncated: "incompleteStream",
@@ -29,14 +32,16 @@ const outcomes = {
   invalid_output_token_limit: "invalidOutputTokenLimit",
   output_token_limit_exceeded: "outputTokenLimitExceeded",
   model_protocol_denied: "modelProtocolDenied",
+  upstream_policy_denied: "upstreamPolicyDenied",
   model_rate_limited: "modelRateLimited",
   model_concurrency_limited: "modelConcurrencyLimited",
   traffic_state_unavailable: "trafficStateUnavailable",
+  token_count_unavailable: "tokenCountUnavailable",
 };
 const outcomeName = (name) => Object.hasOwn(outcomes, name) ? t(outcomes[name]) : name;
 const limitOutcomes = ["request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
   "output_token_limit_exceeded", "rate_limited", "concurrency_limited", "quota_limited", "model_protocol_denied",
-  "model_rate_limited", "model_concurrency_limited", "traffic_state_unavailable"];
+  "model_rate_limited", "model_concurrency_limited", "traffic_state_unavailable", "token_count_unavailable", "upstream_policy_denied"];
 const total = (usage) => usage?.input == null || usage.output == null ? null : BigInt(usage.input) + BigInt(usage.output);
 const archiveState = (state) => Object.hasOwn(states, state) ? t(states[state]) : state || "—";
 const requestPath = (id) => "/logs/" + encodeURIComponent(id);
@@ -193,16 +198,18 @@ export function operationPages(ctx) {
     ]);
     if (!view.current()) return;
     const usage = record.usage || {};
+    const countOnly = Object.hasOwn(tokenCountEndpoints, record.endpoint);
     view.main.append(card(null, box("actions request-id", tag(outcomeName(record.outcome), record.outcome === "success" ? "ok" : "bad"),
       el("code", record.request_id, "mono"), tag(record.stream ? "SSE" : "JSON")),
     metrics([[t("model"), record.model], [t("client"), record.client], [t("tenant"), record.tenant], [t("endpoint"), protocolName(record.endpoint)],
       [t("requestTime"), time(record.started_unix_ms)], [t("httpStatus"), record.status], [t("totalDuration"), duration(record.duration_seconds)],
       [t("sseFirstEvent"), duration(record.sse_first_event_seconds)]], "facts")),
+    countOnly ? card(t("inputTokenCounting"), metrics([[t("countedInputTokens"), num(record.counted_input_tokens)]])) :
     card(t("tokenUsage"), metrics([[t("total"), num(total(usage))], [t("input"), num(usage.input)],
       [t("inputCacheHit"), num(usage.input_cache_hit)], [t("output"), num(usage.output)]]),
     el("p", (record.usage_final ? t("finalUsage") : t("missingFinalUsage")) +
       (record.usage_event_limit ? " " + t("usageEventLimit") : ""), "muted")),
-    tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("providerModelId"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
+    countOnly ? null : tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("providerModelId"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
       (record.upstream_attempts || []).map((item, index) =>
         [index + 1, item.upstream, item.upstream_model, item.status, duration(item.header_seconds), outcomeName(item.outcome)]))));
     if (!manifest) {

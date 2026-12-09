@@ -200,12 +200,15 @@ function changes(prior, edit) {
     name: t("name"),
     base_url: t("baseUrl"), anthropic_base_url: t("messagesUrlShort"), model: t("boundModels"), models: t("availableModels"),
     model_aliases: t("modelAliases"), priority: t("upstreamPriority"),
+    weight: t("upstreamWeight"), model_weights: t("modelWeights"),
+    token_count_protocols: t("inputTokenCounting"), request_chat_stream_usage: t("requestChatStreamUsage"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
     tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
     traffic_scope: t("trafficLimitScope"),
     max_request_body_bytes: t("requestBodyBytesLimit"), max_output_tokens: t("requestOutputTokenLimit"),
     model_output_limits: t("modelOutputLimits"),
     model_traffic: t("modelTrafficPolicies"),
+    model_upstreams: t("allowedUpstreams"),
     quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
     cached_input_micros_per_million: t("cachedPricePerMillion"), output_micros_per_million: t("outputPricePerMillion"),
     currency: t("currency"), max_attempts: t("maximumAttempts"), consecutive_failures: t("ejectionThreshold"), cooldown_secs: t("cooldown"),
@@ -213,14 +216,20 @@ function changes(prior, edit) {
   const rows = [];
   const display = (value, key) => {
     if (key === "traffic_scope") return t(value === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
+    if (key === "weight") return formatNumber(value ?? 1);
     if (value == null) return t("notSet");
+    if (key === "model_upstreams") return Object.entries(value).map(([model, names]) =>
+      `${model} · ${formatList(names)}`).join("\n");
+    if (key === "model_weights") return Object.entries(value).map(([model, weight]) =>
+      `${model} · ${t("upstreamWeightValue", {weight: formatNumber(weight)})}`).join("\n");
     if (key === "quotas") return value.map((rule, index) => [
       rule.name || t("numberedRule", {number: index + 1}), {day: t("day"), week: t("week"), month: t("month"), quarter: t("quarter")}[rule.period],
       rule.tokens == null ? null : numTokens(rule.tokens),
       rule.cost_micros == null ? null : `${amount(rule.cost_micros)} ${rule.currency}`,
       t("scopedClients", {names: scopeNames(rule.clients)}), t("scopedModels", {names: scopeNames(rule.models)}),
       rule.aggregation === "each" ? t("each") : t("combined"),
-      rule.mode === "enforce" ? t("enforce") : t("observe"),
+      t({enforce: "enforce", observe: "observe", reserve: "quotaReserve"}[rule.mode] ?? "observe"),
+      rule.reserve_input_tokens == null ? null : t("quotaReserveInputAmount", {count: formatNumber(rule.reserve_input_tokens)}),
     ].filter(Boolean).join(" · ")).join("\n") || t("noRules");
     if (key.endsWith("_micros_per_million")) return amount(value);
     if (Array.isArray(value) && value.every((x) => typeof x === "string")) return formatList(value) || t("emptyValue");

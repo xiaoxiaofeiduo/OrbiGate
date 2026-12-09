@@ -253,6 +253,8 @@ pub(crate) struct AccessConfig {
 #[serde(default, deny_unknown_fields)]
 struct TenantConfig {
     quotas: Vec<QuotaRule>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_upstreams: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -291,6 +293,8 @@ struct ClientConfig {
     model_output_limits: BTreeMap<String, NonZeroU64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_traffic: BTreeMap<String, ModelTrafficPolicy>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_upstreams: BTreeMap<String, Vec<String>>,
 }
 
 impl AccessConfig {
@@ -345,7 +349,6 @@ impl AccessConfig {
                     client.max_output_tokens,
                     client.model_output_limits.clone(),
                 )
-                .and_then(|access| access.with_model_traffic(client.model_traffic.clone()))
                 .map_err(|error| format!("gateway client {}: {error}", client.name))?;
             if matches!(client.traffic_scope, TrafficScope::Cluster) {
                 access = access.with_cluster_traffic(
@@ -354,18 +357,37 @@ impl AccessConfig {
                         .ok_or("cluster traffic limits require PostgreSQL management")?,
                 );
             }
-            if let Some(tenant) = &client.tenant {
-                let tenant = tenants.get(tenant).ok_or_else(|| {
+            let mut upstreams = client.model_upstreams.clone();
+            if let Some(tenant_name) = &client.tenant {
+                let tenant = tenants.get(tenant_name).ok_or_else(|| {
                     format!(
                         "gateway client {} references an unknown tenant",
                         client.name
                     )
                 })?;
+                let tenant_upstreams = &self.tenants[tenant_name].model_upstreams;
+                for model in &client.models {
+                    if let Some(allowed) = tenant_upstreams.get(model) {
+                        let names = upstreams
+                            .entry(model.clone())
+                            .or_insert_with(|| allowed.clone());
+                        if names.iter().any(|name| !allowed.contains(name)) {
+                            return Err(format!("gateway client {} requests an upstream outside tenant {tenant_name:?}'s policy for model {model:?}", client.name).into());
+                        }
+                    }
+                }
                 access = access.with_tenant(tenant.clone());
             }
-            clients.push(access);
+            clients.push(
+                access
+                    .with_model_traffic(client.model_traffic.clone())
+                    .and_then(|access| access.with_model_upstreams(upstreams))
+                    .map_err(|error| format!("gateway client {}: {error}", client.name))?,
+            );
         }
-        Ok(AccessControl::new(clients)?)
+        let access = AccessControl::new(clients)?;
+        access.validate_upstream_policies(pool)?;
+        Ok(access)
     }
 
     fn load_tenants(
@@ -390,6 +412,10 @@ impl AccessConfig {
                     "tenant names must be nonempty with no leading or trailing whitespace".into(),
                 );
             }
+            for (model, upstreams) in &config.model_upstreams {
+                pool.validate_model_upstreams(model, upstreams, &Protocol::ALL)
+                    .map_err(|error| format!("tenant {name}: {error}"))?;
+            }
             let clients: BTreeMap<_, _> = self
                 .clients
                 .iter()
@@ -397,6 +423,9 @@ impl AccessConfig {
                 .map(|client| (client.name.as_str(), &client.models))
                 .collect();
             for rule in &config.quotas {
+                if matches!(rule.mode, QuotaMode::Reserve) != rule.reserve_input_tokens.is_some() {
+                    return Err(format!("tenant {name} quota reserve mode requires reserve_input_tokens, which only applies in reserve mode").into());
+                }
                 if rule.tokens.is_none() && rule.cost_micros.is_none() {
                     return Err(format!("tenant {name} quota needs tokens or cost_micros").into());
                 }
@@ -434,7 +463,7 @@ impl AccessConfig {
                 if let Some(currency) = rule
                     .currency
                     .as_deref()
-                    .filter(|_| matches!(rule.mode, QuotaMode::Enforce))
+                    .filter(|_| !matches!(rule.mode, QuotaMode::Observe))
                 {
                     for (client, allowed_models) in &clients {
                         for model in allowed_models.iter().filter(|model| {
@@ -563,7 +592,15 @@ pub(crate) struct UpstreamConfig {
     model_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    weight: Option<NonZeroU16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_weights: BTreeMap<String, NonZeroU16>,
     protocols: Option<Vec<Protocol>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) token_count_protocols: Vec<Protocol>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    request_chat_stream_usage: bool,
     timeout_secs: NonZeroU64,
     api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -599,6 +636,17 @@ impl UpstreamConfig {
                 || protocols.iter().collect::<HashSet<_>>().len() != protocols.len()
         }) {
             return Err("upstream protocols must be nonempty and unique".into());
+        }
+        let protocols = self.protocols.as_deref().unwrap_or(&Protocol::ALL);
+        if self
+            .token_count_protocols
+            .iter()
+            .any(|protocol| !protocols.contains(protocol))
+        {
+            return Err("token_count_protocols must be enabled in upstream protocols".into());
+        }
+        if self.request_chat_stream_usage && !protocols.contains(&Protocol::ChatCompletions) {
+            return Err("request_chat_stream_usage requires the chat_completions protocol".into());
         }
         Ok(())
     }
@@ -649,6 +697,9 @@ impl UpstreamConfig {
             key.as_deref(),
         )?
         .with_model_aliases(self.model_aliases)?
+        .with_weights(self.weight.unwrap_or(NonZeroU16::MIN), self.model_weights)?
+        .with_token_counting(&self.token_count_protocols)?
+        .with_chat_stream_usage(self.request_chat_stream_usage)
         .with_priority(self.priority.unwrap_or_default());
         tracing::info!(upstream = %name, models = ?upstream.models(), ?protocols, timeout_secs, api_key_configured = key.is_some(), "Upstream configuration loaded");
         Ok((
@@ -1027,6 +1078,66 @@ mod tests {
                 .to_string()
                 .contains("model alias"));
         }
+    }
+
+    #[test]
+    fn upstream_weights_round_trip_and_require_positive_values_and_advertised_models() {
+        let input = format!("{NAMED_UPSTREAM}weight = 5\nmodel_weights = {{ shared = 2 }}\n");
+        let mut config = Config::parse(&input, None, None).unwrap();
+        let routing = serde_json::to_value(config.take_routing()).unwrap();
+        assert_eq!(routing["upstreams"][0]["weight"], 5);
+        assert_eq!(routing["upstreams"][0]["model_weights"]["shared"], 2);
+        let restored: RoutingConfig = serde_json::from_value(routing).unwrap();
+        let upstream = restored.upstreams.into_iter().next().unwrap();
+        assert_eq!(upstream.weight.unwrap().get(), 5);
+        assert_eq!(upstream.model_weights["shared"].get(), 2);
+        upstream.build(None).unwrap();
+
+        for invalid in [
+            "weight = 0",
+            "weight = 65536",
+            "model_weights = { shared = 0 }",
+        ] {
+            assert!(Config::parse(&format!("{NAMED_UPSTREAM}{invalid}\n"), None, None).is_err());
+        }
+        let input = format!("{NAMED_UPSTREAM}model_weights = {{ unknown = 3 }}\n");
+        let mut config = Config::parse(&input, None, None).unwrap();
+        assert!(config
+            .take_routes()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("model_weights"));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_validates_tenant_upstream_grants_against_client_protocols() {
+        crate::store::tests::with_test_schema(|url| async move {
+            let input = format!("{NAMED_UPSTREAM}[[upstreams]]\nname = 'other'\nbase_url = 'http://127.0.0.1:8002'\nmodel = 'shared'\ntimeout_secs = 5\n\
+                [[access.clients]]\nname = 'service'\ncredential_id = 'client-key'\nmodels = ['shared']\ntenant = 'team'\n\
+                [access.tenants.team.model_upstreams]\nshared = ['first']\n");
+            let routing = Config::parse(&input, None, None).unwrap().take_routing();
+            let mut scope = ManagementConfig::default().credential_scope(&routing, "owner-key").unwrap();
+            scope.managed.insert("client-key".into(), (crate::credentials::Kind::Client, "client-value".into()));
+            let store = std::sync::Arc::new(crate::store::Store::connect(url.as_str()).await.unwrap());
+            let build = |config: RoutingConfig| config.build(Some(&scope), Some(store.clone()), None);
+            assert!(build(routing.clone()).unwrap().is_some());
+
+            let mut widened = routing.clone();
+            widened.access.clients[0].model_upstreams.insert("shared".into(), vec!["other".into()]);
+            assert!(build(widened).err().unwrap().to_string().contains("outside tenant"));
+
+            let mut incompatible = routing.clone();
+            incompatible.access.clients[0].model_traffic.entry("shared".into()).or_default()
+                .protocols = Some(vec![Protocol::Responses]);
+            assert!(build(incompatible).err().unwrap().to_string().contains("no permitted generation protocol"));
+
+            let mut invalid = routing.clone();
+            invalid.access.tenants.get_mut("team").unwrap().model_upstreams
+                .insert("shared".into(), vec!["mistyped".into()]);
+            assert!(build(invalid).err().unwrap().to_string().contains("does not serve model"));
+        }).await;
     }
 
     #[test]

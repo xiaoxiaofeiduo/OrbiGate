@@ -99,7 +99,7 @@ impl Store {
                     Ok(500..) => Duration::from_millis(100),
                     Ok(_) => Duration::from_secs(60),
                     Err(error) => {
-                        tracing::warn!(%error, "Could not clean up shared traffic counters and leases");
+                        tracing::warn!(%error, "Could not clean up shared traffic and quota state");
                         Duration::from_secs(60)
                     }
                 };
@@ -122,8 +122,15 @@ impl Store {
              ), removed_rates AS (
                 DELETE FROM orbigate_traffic_rates AS rate USING stale
                 WHERE rate.client = stale.client AND rate.model = stale.model RETURNING rate.client
+             ), ended AS (
+                SELECT request_id FROM orbigate_quota_reservations
+                WHERE day < (now() AT TIME ZONE 'UTC')::date - 100 LIMIT 500 FOR UPDATE SKIP LOCKED
+             ), removed_reservations AS (
+                DELETE FROM orbigate_quota_reservations AS reservation USING ended
+                WHERE reservation.request_id = ended.request_id RETURNING reservation.request_id
              )
-             SELECT (SELECT count(*) FROM removed_leases) + (SELECT count(*) FROM removed_rates)",
+             SELECT (SELECT count(*) FROM removed_leases) + (SELECT count(*) FROM removed_rates)
+                + (SELECT count(*) FROM removed_reservations)",
         )
         .fetch_one(&self.0)
         .await

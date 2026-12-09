@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,6 +31,7 @@ pub enum QuotaMode {
     #[default]
     Observe,
     Enforce,
+    Reserve,
 }
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
@@ -57,6 +59,8 @@ pub struct QuotaRule {
     pub tokens: Option<NonZeroU64>,
     pub cost_micros: Option<NonZeroU64>,
     pub currency: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reserve_input_tokens: Option<NonZeroU64>,
 }
 
 impl QuotaRule {
@@ -83,6 +87,25 @@ pub trait QuotaUsage: Send + Sync {
         model: &'a str,
         rules: &'a [QuotaRule],
     ) -> BoxFuture<'a, Result<Option<u64>, ()>>;
+
+    fn reserve<'a>(
+        &'a self,
+        _request: QuotaReservation<'a>,
+    ) -> BoxFuture<'a, Result<Option<u64>, ()>> {
+        Box::pin(async { Err(()) })
+    }
+}
+
+pub struct QuotaReservation<'a> {
+    pub id: Uuid,
+    pub revision: i64,
+    pub tenant: &'a str,
+    pub client: &'a str,
+    pub model: &'a str,
+    pub rules: &'a [QuotaRule],
+    pub input: NonZeroU64,
+    pub output: u128,
+    pub price: Option<&'a ModelPrice>,
 }
 
 pub struct TenantAccess {
@@ -93,11 +116,19 @@ pub struct TenantAccess {
 }
 
 impl TenantAccess {
+    pub(crate) fn reservation_input(&self, client: &str, model: &str) -> Option<NonZeroU64> {
+        self.rules
+            .iter()
+            .filter(|rule| matches!(rule.mode, QuotaMode::Reserve) && rule.applies(client, model))
+            .filter_map(|rule| rule.reserve_input_tokens)
+            .max()
+    }
+
     pub(crate) async fn retry_after(&self, client: &str, model: &str) -> Result<Option<u64>, ()> {
         if self
             .rules
             .iter()
-            .any(|rule| matches!(rule.mode, QuotaMode::Enforce) && rule.applies(client, model))
+            .any(|rule| !matches!(rule.mode, QuotaMode::Observe) && rule.applies(client, model))
         {
             self.usage
                 .retry_after(&self.name, client, model, &self.rules)

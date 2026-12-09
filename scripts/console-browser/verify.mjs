@@ -24,10 +24,10 @@ try {
     await page.locator(`#language-options button[lang="${code}"]`).click();
     assert.equal(await page.locator("html").getAttribute("lang"), code);
   };
-  const waitForLog = async (response) => {
+  const waitForLog = async (response, suffix = "") => {
     const id = response.headers()["x-request-id"];
     for (let retry = 0; retry < 30; retry++) {
-      const stored = await page.request.get(origin + "/v1/admin/logs/" + id, {
+      const stored = await page.request.get(origin + "/v1/admin/logs/" + id + suffix, {
         headers: {Authorization: "Bearer " + adminKey},
       });
       if (stored.ok()) return stored.json();
@@ -48,15 +48,40 @@ try {
   await button("Edit").click();
   await heading("Edit upstream");
   await page.getByRole("textbox", {name: /^Priority\b/}).fill("10");
+  await page.locator('input[name="weight"]').fill("5");
   await page.getByRole("textbox", {name: `Upstream model ID for ${model}`, exact: true}).fill(providerModel);
+  await page.getByRole("textbox", {name: new RegExp(`^Weight for ${model} `)}).fill("7");
+  await page.locator('input[name="token_count_protocol"][value="responses"]').check();
+  await page.locator('input[name="token_count_protocol"][value="messages"]').check();
+  await page.getByRole("checkbox", {name: "Request final Chat Completions usage", exact: true}).check();
+  await button("Test connection").click();
+  await page.getByText(/^Responses · Input token counting · HTTP 200/).waitFor();
+  await page.getByText(/^Messages · Input token counting · HTTP 200/).waitFor();
   await button("Save draft").click();
   await cell("10").waitFor();
+  await cell("5").waitFor();
   await button("Model routing").click();
   await page.getByRole("row").filter({has: cell(model)}).getByText(providerModel, {exact: false}).first().waitFor();
+  await page.getByRole("row").filter({has: cell(model)}).getByText("weight 7", {exact: false}).first().waitFor();
+
+  await link("Tenants and quotas").click();
+  await button("Add tenant").click();
+  await page.getByRole("textbox", {name: "Tenant name", exact: true}).fill("verification");
+  await button("Save draft").click();
+  await button("Edit tenant upstreams").click();
+  await page.getByRole("dialog").getByRole("checkbox", {name: "Default instance", exact: true}).check();
+  await button("Save draft").click();
+  await button("Add quota").click();
+  await page.getByRole("textbox", {name: "Token limit", exact: true}).fill("2000");
+  await page.getByRole("radio", {name: "Reserve before forwarding", exact: true}).check();
+  await page.getByRole("textbox", {name: /^Input Token budget per request/}).fill("64");
+  await button("Save draft").click();
+  await page.getByText("Input budget of 64 Tokens per request", {exact: true}).waitFor();
 
   await link("Clients").click();
   await button("Edit").click();
   await heading("Edit client");
+  await page.locator('select[name="tenant"]').selectOption("verification");
   await page.locator('select[name="traffic_scope"]').selectOption("cluster");
   await page.getByRole("textbox", {name: /^Request body limit/}).fill("512");
   await page.getByRole("textbox", {name: /^Output tokens per request When set/}).fill("128");
@@ -67,6 +92,8 @@ try {
   await policy.getByRole("textbox", {name: /^Requests per second/}).fill("200");
   await policy.getByRole("textbox", {name: /^Concurrency limit/}).fill("3");
   await policy.getByRole("checkbox", {name: "Messages", exact: true}).uncheck();
+  await policy.getByRole("group", {name: "Allowed upstreams", exact: true})
+    .getByRole("checkbox", {name: "Default instance", exact: true}).check();
   await button("Save draft").click();
   await page.getByText(`${model} ≤ 64 tokens`, {exact: true}).waitFor();
   await cell("Shared across nodes").waitFor();
@@ -94,14 +121,30 @@ try {
   const {config} = await settings.json();
   assert.equal(config.upstream.model_aliases[model], providerModel);
   assert.equal(config.upstream.priority, 10);
+  assert.equal(config.upstream.weight, 5);
+  assert.equal(config.upstream.model_weights[model], 7);
+  assert.deepEqual(config.upstream.token_count_protocols, ["responses", "messages"]);
+  assert.equal(config.upstream.request_chat_stream_usage, true);
   const client = config.access.clients[0];
+  assert.equal(client.tenant, "verification");
+  const [quota] = config.access.tenants.verification.quotas;
+  assert.deepEqual(config.access.tenants.verification.model_upstreams[model], ["default"]);
+  assert.equal(quota.mode, "reserve");
+  assert.equal(quota.reserve_input_tokens, 64);
   assert.equal(client.traffic_scope, "cluster");
   assert.equal(client.max_request_body_bytes, 512);
   assert.equal(client.max_output_tokens, 128);
   assert.equal(client.model_output_limits[model], 64);
+  assert.deepEqual(client.model_upstreams[model], ["default"]);
   assert.deepEqual(client.model_traffic[model], {
     protocols: ["chat_completions", "responses"], requests_per_second: 200, max_concurrent_requests: 3,
   });
+  await link("Tenants and quotas").click();
+  await button("View active quotas").click();
+  await button("Check usage").click();
+  await page.getByRole("columnheader", {name: "Reserved Tokens", exact: true}).waitFor();
+  await page.getByRole("columnheader", {name: "Reserved cost", exact: true}).waitFor();
+  await page.keyboard.press("Escape");
   const complete = (options) => page.request.post(inference + "/v1/chat/completions", {
     headers: {Authorization: "Bearer " + clientKey},
     data: {model, messages: [{role: "user", content: "verify alias"}], stream: false, ...options},
@@ -124,6 +167,26 @@ try {
   const protocolLog = await waitForLog(deniedProtocol);
   assert.equal(protocolLog.outcome, "model_protocol_denied");
   assert.deepEqual(protocolLog.upstream_attempts, []);
+  const count = await page.request.post(inference + "/v1/responses/input_tokens", {
+    headers: {Authorization: "Bearer " + clientKey}, data: {model, input: "count this"},
+  });
+  assert.equal(count.status(), 200);
+  assert.deepEqual(await count.json(), {object: "response.input_tokens", input_tokens: 19});
+  const counted = await waitForLog(count);
+  assert.equal(counted.endpoint, "responses_input_tokens");
+  assert.equal(counted.counted_input_tokens, 19);
+  assert.equal(counted.upstream_attempts[0].upstream_model, providerModel);
+  assert.equal(counted.quota_reservation, false);
+  const countedArchive = await waitForLog(count, "/exchange");
+  assert.equal(countedArchive.counted_input_tokens, 19);
+  assert.equal(countedArchive.archive_state, "complete");
+  const usage = await page.request.get(origin + "/v1/admin/usage?tenant=verification", {
+    headers: {Authorization: "Bearer " + adminKey},
+  });
+  assert.deepEqual((await usage.json()).usage, []);
+  await link("Requests and archives").click();
+  await link(counted.request_id).click();
+  await page.getByText("Counted input Tokens", {exact: true}).waitFor();
   const mapped = await complete({max_tokens: 64});
   assert.equal(mapped.status(), 200);
   const mappedId = mapped.headers()["x-request-id"];
@@ -145,10 +208,16 @@ try {
   const {config: restoredConfig} = await restored.json();
   assert.equal(restoredConfig.upstream.model_aliases, undefined);
   assert.equal(restoredConfig.upstream.priority, undefined);
+  assert.equal(restoredConfig.upstream.weight, undefined);
+  assert.equal(restoredConfig.upstream.model_weights, undefined);
+  assert.equal(restoredConfig.upstream.token_count_protocols, undefined);
+  assert.equal(restoredConfig.upstream.request_chat_stream_usage, undefined);
   assert.equal(restoredConfig.access.clients[0].max_request_body_bytes, undefined);
   assert.equal(restoredConfig.access.clients[0].max_output_tokens, undefined);
   assert.equal(restoredConfig.access.clients[0].model_output_limits, undefined);
   assert.equal(restoredConfig.access.clients[0].model_traffic, undefined);
+  assert.equal(restoredConfig.access.clients[0].model_upstreams, undefined);
+  assert.equal(restoredConfig.access.tenants?.verification, undefined);
   assert.equal(restoredConfig.access.clients[0].traffic_scope, undefined);
   assert.equal((await complete({})).status(), 200);
   await link("Model pricing").click();
@@ -194,7 +263,7 @@ try {
   await page.reload();
   await heading("Connect to the admin console");
   assert.equal(await page.locator("html").getAttribute("lang"), "en");
-  console.log("Console verified: aliases, priority, traffic scope, model traffic, request limits, language preference, publishing, restore, archives, operators, and read-only access.");
+  console.log("Console verified: tenant and client upstream policies, upstream weights, token counting, quotas, publishing, restore, and request archives.");
 } finally {
   await browser.close();
 }

@@ -1024,15 +1024,23 @@ async fn probe_upstream(
     } else {
         &state.credentials
     };
+    let count_protocols = input.upstream.token_count_protocols.clone();
     let (target, _) = input
         .upstream
         .build(Some(scope))
         .map_err(|error| AdminError::BadRequest(error.to_string()))?;
     let upstream = &target.upstream;
-    let results = futures_util::future::join_all(target.protocols.iter().copied().map(|protocol| async move {
+    let probes = target
+        .protocols
+        .iter()
+        .copied()
+        .map(|protocol| (protocol, false))
+        .chain(count_protocols.into_iter().map(|protocol| (protocol, true)));
+    let results = futures_util::future::join_all(probes.map(|(protocol, count_tokens)| async move {
         let started = Instant::now();
-        let (status, error) = upstream.probe(protocol).await;
-        json!({"protocol": protocol, "ok": status.is_some_and(|status| (200..300).contains(&status)),
+        let (status, error) = if count_tokens { upstream.probe_token_count(protocol).await } else { upstream.probe(protocol).await };
+        json!({"protocol": protocol, "operation": if count_tokens { "count_tokens" } else { "generate" },
+            "ok": status.is_some_and(|status| (200..300).contains(&status)),
             "status": status, "message": error, "elapsed_ms": started.elapsed().as_millis()})
     })).await;
     Ok(Json(json!({"results": results})))

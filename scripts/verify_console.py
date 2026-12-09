@@ -2,6 +2,7 @@
 
 import argparse
 from contextlib import closing
+import json
 import os
 from pathlib import Path
 import socket
@@ -14,6 +15,23 @@ from verify_ha import ADMIN_KEY, CLIENT_KEY, eventually, request
 
 
 BROWSER_TEST = Path(__file__).with_name("console-browser") / "verify.mjs"
+
+
+class ConsoleUpstream(Upstream):
+    def do_POST(self):
+        if self.path not in ("/v1/responses/input_tokens", "/v1/messages/count_tokens"):
+            return super().do_POST()
+        request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        assert request["model"] == "fixture-provider-model", request
+        reply = {"input_tokens": 19}
+        if self.path == "/v1/responses/input_tokens":
+            reply["object"] = "response.input_tokens"
+        body = json.dumps(reply).encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
 
 def console_config(path, upstream_port, gateway_port, admin_port):
@@ -95,7 +113,7 @@ def main():
     database_url = os.environ.get("ORBIGATE_TEST_DATABASE_URL")
     if not database_url:
         parser.error("set ORBIGATE_TEST_DATABASE_URL to a fresh test database")
-    with TemporaryDirectory(prefix="orbigate-console-test-") as path, Fixture(("127.0.0.1", 0), Upstream) as upstream:
+    with TemporaryDirectory(prefix="orbigate-console-test-") as path, Fixture(("127.0.0.1", 0), ConsoleUpstream) as upstream:
         worker = Thread(target=upstream.serve_forever)
         worker.start()
         try:

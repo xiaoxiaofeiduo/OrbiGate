@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::Protocol;
+use crate::upstream::Endpoint;
 
 #[derive(Clone, Copy)]
 pub struct ResiliencePolicy {
@@ -25,7 +25,7 @@ impl Default for ResiliencePolicy {
 
 pub(crate) struct Circuit {
     upstream: Arc<str>,
-    protocol: Protocol,
+    endpoint: Endpoint,
     state: Mutex<State>,
 }
 
@@ -47,10 +47,10 @@ struct Lease {
 }
 
 impl Circuit {
-    pub(crate) fn new(upstream: Arc<str>, protocol: Protocol) -> Arc<Self> {
+    pub(crate) fn new(upstream: Arc<str>, endpoint: Endpoint) -> Arc<Self> {
         Arc::new(Self {
             upstream,
-            protocol,
+            endpoint,
             state: Mutex::new(State::default()),
         })
     }
@@ -60,20 +60,29 @@ impl Circuit {
             return Some(HealthAttempt(None));
         };
         let mut state = self.state.lock().unwrap();
-        let probe = match state.opened {
-            Some(opened) if state.probing || opened.elapsed() < policy.cooldown => return None,
-            Some(_) => {
-                state.probing = true;
-                true
-            }
-            None => false,
-        };
+        if !state.can_attempt(policy.cooldown) {
+            return None;
+        }
+        let probe = state.opened.is_some();
+        state.probing = probe;
         Some(HealthAttempt(Some(Lease {
             circuit: self.clone(),
             threshold: threshold.get(),
             generation: state.generation,
             probe,
         })))
+    }
+
+    pub(crate) fn available(&self, policy: ResiliencePolicy) -> bool {
+        policy.consecutive_failures.is_none()
+            || self.state.lock().unwrap().can_attempt(policy.cooldown)
+    }
+}
+
+impl State {
+    fn can_attempt(&self, cooldown: Duration) -> bool {
+        self.opened
+            .is_none_or(|opened| !self.probing && opened.elapsed() >= cooldown)
     }
 }
 
@@ -91,7 +100,7 @@ impl HealthAttempt {
                 state.opened = None;
                 state.probing = false;
                 state.generation = state.generation.wrapping_add(1);
-                tracing::info!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.protocol, "Upstream returned to service");
+                tracing::info!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream returned to service");
             }
         } else {
             state.failures = state.failures.saturating_add(1);
@@ -99,7 +108,7 @@ impl HealthAttempt {
                 state.opened = Some(Instant::now());
                 state.probing = false;
                 state.generation = state.generation.wrapping_add(1);
-                tracing::warn!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.protocol, "Upstream temporarily removed from routing");
+                tracing::warn!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream temporarily removed from routing");
             }
         }
     }
@@ -122,7 +131,7 @@ mod tests {
 
     #[test]
     fn permits_only_one_recovery_probe_and_ignores_stale_results() {
-        let circuit = Circuit::new("example".into(), Protocol::ChatCompletions);
+        let circuit = Circuit::new("example".into(), Endpoint::ChatCompletions);
         let policy = ResiliencePolicy {
             consecutive_failures: NonZeroU32::new(1),
             cooldown: Duration::ZERO,

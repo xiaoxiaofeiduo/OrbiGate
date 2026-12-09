@@ -18,7 +18,8 @@ pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
 };
 pub use quota::{
-    ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaRule, QuotaUsage, TenantAccess,
+    ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaReservation, QuotaRule, QuotaUsage,
+    TenantAccess,
 };
 pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;

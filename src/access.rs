@@ -10,6 +10,7 @@ use subtle::ConstantTimeEq;
 
 use crate::{
     cluster_traffic::{ClusterAdmission, ClusterPermit, ClusterTrafficStore},
+    routing::{ModelRoutes, UpstreamPool},
     traffic::{ClientLimits, Permits, Traffic, TrafficDenied, TrafficRegistry},
 };
 use crate::{Protocol, TenantAccess};
@@ -31,6 +32,8 @@ pub struct ModelTrafficPolicy {
 struct ModelTraffic {
     protocols: Option<Vec<Protocol>>,
     traffic: Traffic,
+    upstreams: Option<Vec<String>>,
+    restricted_routes: Option<Arc<ModelRoutes>>,
 }
 
 #[derive(Clone)]
@@ -83,13 +86,12 @@ impl ClientAccess {
         mut self,
         policies: BTreeMap<String, ModelTrafficPolicy>,
     ) -> Result<Self, String> {
-        let mut models: BTreeMap<_, _> = self
-            .model_traffic
-            .into_keys()
-            .map(|model| (model, ModelTraffic::default()))
-            .collect();
+        for policy in self.model_traffic.values_mut() {
+            policy.protocols = None;
+            policy.traffic = Traffic::default();
+        }
         for (model, policy) in policies {
-            let model_policy = models.get_mut(&model).ok_or_else(|| format!("model_traffic references {model:?}, which is outside the client's model access"))?;
+            let model_policy = self.model_traffic.get_mut(&model).ok_or_else(|| format!("model_traffic references {model:?}, which is outside the client's model access"))?;
             if policy.protocols.as_ref().is_some_and(|protocols| {
                 protocols.is_empty()
                     || protocols.iter().collect::<HashSet<_>>().len() != protocols.len()
@@ -101,12 +103,34 @@ impl ClientAccess {
                 max_concurrent_requests: policy.max_concurrent_requests,
             })
             .map_err(|error| format!("model_traffic for {model:?}: {error}"))?;
-            *model_policy = ModelTraffic {
-                protocols: policy.protocols,
-                traffic,
-            };
+            model_policy.protocols = policy.protocols;
+            model_policy.traffic = traffic;
         }
-        self.model_traffic = models;
+        Ok(self)
+    }
+
+    /// Restricts the upstream instances for selected public models.
+    pub fn with_model_upstreams(
+        mut self,
+        policies: BTreeMap<String, Vec<String>>,
+    ) -> Result<Self, String> {
+        for policy in self.model_traffic.values_mut() {
+            policy.upstreams = None;
+            policy.restricted_routes = None;
+        }
+        for (model, mut upstreams) in policies {
+            let policy = self.model_traffic.get_mut(&model).ok_or_else(|| format!("model_upstreams references {model:?}, which is outside the client's model access"))?;
+            upstreams.sort_unstable();
+            if upstreams.is_empty()
+                || upstreams.iter().any(|name| name.trim().is_empty())
+                || upstreams.windows(2).any(|pair| pair[0] == pair[1])
+            {
+                return Err(format!(
+                    "model_upstreams for {model:?} requires nonempty, unique upstream names"
+                ));
+            }
+            policy.upstreams = Some(upstreams);
+        }
         Ok(self)
     }
 
@@ -152,6 +176,10 @@ impl ClientAccess {
         self.tenant.as_deref()
     }
 
+    pub(crate) fn revision(&self) -> i64 {
+        self.revision
+    }
+
     pub(crate) async fn admit(&self, model: &str) -> Result<Permits, TrafficDenied> {
         let traffic = self.model_traffic.get(model).map(|policy| &policy.traffic);
         if let Some(store) = &self.cluster_traffic {
@@ -179,6 +207,10 @@ impl ClientAccess {
             .get(model)
             .and_then(|policy| policy.protocols.as_ref())
             .is_none_or(|protocols| protocols.contains(&protocol))
+    }
+
+    pub(crate) fn restricted_routes(&self, model: &str) -> Option<&ModelRoutes> {
+        self.model_traffic.get(model)?.restricted_routes.as_deref()
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -234,6 +266,38 @@ impl AccessControl {
     pub fn with_revision(mut self, revision: i64) -> Self {
         for client in &mut self.clients {
             Arc::make_mut(client).revision = revision;
+        }
+        self
+    }
+
+    /// Validates upstream grants against the same pool used to dispatch requests.
+    pub fn validate_upstream_policies(&self, pool: &UpstreamPool) -> Result<(), String> {
+        for client in &self.clients {
+            for (model, policy) in &client.model_traffic {
+                if let Some(upstreams) = &policy.upstreams {
+                    pool.validate_model_upstreams(
+                        model,
+                        upstreams,
+                        policy.protocols.as_deref().unwrap_or(&Protocol::ALL),
+                    )
+                    .map_err(|error| format!("gateway client {}: {error}", client.name))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn with_upstream_routes(mut self, pool: &UpstreamPool) -> Self {
+        let mut shared = BTreeMap::new();
+        for client in &mut self.clients {
+            for (model, policy) in &mut Arc::make_mut(client).model_traffic {
+                if let Some(upstreams) = &policy.upstreams {
+                    let routes = shared
+                        .entry((model.clone(), upstreams.clone()))
+                        .or_insert_with(|| Arc::new(pool.restricted_routes(model, upstreams)));
+                    policy.restricted_routes = Some(routes.clone());
+                }
+            }
         }
         self
     }

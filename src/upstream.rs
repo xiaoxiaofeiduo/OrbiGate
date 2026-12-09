@@ -2,6 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     error::Error,
+    num::NonZeroU16,
     time::Duration,
 };
 
@@ -32,16 +33,80 @@ impl Protocol {
     pub const ALL: [Self; 3] = [Self::ChatCompletions, Self::Responses, Self::Messages];
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Endpoint {
+    ChatCompletions,
+    Responses,
+    Messages,
+    ResponsesInputTokens,
+    MessagesCountTokens,
+}
+
+impl Endpoint {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::ChatCompletions,
+        Self::Responses,
+        Self::Messages,
+        Self::ResponsesInputTokens,
+        Self::MessagesCountTokens,
+    ];
+
+    pub(crate) fn generation(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::ChatCompletions => Self::ChatCompletions,
+            Protocol::Responses => Self::Responses,
+            Protocol::Messages => Self::Messages,
+        }
+    }
+
+    pub(crate) fn protocol(self) -> Protocol {
+        match self {
+            Self::ChatCompletions => Protocol::ChatCompletions,
+            Self::Responses | Self::ResponsesInputTokens => Protocol::Responses,
+            Self::Messages | Self::MessagesCountTokens => Protocol::Messages,
+        }
+    }
+
+    pub(crate) fn counts_tokens(self) -> bool {
+        matches!(self, Self::ResponsesInputTokens | Self::MessagesCountTokens)
+    }
+
+    pub(crate) fn route(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "/v1/chat/completions",
+            Self::Responses => "/v1/responses",
+            Self::Messages => "/v1/messages",
+            Self::ResponsesInputTokens => "/v1/responses/input_tokens",
+            Self::MessagesCountTokens => "/v1/messages/count_tokens",
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::ChatCompletions => "chat_completions",
+            Self::Responses => "responses",
+            Self::Messages => "messages",
+            Self::ResponsesInputTokens => "responses_input_tokens",
+            Self::MessagesCountTokens => "messages_count_tokens",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Upstream {
     client: Client,
     chat_url: Url,
     responses_url: Url,
     messages_url: Url,
+    responses_token_count_url: Option<Url>,
+    messages_token_count_url: Option<Url>,
+    request_chat_stream_usage: bool,
     api_key: Option<HeaderValue>,
     bearer: Option<HeaderValue>,
     models: Vec<String>,
     model_aliases: BTreeMap<String, String>,
+    weight: NonZeroU16,
+    model_weights: BTreeMap<String, NonZeroU16>,
     pub(crate) priority: u16,
     timeout: Duration,
 }
@@ -86,10 +151,15 @@ impl Upstream {
             chat_url,
             responses_url,
             messages_url,
+            responses_token_count_url: None,
+            messages_token_count_url: None,
+            request_chat_stream_usage: false,
             api_key,
             bearer,
             models,
             model_aliases: BTreeMap::new(),
+            weight: NonZeroU16::MIN,
+            model_weights: BTreeMap::new(),
             priority: 0,
             timeout,
         })
@@ -123,6 +193,72 @@ impl Upstream {
         self
     }
 
+    /// Sets this instance's relative share within a priority and optional public model overrides.
+    pub fn with_weights(
+        mut self,
+        weight: NonZeroU16,
+        model_weights: BTreeMap<String, NonZeroU16>,
+    ) -> Result<Self, Box<dyn Error>> {
+        if let Some(model) = model_weights
+            .keys()
+            .find(|model| !self.models.contains(model))
+        {
+            return Err(format!(
+                "model_weights references {model:?}, which this upstream does not advertise"
+            )
+            .into());
+        }
+        self.weight = weight;
+        self.model_weights = model_weights;
+        Ok(self)
+    }
+
+    pub(crate) fn weight_for(&self, model: &str) -> u16 {
+        self.model_weights
+            .get(model)
+            .copied()
+            .unwrap_or(self.weight)
+            .get()
+    }
+
+    /// Enables the provider's native count endpoint for the selected protocol.
+    pub fn with_token_counting(mut self, protocols: &[Protocol]) -> Result<Self, Box<dyn Error>> {
+        for protocol in protocols {
+            match protocol {
+                Protocol::Responses if self.responses_token_count_url.is_none() => {
+                    self.responses_token_count_url =
+                        Some(endpoint(self.responses_url.clone(), &["input_tokens"])?);
+                }
+                Protocol::Messages if self.messages_token_count_url.is_none() => {
+                    self.messages_token_count_url =
+                        Some(endpoint(self.messages_url.clone(), &["count_tokens"])?);
+                }
+                _ => {
+                    return Err(
+                        "token_count_protocols accepts unique responses and messages entries"
+                            .into(),
+                    )
+                }
+            }
+        }
+        Ok(self)
+    }
+
+    pub fn with_chat_stream_usage(mut self, request_usage: bool) -> Self {
+        self.request_chat_stream_usage = request_usage;
+        self
+    }
+
+    pub(crate) fn url(&self, endpoint: Endpoint) -> Option<&Url> {
+        match endpoint {
+            Endpoint::ChatCompletions => Some(&self.chat_url),
+            Endpoint::Responses => Some(&self.responses_url),
+            Endpoint::Messages => Some(&self.messages_url),
+            Endpoint::ResponsesInputTokens => self.responses_token_count_url.as_ref(),
+            Endpoint::MessagesCountTokens => self.messages_token_count_url.as_ref(),
+        }
+    }
+
     fn provider_model<'a>(&'a self, public: &'a str) -> &'a str {
         self.model_aliases
             .get(public)
@@ -130,20 +266,44 @@ impl Upstream {
     }
 
     pub async fn probe(&self, protocol: Protocol) -> (Option<u16>, Option<&'static str>) {
+        self.probe_endpoint(Endpoint::generation(protocol)).await
+    }
+
+    pub async fn probe_token_count(
+        &self,
+        protocol: Protocol,
+    ) -> (Option<u16>, Option<&'static str>) {
+        let endpoint = match protocol {
+            Protocol::ChatCompletions => return (None, Some("token_count_unavailable")),
+            Protocol::Responses => Endpoint::ResponsesInputTokens,
+            Protocol::Messages => Endpoint::MessagesCountTokens,
+        };
+        if self.url(endpoint).is_none() {
+            return (None, Some("token_count_unavailable"));
+        }
+        self.probe_endpoint(endpoint).await
+    }
+
+    pub(crate) async fn probe_endpoint(
+        &self,
+        endpoint: Endpoint,
+    ) -> (Option<u16>, Option<&'static str>) {
         use serde_json::json;
         let model = self.model();
         let messages = json!([{"role": "user", "content": "Reply with OK."}]);
-        let body = match protocol {
-            Protocol::ChatCompletions | Protocol::Messages => json!({
+        let body = match endpoint {
+            Endpoint::ChatCompletions | Endpoint::Messages => json!({
                 "model": model, "messages": messages, "max_tokens": 16, "stream": false,
             }),
-            Protocol::Responses => json!({
+            Endpoint::Responses => json!({
                 "model": model, "input": "Reply with OK.", "max_output_tokens": 16, "stream": false,
             }),
+            Endpoint::ResponsesInputTokens => json!({"model": model, "input": "Reply with OK."}),
+            Endpoint::MessagesCountTokens => json!({"model": model, "messages": messages}),
         };
         match timeout(
             Duration::from_secs(8),
-            self.forward(protocol, &body, None, false, None),
+            self.forward(endpoint, &body, None, false, None),
         )
         .await
         {
@@ -156,17 +316,16 @@ impl Upstream {
 
     pub(crate) async fn forward(
         &self,
-        protocol: Protocol,
+        endpoint: Endpoint,
         request: &Value,
         incoming_headers: Option<&HeaderMap>,
         stream: bool,
         observation: Option<&Exchange>,
     ) -> Result<UpstreamResponse, UpstreamError> {
-        let url = match protocol {
-            Protocol::ChatCompletions => &self.chat_url,
-            Protocol::Responses => &self.responses_url,
-            Protocol::Messages => &self.messages_url,
-        };
+        let url = self
+            .url(endpoint)
+            .expect("routed endpoint has an upstream URL");
+        let protocol = endpoint.protocol();
         let accept = if stream {
             "text/event-stream, application/json"
         } else {
@@ -176,13 +335,26 @@ impl Upstream {
             .as_str()
             .expect("forward requires a validated model");
         let provider_model = self.provider_model(public_model);
-        let body = if provider_model == public_model {
+        let mut body = if provider_model == public_model {
             Cow::Borrowed(request)
         } else {
             let mut mapped = request.clone();
             mapped["model"] = Value::from(provider_model);
             Cow::Owned(mapped)
         };
+        if self.request_chat_stream_usage && endpoint == Endpoint::ChatCompletions && stream {
+            match request.get("stream_options") {
+                None | Some(Value::Null) => {
+                    body.to_mut()["stream_options"] = serde_json::json!({"include_usage": true});
+                }
+                Some(Value::Object(options))
+                    if options.get("include_usage").is_none_or(Value::is_null) =>
+                {
+                    body.to_mut()["stream_options"]["include_usage"] = Value::Bool(true);
+                }
+                _ => {}
+            }
+        }
         let mut outgoing = self
             .client
             .post(url.clone())
@@ -276,7 +448,17 @@ impl Upstream {
             }
             body => body?,
         };
-        if let Some(observation) = observation.filter(|_| status.is_success()) {
+        if endpoint.counts_tokens() && status.is_success() {
+            #[derive(Deserialize)]
+            struct TokenCount {
+                input_tokens: u64,
+            }
+            let counted: TokenCount =
+                serde_json::from_slice(&body).map_err(|_| UpstreamError::BadGateway)?;
+            if let Some(observation) = observation {
+                observation.counted_input_tokens(counted.input_tokens);
+            }
+        } else if let Some(observation) = observation.filter(|_| status.is_success()) {
             let mut usage = UsageAccumulator::default();
             usage.observe(protocol, &body);
             observation.usage(usage.usage(protocol), true);

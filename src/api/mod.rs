@@ -17,8 +17,8 @@ use crate::{
     observe::{self, Observation},
     sse,
     traffic::{self, Permits, TrafficDenied, TRAFFIC_STATE_UNAVAILABLE},
-    upstream::{service_unavailable, Protocol, UpstreamError, UpstreamResponse},
-    AccessControl, ClientAccess, UpstreamPool,
+    upstream::{service_unavailable, Endpoint, Protocol, UpstreamError, UpstreamResponse},
+    AccessControl, ClientAccess, QuotaReservation, UpstreamPool,
 };
 
 pub fn router() -> Router {
@@ -28,13 +28,22 @@ pub fn router() -> Router {
 pub(crate) fn upstream_routes(pool: UpstreamPool) -> Router {
     Router::new()
         .route("/v1/models", get(models))
-        .route("/v1/chat/completions", post(chat_completions))
-        .route("/v1/responses", post(responses))
-        .route("/v1/messages", post(messages))
+        .route(Endpoint::ChatCompletions.route(), post(chat_completions))
+        .route(Endpoint::Responses.route(), post(responses))
+        .route(Endpoint::Messages.route(), post(messages))
+        .route(
+            Endpoint::ResponsesInputTokens.route(),
+            post(responses_input_tokens),
+        )
+        .route(
+            Endpoint::MessagesCountTokens.route(),
+            post(messages_count_tokens),
+        )
         .with_state(pool)
 }
 
 pub(crate) fn protected_upstream_routes(pool: UpstreamPool, access: AccessControl) -> Router {
+    let access = access.with_upstream_routes(&pool);
     upstream_routes(pool).route_layer(middleware::from_fn_with_state(
         Arc::new(access),
         authenticate,
@@ -46,11 +55,13 @@ async fn authenticate(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let protocol = if request.uri().path() == "/v1/messages" {
-        Protocol::Messages
-    } else {
-        Protocol::ChatCompletions
-    };
+    let path = request.uri().path();
+    let protocol =
+        if path == Endpoint::Messages.route() || path == Endpoint::MessagesCountTokens.route() {
+            Protocol::Messages
+        } else {
+            Protocol::ChatCompletions
+        };
     let key = match request.headers().get(AUTHORIZATION) {
         Some(header) => header
             .to_str()
@@ -102,12 +113,15 @@ async fn models(
         .filter(|model| {
             client.as_ref().is_none_or(|Extension(client)| {
                 client.allows(model)
-                    && pool.routes_for(model).is_some_and(|routes| {
-                        Protocol::ALL.iter().any(|protocol| {
-                            !routes[*protocol as usize].is_empty()
-                                && client.allows_protocol(model, *protocol)
+                    && client
+                        .restricted_routes(model)
+                        .or_else(|| pool.routes_for(model))
+                        .is_some_and(|routes| {
+                            Protocol::ALL.iter().any(|protocol| {
+                                !routes[Endpoint::generation(*protocol) as usize].is_empty()
+                                    && client.allows_protocol(model, *protocol)
+                            })
                         })
-                    })
             })
         })
         .map(|model| {
@@ -130,7 +144,7 @@ async fn chat_completions(
 ) -> Response {
     forward(
         pool,
-        Protocol::ChatCompletions,
+        Endpoint::ChatCompletions,
         None,
         client,
         observation,
@@ -147,7 +161,7 @@ async fn responses(
 ) -> Response {
     forward(
         pool,
-        Protocol::Responses,
+        Endpoint::Responses,
         None,
         client,
         observation,
@@ -165,7 +179,42 @@ async fn messages(
 ) -> Response {
     forward(
         pool,
-        Protocol::Messages,
+        Endpoint::Messages,
+        Some(&headers),
+        client,
+        observation,
+        request,
+    )
+    .await
+}
+
+async fn responses_input_tokens(
+    State(pool): State<UpstreamPool>,
+    client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
+    request: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    forward(
+        pool,
+        Endpoint::ResponsesInputTokens,
+        None,
+        client,
+        observation,
+        request,
+    )
+    .await
+}
+
+async fn messages_count_tokens(
+    State(pool): State<UpstreamPool>,
+    client: Option<Extension<Arc<ClientAccess>>>,
+    observation: Option<Extension<Observation>>,
+    headers: HeaderMap,
+    request: Result<Json<Value>, JsonRejection>,
+) -> Response {
+    forward(
+        pool,
+        Endpoint::MessagesCountTokens,
         Some(&headers),
         client,
         observation,
@@ -176,12 +225,14 @@ async fn messages(
 
 async fn forward(
     pool: UpstreamPool,
-    protocol: Protocol,
+    endpoint: Endpoint,
     headers: Option<&HeaderMap>,
     client: Option<Extension<Arc<ClientAccess>>>,
     observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
+    let protocol = endpoint.protocol();
+    let counts_tokens = endpoint.counts_tokens();
     let observation = observation.map(|Extension(observation)| observation);
     let Json(request) = match request {
         Ok(payload) => payload,
@@ -218,10 +269,12 @@ async fn forward(
             "model must be a nonempty string",
         );
     };
-    if let (Some(observation), Some(stream)) =
-        (&observation, request.get("stream").and_then(Value::as_bool))
-    {
-        observation.stream_requested(stream);
+    if !counts_tokens {
+        if let (Some(observation), Some(stream)) =
+            (&observation, request.get("stream").and_then(Value::as_bool))
+        {
+            observation.stream_requested(stream);
+        }
     }
     if client
         .as_ref()
@@ -272,7 +325,7 @@ async fn forward(
             "messages must be a nonempty array",
         );
     }
-    let stream = match request.get("stream") {
+    let stream = match request.get("stream").filter(|_| !counts_tokens) {
         None | Some(Value::Null) => false,
         Some(Value::Bool(stream)) => *stream,
         _ => {
@@ -285,8 +338,34 @@ async fn forward(
         }
     };
 
-    let route = &routes[protocol as usize];
+    let global = &routes[endpoint as usize];
+    let route = client
+        .as_ref()
+        .and_then(|Extension(client)| client.restricted_routes(model))
+        .map_or(global, |routes| &routes[endpoint as usize]);
     if route.is_empty() {
+        if !global.is_empty() {
+            if let Some(observation) = &observation {
+                observation.outcome("upstream_policy_denied");
+            }
+            return api_error(
+                protocol,
+                StatusCode::FORBIDDEN,
+                "upstream_policy_denied",
+                "This gateway client's upstream policy does not allow the requested model endpoint",
+            );
+        }
+        if counts_tokens {
+            if let Some(observation) = &observation {
+                observation.outcome("token_count_unavailable");
+            }
+            return api_error(
+                protocol,
+                StatusCode::NOT_FOUND,
+                "token_count_unavailable",
+                "No upstream for this model has this token counting endpoint enabled",
+            );
+        }
         return api_error(
             protocol,
             StatusCode::NOT_FOUND,
@@ -297,17 +376,34 @@ async fn forward(
     if let Some(observation) = &observation {
         observation.stream_requested(stream);
     }
-    if let Some(limit) = client
-        .as_ref()
-        .and_then(|Extension(client)| client.output_limit(model))
-    {
-        if let Err((code, message)) = validate_output_tokens(protocol, &request, limit.get()) {
-            if let Some(observation) = &observation {
-                observation.outcome(code);
+    let access = client.as_ref().map(|Extension(client)| client);
+    let tenant = access
+        .filter(|_| !counts_tokens)
+        .and_then(|access| access.tenant().map(|tenant| (access, tenant)));
+    let reserve_input =
+        tenant.and_then(|(access, tenant)| tenant.reservation_input(access.name(), model));
+    let output_limit = access
+        .filter(|_| !counts_tokens)
+        .and_then(|access| access.output_limit(model));
+    let output = if output_limit.is_some() || reserve_input.is_some() {
+        match declared_output_tokens(protocol, &request) {
+            Ok(tokens) if output_limit.is_none_or(|limit| tokens <= u128::from(limit.get())) => {
+                Some(tokens)
             }
-            return api_error(protocol, StatusCode::BAD_REQUEST, code, message);
+            result => {
+                let (code, message) = result.err().unwrap_or((
+                    "output_token_limit_exceeded",
+                    "The requested output token limit exceeds this gateway client's allowance",
+                ));
+                if let Some(observation) = &observation {
+                    observation.outcome(code);
+                }
+                return api_error(protocol, StatusCode::BAD_REQUEST, code, message);
+            }
         }
-    }
+    } else {
+        None
+    };
     let admission = match &client {
         Some(Extension(client)) => client.admit(model).await.map(Some),
         None => Ok(None),
@@ -351,58 +447,87 @@ async fn forward(
             };
         }
     };
-    if let Some(Extension(client)) = &client {
-        if let Some(tenant) = client.tenant() {
+    if let Some((client, tenant)) = tenant {
+        let price = tenant.prices.get(model);
+        if let Some(observation) = &observation {
+            observation.model_price(price);
+        }
+        let quota = if let Some((input, output)) = reserve_input.zip(output) {
             if let Some(observation) = &observation {
-                observation.model_price(tenant.prices.get(model));
+                let reservation = QuotaReservation {
+                    id: observation.attempting_quota_reservation(),
+                    revision: client.revision(),
+                    tenant: &tenant.name,
+                    client: client.name(),
+                    model,
+                    rules: &tenant.rules,
+                    input,
+                    output,
+                    price,
+                };
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(2),
+                    tenant.usage.reserve(reservation),
+                )
+                .await
+                .unwrap_or(Err(()))
+            } else {
+                Err(())
             }
-            match tenant.retry_after(client.name(), model).await {
-                Ok(Some(seconds)) => {
-                    if let Some(observation) = &observation {
-                        observation.outcome("quota_limited");
-                    }
-                    return (
-                        [(RETRY_AFTER, seconds.to_string())],
-                        api_error(
-                            protocol,
-                            StatusCode::TOO_MANY_REQUESTS,
-                            "quota_exceeded",
-                            "The tenant has reached an applicable usage quota",
-                        ),
-                    )
-                        .into_response();
+        } else {
+            tenant.retry_after(client.name(), model).await
+        };
+        match quota {
+            Ok(Some(seconds)) => {
+                if let Some(observation) = &observation {
+                    observation.outcome("quota_limited");
                 }
-                Err(()) => {
-                    if let Some(observation) = &observation {
-                        observation.outcome("quota_unavailable");
-                    }
-                    return api_error(
+                return (
+                    [(RETRY_AFTER, seconds.to_string())],
+                    api_error(
                         protocol,
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        "quota_unavailable",
-                        "The tenant usage quota is temporarily unavailable",
-                    );
-                }
-                Ok(None) => {}
+                        StatusCode::TOO_MANY_REQUESTS,
+                        "quota_exceeded",
+                        "The tenant has reached an applicable usage quota",
+                    ),
+                )
+                    .into_response();
             }
+            Err(()) => {
+                if let Some(observation) = &observation {
+                    observation.outcome("quota_unavailable");
+                }
+                return api_error(
+                    protocol,
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "quota_unavailable",
+                    "The tenant usage quota is temporarily unavailable",
+                );
+            }
+            Ok(None) => {}
         }
     }
 
     let mut last_response = None;
     for (instance, attempt) in route
-        .candidates()
+        .candidates(endpoint, pool.policy)
         .filter_map(|instance| {
             instance
-                .admit(protocol, pool.policy)
+                .admit(endpoint, pool.policy)
                 .map(|attempt| (instance, attempt))
         })
-        .take(pool.policy.max_attempts.get())
+        // One reservation covers one upstream generation. An ambiguous failure can still incur usage.
+        .take(if reserve_input.is_some() {
+            1
+        } else {
+            pool.policy.max_attempts.get()
+        })
     {
         if let Some(observation) = &observation {
             observation.select_upstream(&instance.config.name);
         }
         let forward = instance.config.upstream.forward(
-            protocol,
+            endpoint,
             &request,
             headers,
             stream,
@@ -509,11 +634,10 @@ fn traffic_unavailable(protocol: Protocol, observation: Option<&Observation>) ->
     )
 }
 
-fn validate_output_tokens(
+fn declared_output_tokens(
     protocol: Protocol,
     request: &Value,
-    limit: u64,
-) -> Result<(), (&'static str, &'static str)> {
+) -> Result<u128, (&'static str, &'static str)> {
     let (field, missing) = match protocol {
         Protocol::ChatCompletions => (
             "max_tokens",
@@ -555,13 +679,7 @@ fn validate_output_tokens(
             "invalid_output_token_limit",
             "The output token limit must be a positive integer",
         ))?;
-    if tokens > limit / choices {
-        return Err((
-            "output_token_limit_exceeded",
-            "The requested output token limit exceeds this gateway client's allowance",
-        ));
-    }
-    Ok(())
+    Ok(u128::from(tokens) * u128::from(choices))
 }
 
 fn api_error(protocol: Protocol, status: StatusCode, code: &str, message: &str) -> Response {

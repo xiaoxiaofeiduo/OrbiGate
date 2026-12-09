@@ -1,9 +1,12 @@
 use futures_util::future::BoxFuture;
-use orbigate::{QuotaAggregation, QuotaMode, QuotaPeriod, QuotaRule, QuotaUsage};
+use orbigate::{QuotaAggregation, QuotaMode, QuotaPeriod, QuotaReservation, QuotaRule, QuotaUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::store::Store;
+
+// Refresh the snapshot after acquiring the quota lock, regardless of the database default.
+const QUOTA_TRANSACTION: &str = "BEGIN ISOLATION LEVEL READ COMMITTED";
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -22,13 +25,37 @@ pub(crate) struct QuotaStatus {
     pub(crate) window_start: String,
     pub(crate) window_end: String,
     pub(crate) tokens_used: Value,
+    pub(crate) tokens_reserved: Value,
     pub(crate) cost_micros_used: Value,
+    pub(crate) cost_micros_reserved: Value,
     pub(crate) exceeded: bool,
     pub(crate) retry_after_seconds: u64,
 }
 
 impl Store {
     pub(crate) async fn persist_log(&self, id: &str, record: &Value) -> Result<(), sqlx::Error> {
+        if let Some(tenant) = record
+            .get("tenant")
+            .and_then(Value::as_str)
+            .filter(|_| record.get("quota_reservation").and_then(Value::as_bool) == Some(true))
+        {
+            let mut transaction = self.0.begin_with(QUOTA_TRANSACTION).await?;
+            sqlx::query("SELECT orbigate_lock_quota($1)")
+                .bind(tenant)
+                .execute(&mut *transaction)
+                .await?;
+            Self::persist_request(id, record, &mut *transaction).await?;
+            transaction.commit().await
+        } else {
+            Self::persist_request(id, record, &self.0).await
+        }
+    }
+
+    async fn persist_request<'a>(
+        id: &str,
+        record: &Value,
+        executor: impl sqlx::PgExecutor<'a>,
+    ) -> Result<(), sqlx::Error> {
         sqlx::query(
             "WITH logged AS (
                 INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2)
@@ -36,14 +63,16 @@ impl Store {
              ), chargeable AS (
                 SELECT * FROM logged
                 WHERE record->>'tenant' IS NOT NULL AND record->>'client' IS NOT NULL AND record->>'model' IS NOT NULL
+                    AND COALESCE(record->>'endpoint', '') NOT IN ('responses_input_tokens', 'messages_count_tokens')
                     AND CASE WHEN jsonb_typeof(record->'upstream_attempts') = 'array'
                         THEN jsonb_array_length(record->'upstream_attempts') ELSE 0 END > 0
              ), receipts AS (
                 INSERT INTO orbigate_usage_receipts (request_id)
                 SELECT request_id FROM chargeable ON CONFLICT DO NOTHING RETURNING request_id
              ), usage AS (
-                SELECT (COALESCE(to_timestamp((record->>'started_unix_ms')::double precision / 1000),
-                                 recorded_at) AT TIME ZONE 'UTC')::date AS day, record,
+                SELECT chargeable.request_id, COALESCE(reservation.day,
+                    (COALESCE(to_timestamp((record->>'started_unix_ms')::double precision / 1000),
+                              recorded_at) AT TIME ZONE 'UTC')::date) AS day, record,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'input')::numeric END AS input,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'input_cache_hit')::numeric END AS cached,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'output')::numeric END AS output,
@@ -51,6 +80,7 @@ impl Store {
                     (record->'price'->>'cached_input_micros_per_million')::numeric AS cache_rate,
                     (record->'price'->>'output_micros_per_million')::numeric AS output_rate
                 FROM chargeable JOIN receipts USING (request_id)
+                LEFT JOIN orbigate_quota_reservations AS reservation ON reservation.request_id = chargeable.request_id
              ), billed AS (
                 SELECT *, input * input_rate + output * output_rate -
                     CASE
@@ -58,6 +88,21 @@ impl Store {
                         WHEN cached <= input THEN cached * (input_rate - cache_rate)
                     END AS cost_picos
                 FROM usage
+             ), settlement AS (
+                SELECT reservation.request_id,
+                    CASE WHEN chargeable.request_id IS NULL OR (billed.input IS NOT NULL AND billed.output IS NOT NULL)
+                         THEN 0 ELSE greatest(0, reservation.tokens - COALESCE(billed.input, 0) - COALESCE(billed.output, 0)) END AS tokens,
+                    CASE WHEN chargeable.request_id IS NULL OR billed.cost_picos IS NOT NULL
+                         THEN 0 ELSE reservation.cost_picos END AS cost_picos
+                FROM orbigate_quota_reservations AS reservation JOIN logged USING (request_id)
+                LEFT JOIN chargeable USING (request_id) LEFT JOIN billed USING (request_id)
+                WHERE chargeable.request_id IS NULL OR billed.request_id IS NOT NULL
+             ), released AS (
+                DELETE FROM orbigate_quota_reservations AS reservation USING settlement
+                WHERE reservation.request_id = settlement.request_id AND settlement.tokens = 0 AND settlement.cost_picos = 0
+             ), retained AS (
+                UPDATE orbigate_quota_reservations AS reservation SET tokens = settlement.tokens, cost_picos = settlement.cost_picos
+                FROM settlement WHERE reservation.request_id = settlement.request_id AND (settlement.tokens > 0 OR settlement.cost_picos > 0)
              )
              INSERT INTO orbigate_tenant_usage AS ledger (
                 day, tenant, client, model, currency, requests, input_reported, cache_hit_reported,
@@ -83,7 +128,7 @@ impl Store {
         )
         .bind(id)
         .bind(record)
-        .execute(&self.0)
+        .execute(executor)
         .await?;
         Ok(())
     }
@@ -133,46 +178,9 @@ impl Store {
         rules: &[QuotaRule],
         enforced_only: bool,
     ) -> Result<Vec<QuotaStatus>, sqlx::Error> {
-        let rules = rules.iter().enumerate()
-            .filter(|(_, rule)| rule.applies(client, model)
-                && (!enforced_only || matches!(rule.mode, QuotaMode::Enforce)))
-            .map(|(index, rule)| {
-                let each = matches!(rule.aggregation, QuotaAggregation::Each);
-                let clients = if each && !rule.clients.is_empty() { json!([client]) } else { json!(rule.clients) };
-                let models = if each && !rule.models.is_empty() { json!([model]) } else { json!(rule.models) };
-                json!({
-                    "rule": index, "period": rule.period.as_str(), "clients": clients, "models": models,
-                    "tokens": rule.tokens, "cost_micros": rule.cost_micros, "currency": rule.currency,
-                })
-            })
-            .collect::<Vec<_>>();
-        if rules.is_empty() {
-            return Ok(Vec::new());
-        }
+        let rules = scoped_rules(rules, client, model, enforced_only);
         let rows: Vec<sqlx::types::Json<QuotaStatus>> = sqlx::query_scalar(
-            "WITH anchors AS (
-                SELECT rules.*, date_trunc(period, now() AT TIME ZONE 'UTC') AS start
-                FROM jsonb_to_recordset($2::jsonb) AS rules(
-                    rule int, period text, clients text[], models text[], tokens numeric, cost_micros numeric, currency text
-                )
-             ), windows AS (
-                SELECT *, start + CASE period WHEN 'day' THEN interval '1 day'
-                    WHEN 'week' THEN interval '1 week' WHEN 'month' THEN interval '1 month'
-                    ELSE interval '3 months' END AS finish
-                FROM anchors
-             )
-             SELECT jsonb_build_object('rule', windows.rule, 'window_start', start::date, 'window_end', finish::date,
-                'tokens_used', used.tokens, 'cost_micros_used', CASE WHEN windows.currency IS NOT NULL THEN used.cost_picos / 1000000 END,
-                'exceeded', COALESCE(used.tokens >= windows.tokens, false) OR COALESCE(used.cost_picos >= windows.cost_micros * 1000000, false),
-                'retry_after_seconds', greatest(1, ceil(extract(epoch FROM finish - (now() AT TIME ZONE 'UTC')))))
-             FROM windows CROSS JOIN LATERAL (
-                SELECT COALESCE(sum(input_tokens + output_tokens), 0) AS tokens,
-                    COALESCE(sum(cost_picos) FILTER (WHERE currency = windows.currency), 0) AS cost_picos
-                FROM orbigate_tenant_usage
-                WHERE tenant = $1 AND day >= start::date AND day < finish::date
-                    AND (cardinality(windows.clients) = 0 OR client = ANY(windows.clients))
-                    AND (cardinality(windows.models) = 0 OR model = ANY(windows.models))
-             ) AS used ORDER BY windows.rule",
+            "SELECT status FROM orbigate_quota_status($1, $2, statement_timestamp() AT TIME ZONE 'UTC')",
         )
         .bind(tenant)
         .bind(json!(rules))
@@ -180,6 +188,35 @@ impl Store {
         .await?;
         Ok(rows.into_iter().map(|row| row.0).collect())
     }
+}
+
+fn scoped_rules(rules: &[QuotaRule], client: &str, model: &str, enforced_only: bool) -> Vec<Value> {
+    rules
+        .iter()
+        .enumerate()
+        .filter(|(_, rule)| {
+            rule.applies(client, model)
+                && (!enforced_only || !matches!(rule.mode, QuotaMode::Observe))
+        })
+        .map(|(index, rule)| {
+            let each = matches!(rule.aggregation, QuotaAggregation::Each);
+            let clients = if each && !rule.clients.is_empty() {
+                json!([client])
+            } else {
+                json!(rule.clients)
+            };
+            let models = if each && !rule.models.is_empty() {
+                json!([model])
+            } else {
+                json!(rule.models)
+            };
+            json!({
+                "rule": index, "period": rule.period.as_str(), "clients": clients, "models": models,
+                "tokens": rule.tokens, "cost_micros": rule.cost_micros, "currency": rule.currency,
+                "reserve": matches!(rule.mode, QuotaMode::Reserve),
+            })
+        })
+        .collect()
 }
 
 impl QuotaUsage for Store {
@@ -191,17 +228,206 @@ impl QuotaUsage for Store {
         rules: &'a [QuotaRule],
     ) -> BoxFuture<'a, Result<Option<u64>, ()>> {
         Box::pin(async move {
-            let statuses = self
-                .quota_status(tenant, client, model, rules, true)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(%error, tenant, client, model, "Unable to check tenant quota");
-                })?;
-            Ok(statuses
-                .iter()
-                .filter(|status| status.exceeded)
-                .map(|status| status.retry_after_seconds)
-                .max())
+            sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT max(retry_after) FROM orbigate_quota_status($1, $2, statement_timestamp() AT TIME ZONE 'UTC')",
+            )
+            .bind(tenant)
+            .bind(json!(scoped_rules(rules, client, model, true)))
+            .fetch_one(&self.0)
+            .await
+            .map(|seconds| seconds.map(|value| value as u64))
+            .map_err(|error| tracing::warn!(%error, tenant, client, model, "Unable to check tenant quota"))
         })
+    }
+
+    fn reserve<'a>(
+        &'a self,
+        request: QuotaReservation<'a>,
+    ) -> BoxFuture<'a, Result<Option<u64>, ()>> {
+        Box::pin(async move {
+            let (currency, input_rate, output_rate) = request.price.map_or(("", 0, 0), |price| {
+                let worst_input = price
+                    .input_micros_per_million
+                    .max(price.cached_input_micros_per_million.unwrap_or(0));
+                (
+                    price.currency.as_str(),
+                    worst_input,
+                    price.output_micros_per_million,
+                )
+            });
+            let warn = |error| tracing::warn!(%error, tenant = request.tenant, "Unable to reserve tenant quota");
+            let mut transaction = self.0.begin_with(QUOTA_TRANSACTION).await.map_err(warn)?;
+            let denied = sqlx::query_scalar::<_, Option<i64>>(
+                "SELECT orbigate_reserve_quota($1, $2, $3, $4, $5, $6, $7,
+                   $8::text::numeric, $9::text::numeric, $10::text::numeric, $11::text::numeric)",
+            )
+            .bind(request.id.to_string())
+            .bind(request.revision)
+            .bind(request.tenant)
+            .bind(request.client)
+            .bind(request.model)
+            .bind(json!(scoped_rules(
+                request.rules,
+                request.client,
+                request.model,
+                true
+            )))
+            .bind(currency)
+            .bind(request.input.get().to_string())
+            .bind(request.output.to_string())
+            .bind(input_rate.to_string())
+            .bind(output_rate.to_string())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(warn)?;
+            transaction.commit().await.map_err(warn)?;
+            denied
+                .map(|seconds| u64::try_from(seconds).map_err(|_| ()))
+                .transpose()
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use orbigate::ModelPrice;
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{config::RoutingConfig, store::tests::with_test_schema};
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_logs_count_requests_without_creating_usage_receipts() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            for endpoint in ["responses_input_tokens", "messages_count_tokens"] {
+                let record = json!({"request_id":endpoint, "tenant":"team", "client":"one", "model":"model",
+                    "endpoint":endpoint, "upstream_attempts":[{}], "counted_input_tokens":17});
+                store.persist_log(endpoint, &record).await.unwrap();
+                assert_eq!(store.log(endpoint).await.unwrap(), Some(record));
+            }
+            let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM orbigate_usage_receipts")
+                .fetch_one(&store.0).await.unwrap();
+            let entries: i64 = sqlx::query_scalar("SELECT count(*) FROM orbigate_tenant_usage")
+                .fetch_one(&store.0).await.unwrap();
+            assert_eq!((receipts, entries), (0, 0));
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_quota_reservations_follow_all_utc_windows_and_each_scope() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            sqlx::query(
+                "INSERT INTO orbigate_quota_reservations VALUES
+                ('a', 'team', 'client', 'one', '', '2026-04-30', 1, 0),
+                ('b', 'team', 'client', 'one', '', '2026-05-02', 2, 0),
+                ('c', 'team', 'client', 'one', '', '2026-05-04', 3, 0),
+                ('d', 'team', 'client', 'one', '', '2026-05-06', 5, 0),
+                ('e', 'team', 'client', 'two', '', '2026-05-06', 100, 0)",
+            )
+            .execute(&store.0)
+            .await
+            .unwrap();
+            let rules: Vec<QuotaRule> = ["day", "week", "month", "quarter"]
+                .into_iter()
+                .map(|period| {
+                    serde_json::from_value(json!({"period":period, "mode":"reserve", "tokens":20,
+                    "reserve_input_tokens":8, "aggregation":"each", "models":["one","two"]}))
+                    .unwrap()
+                })
+                .collect();
+            let counts: Vec<i64> = sqlx::query_scalar(
+                "SELECT (status->>'tokens_reserved')::bigint
+                 FROM orbigate_quota_status('team', $1, timestamp '2026-05-06 12:00:00')
+                 ORDER BY (status->>'rule')::int",
+            )
+            .bind(json!(scoped_rules(&rules, "client", "one", true)))
+            .fetch_all(&store.0)
+            .await
+            .unwrap();
+            assert_eq!(counts, [5, 8, 10, 11]);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_quota_reservations_are_shared_and_reconciled_once() {
+        with_test_schema(|url| async move {
+            let a = Store::connect(url.as_str()).await.unwrap();
+            let b = Store::connect(url.as_str()).await.unwrap();
+            let config = RoutingConfig::default();
+            a.replace(0, "test", &config).await.unwrap().unwrap();
+            let rules: Vec<QuotaRule> = serde_json::from_value(json!([
+                {"period":"month", "mode":"reserve", "tokens":24, "reserve_input_tokens":8},
+                {"period":"quarter", "mode":"reserve", "cost_micros":30, "currency":"CNY", "reserve_input_tokens":8},
+            ])).unwrap();
+            let price: ModelPrice = serde_json::from_value(json!({
+                "currency":"CNY", "input_micros_per_million":1_000_000, "cached_input_micros_per_million":500_000,
+                "output_micros_per_million":2_000_000,
+            })).unwrap();
+            let request = |id, client, model, output, revision| QuotaReservation {
+                id, revision, client, model, output, tenant:"team", rules:&rules, price:Some(&price),
+                input:NonZeroU64::new(8).unwrap(),
+            };
+            let left = Uuid::new_v4();
+            let right = Uuid::new_v4();
+            let (x,y) = tokio::join!(a.reserve(request(left,"alpha","m1",8,1)), b.reserve(request(right,"beta","m2",8,1)));
+            let (id, client, model) = if x == Ok(None) {
+                assert_eq!(y, Ok(Some(1)));
+                (left, "alpha", "m1")
+            } else {
+                assert_eq!(x, Ok(Some(1)));
+                assert_eq!(y, Ok(None));
+                (right, "beta", "m2")
+            };
+            let status = b.quota_status("team", "alpha", "m1", &rules, false).await.unwrap();
+            assert_eq!(status[0].tokens_reserved, 16);
+            assert_eq!(status[1].cost_micros_reserved.as_f64(), Some(24.0));
+            let mut record = json!({
+                "request_id": id.to_string(), "tenant":"team", "client":client, "model":model,
+                "quota_reservation":true, "upstream_attempts":[{}], "started_unix_ms":1,
+                "usage_final":true, "usage":{"input":8,"input_cache_hit":2,"output":3}, "price":price,
+            });
+            a.persist_log(&id.to_string(), &record).await.unwrap();
+            b.persist_log(&id.to_string(), &record).await.unwrap();
+            let status = b.quota_status("team", "beta", "m2", &rules, false).await.unwrap();
+            assert_eq!(status[0].tokens_used, 11);
+            assert_eq!(status[0].tokens_reserved, 0);
+            assert_eq!(status[1].cost_micros_used.as_f64(), Some(13.0));
+
+            let partial = Uuid::new_v4();
+            assert_eq!(b.reserve(request(partial,client,model,2,1)).await, Ok(None));
+            record["request_id"] = json!(partial.to_string());
+            record["usage"]=json!({"input":6,"output":2});
+            b.persist_log(&partial.to_string(), &record).await.unwrap();
+            let status = a.quota_status("team", "beta", "m2", &rules, false).await.unwrap();
+            assert_eq!(status[0].tokens_used, 19);
+            assert_eq!(status[0].tokens_reserved, 0);
+            assert_eq!(status[1].cost_micros_used.as_f64(), Some(13.0));
+            assert_eq!(status[1].cost_micros_reserved.as_f64(), Some(12.0));
+
+            a.replace(1, "test", &config).await.unwrap().unwrap();
+            assert_eq!(b.reserve(request(Uuid::new_v4(),client,model,2,1)).await, Err(()));
+            let relaxed: Vec<QuotaRule> = serde_json::from_value(json!([
+                {"period":"day", "mode":"reserve", "tokens":100, "reserve_input_tokens":8},
+            ])).unwrap();
+            let abandoned = Uuid::new_v4();
+            let reservation = QuotaReservation {rules: &relaxed, ..request(abandoned,client,model,2,2)};
+            assert_eq!(a.reserve(reservation).await, Ok(None));
+            record["request_id"] = json!(abandoned.to_string());
+            record["upstream_attempts"] = json!([]);
+            b.persist_log(&abandoned.to_string(), &record).await.unwrap();
+            let retained: Vec<String> = sqlx::query_scalar("SELECT request_id FROM orbigate_quota_reservations")
+                .fetch_all(&a.0).await.unwrap();
+            assert_eq!(retained, [partial.to_string()]);
+            let finished = QuotaReservation {rules: &relaxed, ..request(abandoned,client,model,2,2)};
+            assert_eq!(a.reserve(finished).await, Err(()));
+        }).await;
     }
 }

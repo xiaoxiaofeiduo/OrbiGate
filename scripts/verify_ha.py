@@ -61,6 +61,20 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_POST(self):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path in ("/v1/responses/input_tokens", "/v1/messages/count_tokens"):
+            reply = {"input_tokens": 19}
+            if self.path == "/v1/responses/input_tokens":
+                reply["object"] = "response.input_tokens"
+            body = json.dumps(reply).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if request.get("fixture_require_stream_usage") and request.get("stream_options", {}).get("include_usage") is not True:
+            self.send_error(400)
+            return
         tag = request["verification_tag"]
         self.server.calls[tag] = self.server.calls.get(tag, 0) + 1
         if not request["stream"]:
@@ -89,6 +103,8 @@ class Fixture(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     remaining -= 2
                 sleep(remaining)
+                if request.get("fixture_truncate"):
+                    return
                 usage = USAGE[self.path]
                 if self.path == "/v1/chat/completions":
                     self.wfile.write(event(None, {"choices": [], "usage": usage}))
@@ -139,7 +155,7 @@ def request(port, path, *, key=CLIENT_KEY, method="GET", data=None, raw=False):
 
 
 class Stream:
-    def __init__(self, port, path, node, model, delay=None, output_tokens=None):
+    def __init__(self, port, path, node, model, delay=None, output_tokens=None, truncate=False):
         payload, self.terminal = PROTOCOLS[path]
         self.path = path
         self.tag = uuid4().hex
@@ -149,6 +165,8 @@ class Stream:
             data = dict(payload, model=model, stream=True, verification_tag=self.tag)
             if delay is not None:
                 data["fixture_delay"] = delay
+            if truncate:
+                data["fixture_truncate"] = True
             if output_tokens is not None:
                 data["max_output_tokens" if path == "/v1/responses" else "max_tokens"] = output_tokens
             self.connection.request("POST", path, json.dumps(data),

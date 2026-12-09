@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    num::{NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
     time::Duration,
 };
 
@@ -86,6 +86,16 @@ fn gateway_with_pool(pool: UpstreamPool, grants: &[&str], observer: Observer) ->
 }
 
 async fn send(gateway: &Router, path: &str, model: &str, streaming: bool) -> Response {
+    send_as(gateway, path, model, streaming, "gateway-key").await
+}
+
+async fn send_as(
+    gateway: &Router,
+    path: &str,
+    model: &str,
+    streaming: bool,
+    key: &str,
+) -> Response {
     let body = json!({
         "model": model, "messages": [{"role": "user", "content": "hi"}],
         "input": "hi", "max_tokens": 32, "stream": streaming,
@@ -95,7 +105,7 @@ async fn send(gateway: &Router, path: &str, model: &str, streaming: bool) -> Res
         .oneshot(
             Request::post(path)
                 .header(header::CONTENT_TYPE, "application/json")
-                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
                 .body(Body::from(body.to_string()))
                 .unwrap(),
         )
@@ -542,6 +552,217 @@ async fn balances_concurrent_requests_across_independent_instances() {
         *counts.entry(instance).or_insert(0) += 1;
     }
     assert_eq!(counts, HashMap::from([("a".into(), 10), ("b".into(), 10)]));
+}
+
+#[tokio::test]
+async fn scopes_weighted_routes_and_failover_to_the_clients_allowed_upstreams() {
+    let models = ["shared"];
+    let chat_only = [Protocol::ChatCompletions];
+    let (mut primary, mut a, b, mut failure) = tokio::join!(
+        backend("outside", &models, &Protocol::ALL, StatusCode::OK),
+        backend("a", &models, &chat_only, StatusCode::OK),
+        backend("b", &models, &chat_only, StatusCode::OK),
+        backend(
+            "failure",
+            &models,
+            &chat_only,
+            StatusCode::SERVICE_UNAVAILABLE
+        ),
+    );
+    primary.upstream = primary
+        .upstream
+        .with_token_counting(&[Protocol::Responses])
+        .unwrap();
+    a.upstream = a
+        .upstream
+        .with_weights(NonZeroU16::new(3).unwrap(), Default::default())
+        .unwrap()
+        .with_priority(10);
+    let mut b = b;
+    b.upstream = b.upstream.with_priority(10);
+    failure.upstream = failure.upstream.with_priority(20);
+    let pool = UpstreamPool::new(vec![primary, a, b, failure])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(3).unwrap(),
+            ..Default::default()
+        });
+    let limited = |name: &str, key: &str, upstreams: &[&str]| {
+        ClientAccess::new(name.into(), key, vec!["shared".into()])
+            .unwrap()
+            .with_model_upstreams(
+                [(
+                    "shared".into(),
+                    upstreams.iter().map(|name| (*name).into()).collect(),
+                )]
+                .into(),
+            )
+            .unwrap()
+    };
+    let access = AccessControl::new(vec![
+        ClientAccess::new("unrestricted".into(), "gateway-key", vec!["shared".into()]).unwrap(),
+        limited("restricted", "restricted-key", &["b", "a"]),
+        limited("same-scope", "same-scope-key", &["a", "b"]),
+        limited("failed-only", "failed-key", &["failure"]),
+    ])
+    .unwrap();
+    access.validate_upstream_policies(&pool).unwrap();
+    let (logs, mut observed) = tokio::sync::mpsc::channel(40);
+    let (exchanges, _archive) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, access, observer);
+    assert_eq!(
+        json_body(send(&gateway, CHAT, "shared", false).await).await["instance"],
+        "outside"
+    );
+    observed.try_recv().unwrap();
+
+    let mut counts = HashMap::new();
+    // Two callers with equivalent policies share one schedule. Two fresh schedules
+    // would both choose `a` for their first two requests.
+    for _ in 0..2 {
+        for key in ["restricted-key", "same-scope-key"] {
+            let body = json_body(send_as(&gateway, CHAT, "shared", false, key).await).await;
+            *counts
+                .entry(body["instance"].as_str().unwrap().to_owned())
+                .or_insert(0) += 1;
+            assert_eq!(
+                observed.try_recv().unwrap()["upstream_attempts"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+    assert_eq!(counts, HashMap::from([("a".into(), 3), ("b".into(), 1)]));
+    for endpoint in [RESPONSES, "/v1/responses/input_tokens"] {
+        let denied = send_as(&gateway, endpoint, "shared", false, "restricted-key").await;
+        assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            json_body(denied).await["error"]["code"],
+            "upstream_policy_denied"
+        );
+        assert_eq!(observed.try_recv().unwrap()["upstream_attempts"], json!([]));
+    }
+    let failed = send_as(&gateway, CHAT, "shared", false, "failed-key").await;
+    assert_eq!(failed.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let record = observed.try_recv().unwrap();
+    assert_eq!(record["upstream_attempts"].as_array().unwrap().len(), 1);
+    assert_eq!(record["upstream_attempts"][0]["upstream"], "failure");
+}
+
+#[tokio::test]
+async fn balances_upstreams_by_default_and_model_weights_for_each_protocol() {
+    let models = ["shared", "batch"];
+    let (mut a, mut b) = tokio::join!(
+        backend("a", &models, &Protocol::ALL, StatusCode::OK),
+        backend("b", &models, &Protocol::ALL, StatusCode::OK),
+    );
+    let high = NonZeroU16::new(3).unwrap();
+    let low = NonZeroU16::MIN;
+    a.upstream = a
+        .upstream
+        .with_weights(high, [("batch".into(), low)].into())
+        .unwrap();
+    b.upstream = b
+        .upstream
+        .with_weights(low, [("batch".into(), high)].into())
+        .unwrap();
+    let gateway = gateway(vec![a, b], &models, Observer::new(None).unwrap());
+
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        for (model, majority, minority) in [("shared", "a", "b"), ("batch", "b", "a")] {
+            let mut selected = Vec::new();
+            for _ in 0..8 {
+                let response = json_body(send(&gateway, path, model, false).await).await;
+                selected.push(response["instance"].as_str().unwrap().to_owned());
+            }
+            assert_eq!(
+                selected
+                    .iter()
+                    .filter(|instance| *instance == majority)
+                    .count(),
+                6
+            );
+            assert_eq!(
+                selected
+                    .iter()
+                    .filter(|instance| *instance == minority)
+                    .count(),
+                2
+            );
+            assert!(selected[..3].iter().any(|instance| instance == minority));
+        }
+    }
+}
+
+#[tokio::test]
+async fn redistributes_ejected_upstream_weight_within_the_active_priority() {
+    let models = ["shared"];
+    let protocols = [Protocol::ChatCompletions];
+    let (mut failed, light, mut heavy, mut backup) = tokio::join!(
+        backend(
+            "failed",
+            &models,
+            &protocols,
+            StatusCode::SERVICE_UNAVAILABLE
+        ),
+        backend("light", &models, &protocols, StatusCode::OK),
+        backend("heavy", &models, &protocols, StatusCode::OK),
+        backend("backup", &models, &protocols, StatusCode::OK),
+    );
+    failed.upstream = failed
+        .upstream
+        .with_weights(NonZeroU16::new(6).unwrap(), Default::default())
+        .unwrap();
+    heavy.upstream = heavy
+        .upstream
+        .with_weights(NonZeroU16::new(2).unwrap(), Default::default())
+        .unwrap();
+    backup.upstream = backup
+        .upstream
+        .with_weights(NonZeroU16::MAX, Default::default())
+        .unwrap()
+        .with_priority(10);
+    let (logs, mut observed) = tokio::sync::mpsc::channel(16);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let gateway = gateway_with_pool(
+        UpstreamPool::new(vec![failed, light, heavy, backup])
+            .unwrap()
+            .with_resilience(ResiliencePolicy {
+                max_attempts: NonZeroUsize::new(2).unwrap(),
+                consecutive_failures: NonZeroU32::new(1),
+                cooldown: Duration::from_secs(60),
+            }),
+        &models,
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap(),
+    );
+
+    let first = send(&gateway, CHAT, "shared", false).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let record = observed.try_recv().unwrap();
+    assert_eq!(record["upstream_attempts"][0]["upstream"], "failed");
+    assert_eq!(record["upstream_attempts"][1]["upstream"], "light");
+    let mut counts = HashMap::new();
+    for _ in 0..12 {
+        let response = json_body(send(&gateway, CHAT, "shared", false).await).await;
+        *counts
+            .entry(response["instance"].as_str().unwrap().to_owned())
+            .or_insert(0) += 1;
+        assert_eq!(
+            observed.try_recv().unwrap()["upstream_attempts"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+    assert_eq!(
+        counts,
+        HashMap::from([("light".into(), 4), ("heavy".into(), 8)])
+    );
 }
 
 #[tokio::test]

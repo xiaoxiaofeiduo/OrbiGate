@@ -330,6 +330,7 @@ pub(crate) struct Exchange {
     started: Instant,
     started_unix_ms: u64,
     endpoint: &'static str,
+    token_count: bool,
     method: String,
     observer: Observer,
     data: Mutex<Record>,
@@ -339,6 +340,7 @@ pub(crate) struct Exchange {
 struct Record {
     client: Option<String>,
     tenant: Option<String>,
+    quota_reservation: bool,
     price: Option<ModelPrice>,
     model: Option<String>,
     upstream: Option<String>,
@@ -350,6 +352,7 @@ struct Record {
     first_event_seconds: Option<f64>,
     outcome: Option<&'static str>,
     usage: Usage,
+    counted_input_tokens: Option<u64>,
     final_usage: bool,
     usage_limit: bool,
     capture: Option<Arc<Capture>>,
@@ -388,12 +391,11 @@ pub(crate) async fn request(
     mut request: Request,
     next: Next,
 ) -> Response {
-    let endpoint = match request.uri().path() {
-        "/v1/chat/completions" => "chat_completions",
-        "/v1/responses" => "responses",
-        "/v1/messages" => "messages",
-        _ => "models",
-    };
+    use crate::upstream::Endpoint;
+
+    let endpoint = Endpoint::ALL
+        .into_iter()
+        .find(|endpoint| endpoint.route() == request.uri().path());
     observer.0.in_flight.inc();
     let context = Arc::new(Exchange {
         id: Uuid::new_v4(),
@@ -402,7 +404,8 @@ pub(crate) async fn request(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as u64,
-        endpoint,
+        endpoint: endpoint.map_or("models", Endpoint::name),
+        token_count: endpoint.is_some_and(Endpoint::counts_tokens),
         method: request.method().to_string(),
         observer,
         data: Mutex::new(Record::default()),
@@ -515,6 +518,10 @@ fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) ->
 }
 
 impl Exchange {
+    pub(crate) fn attempting_quota_reservation(&self) -> Uuid {
+        self.data.lock().unwrap().quota_reservation = true;
+        self.id
+    }
     pub(crate) fn requested_model(&self, model: &str) {
         self.data.lock().unwrap().model = Some(model.to_owned());
     }
@@ -601,6 +608,10 @@ impl Exchange {
         let mut data = self.data.lock().unwrap();
         data.usage = usage;
         data.final_usage = final_usage;
+    }
+
+    pub(crate) fn counted_input_tokens(&self, tokens: u64) {
+        self.data.lock().unwrap().counted_input_tokens = Some(tokens);
     }
 
     pub(crate) fn usage_limit(&self) {
@@ -706,7 +717,7 @@ impl Exchange {
         if let Some(model) = data
             .model
             .as_deref()
-            .filter(|_| data.upstream_started.is_some())
+            .filter(|_| !self.token_count && data.upstream_started.is_some())
         {
             for (category, value) in data.usage.fields() {
                 let state = match (data.final_usage, value) {
@@ -757,7 +768,8 @@ impl Exchange {
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
-            output_tokens = data.usage.output, usage_final = data.final_usage, usage_event_limit = data.usage_limit,
+            output_tokens = data.usage.output, counted_input_tokens = data.counted_input_tokens,
+            usage_final = data.final_usage, usage_event_limit = data.usage_limit,
             attempts = data.attempts.len(), archive_state, "Gateway request finished"
         );
 
@@ -767,11 +779,13 @@ impl Exchange {
         if let Some(sinks) = &metrics.persistence {
             let record = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
+                "quota_reservation": data.quota_reservation,
                 "client": data.client, "tenant": data.tenant, "price": data.price, "endpoint": self.endpoint, "method": self.method, "model": data.model,
                 "upstream": data.upstream, "upstream_attempts": data.attempts, "stream": data.stream,
                 "status": data.status, "upstream_status": data.upstream_status, "outcome": outcome,
                 "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage,
+                "counted_input_tokens": data.counted_input_tokens,
                 "usage_final": data.final_usage, "usage_event_limit": data.usage_limit,
                 "archive_state": archive_state,
             });
@@ -822,6 +836,7 @@ impl Exchange {
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,
+                "counted_input_tokens": data.counted_input_tokens,
                 "usage_event_limit": data.usage_limit, "stages": legs, "upstream_attempts": data.attempts,
             }), all_complete);
             if !queued {
