@@ -52,7 +52,7 @@ Dependencies will be introduced when the corresponding feature is implemented. A
 
 ### Quick start
 
-Requirements: a current stable Rust toolchain.
+Use the Rust version pinned in `rust-toolchain.toml`.
 
 ```bash
 cargo run
@@ -70,6 +70,8 @@ ORBIGATE_LISTEN=0.0.0.0:8080 cargo run
 ```
 
 Set `ORBIGATE_CONFIG=config/example.toml` to load the sample startup configuration. To enable the model routes, set the gateway client key in `ORBIGATE_GATEWAY_API_KEY` and the DeepSeek key in `ORBIGATE_UPSTREAM_API_KEY`.
+
+See the [single-node deployment guide](docs/deployment.md) for Docker Compose, PostgreSQL backup and restore, and the performance baseline.
 
 ### Development
 
@@ -141,7 +143,7 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 
 ### 快速开始
 
-需要安装当前稳定版 Rust 工具链。
+使用 `rust-toolchain.toml` 锁定的 Rust 版本。
 
 ```bash
 cargo run
@@ -154,6 +156,8 @@ cargo run
 
 默认监听地址为 `127.0.0.1:8080`，可通过 `ORBIGATE_LISTEN` 环境变量覆盖。
 设置 `ORBIGATE_CONFIG=config/example.toml` 可加载启动配置示例。启用模型接口时，分别通过 `ORBIGATE_GATEWAY_API_KEY` 和 `ORBIGATE_UPSTREAM_API_KEY` 提供客户端密钥和 DeepSeek 密钥。
+
+[单节点部署指南](docs/deployment.md)涵盖 Docker Compose、PostgreSQL 备份恢复和性能基线。
 
 ### 开发检查
 

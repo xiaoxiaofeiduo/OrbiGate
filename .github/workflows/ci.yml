@@ -11,15 +11,34 @@ jobs:
   rust:
     name: Rust checks
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: orbigate
+          POSTGRES_PASSWORD: orbigate-ci
+          POSTGRES_DB: orbigate_ci
+        ports:
+          - 5432/tcp
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U orbigate -d orbigate_ci"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
+          toolchain: 1.100.0
           components: rustfmt
       - uses: Swatinem/rust-cache@v2
       - name: Format
         run: cargo fmt --all -- --check
       - name: Check
-        run: cargo check --all-targets
+        run: cargo check --locked --all-targets
       - name: Test
-        run: cargo test --all-targets
+        run: cargo test --locked --all-targets
+      - name: Test PostgreSQL persistence
+        env:
+          ORBIGATE_TEST_DATABASE_URL: postgresql://orbigate:orbigate-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/orbigate_ci?sslmode=disable
+        run: cargo test --locked --bin orbigate postgres_ -- --ignored

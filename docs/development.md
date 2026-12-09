@@ -2,7 +2,7 @@
 
 ## Requirements
 
-- A current stable Rust toolchain
+- The Rust toolchain pinned in `rust-toolchain.toml`
 - Cargo
 
 ## Run locally
@@ -179,11 +179,11 @@ Request completion logs, including gateway rejections and classified usage, are 
 
 ```bash
 cargo fmt --all -- --check
-cargo check --all-targets
-cargo test --all-targets
+cargo check --locked --all-targets
+cargo test --locked --all-targets
 ```
 
-With `ORBIGATE_TEST_DATABASE_URL` set to a PostgreSQL test database, run `cargo test --bin orbigate postgres_preserves_revisions_request_logs_and_archive_chunks -- --ignored`. The test creates and removes its own schema.
+With `ORBIGATE_TEST_DATABASE_URL` set to a PostgreSQL test database, run `cargo test --locked --bin orbigate postgres_ -- --ignored`. Each test creates and removes its own schema. GitHub Actions runs these tests against PostgreSQL 16.
 
 ## Health check
 

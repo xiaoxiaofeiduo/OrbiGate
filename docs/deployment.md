@@ -1,0 +1,80 @@
+# OrbiGate 单节点部署
+
+## 启动与检查
+
+在仓库根目录运行。需要 Docker 和 Docker Compose v2 或更新版本。以下变量用于当前 shell，DeepSeek 密钥由部署环境注入。
+
+```bash
+export ORBIGATE_POSTGRES_PASSWORD="$(openssl rand -hex 24)"
+export ORBIGATE_GATEWAY_API_KEY="$(openssl rand -hex 32)"
+export ORBIGATE_ADMIN_API_KEY="$(openssl rand -hex 32)"
+export ORBIGATE_DATABASE_URL="postgresql://orbigate:${ORBIGATE_POSTGRES_PASSWORD}@postgres:5432/orbigate?sslmode=disable"
+export ORBIGATE_UPSTREAM_API_KEY  # 先在部署环境中设置实际值
+docker compose up --build --wait
+curl --fail http://127.0.0.1:8080/healthz
+curl --fail http://127.0.0.1:8080/v1/models -H "Authorization: Bearer ${ORBIGATE_GATEWAY_API_KEY}"
+curl --fail http://127.0.0.1:9091/v1/admin/config -H "Authorization: Bearer ${ORBIGATE_ADMIN_API_KEY}"
+curl --fail http://127.0.0.1:9090/metrics
+```
+
+网关、管理 API 和指标的宿主机端口仅监听回环地址。PostgreSQL 通过 Compose 内网访问。默认配置连接 DeepSeek 的 Chat Completions、Responses 和 Anthropic Messages 接口。自定义配置可通过 `ORBIGATE_CONFIG_FILE` 挂载。
+
+PostgreSQL 数据保存在 `database` 卷。需要记录四段 HTTP 报文时，在自定义配置中设置 `observability.archive_dir = "/var/lib/orbigate"`，容器会使用 `archive` 卷暂存报文，并将完成的归档写入数据库。重启后需继续提供现有配置版本引用的密钥。保留命名卷，并保管好初始化时生成的数据库密码。
+
+## 版本迁移与升级
+
+启用管理 API 时，网关会在开放监听前执行 `migrations/` 下的迁移。SQLx 在 `_sqlx_migrations` 记录应用版本和校验和。第一个迁移可接管已有的第 8 步数据库，保留原有配置、日志和归档。后续表结构变更应通过新增迁移实现。
+
+升级前先停止流量并等待日志和报文归档写入，备份数据库并保留当前镜像标签及运行配置。使用独立镜像标签构建新版本。
+
+```bash
+docker compose stop gateway
+export ORBIGATE_IMAGE=orbigate:trial-v2
+docker compose up --build --wait
+```
+
+确认健康检查、当前配置版本、历史日志和至少一次模型请求。配置修改可以通过管理 API 重新应用旧版本内容并生成新版本。若要回退不兼容的数据库迁移，将升级前备份恢复到新数据库。把 `ORBIGATE_IMAGE` 和 `ORBIGATE_DATABASE_URL` 指向旧镜像和恢复库，再执行 `docker compose up --no-build --wait`。
+
+## 备份与恢复演练
+
+在运行该 Compose 项目的同一目录和环境中执行。以下命令使用默认的 `orbigate` 数据库。备份包含已经提交的配置、请求日志、token 用量和数据库归档，按敏感数据保管。仍在本地卷中的报文需要单独保存。
+
+```bash
+umask 077
+backup_file="$HOME/orbigate-$(date +%Y%m%d-%H%M%S).dump"
+docker compose exec -T postgres sh -ec \
+  'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" -Fc' > "$backup_file"
+
+docker compose exec -T postgres createdb -U orbigate orbigate_restore
+docker compose exec -T postgres pg_restore -U orbigate -d orbigate_restore \
+  --exit-on-error --single-transaction --no-owner --no-privileges < "$backup_file"
+
+docker compose exec -T postgres psql -U orbigate -d orbigate_restore -v ON_ERROR_STOP=1 -c \
+  'SELECT max(revision) FROM orbigate_config_revisions; SELECT count(*) FROM orbigate_request_logs; SELECT count(*) FROM orbigate_http_exchanges;'
+```
+
+用恢复库验证网关前，保存原连接串，然后将 `ORBIGATE_DATABASE_URL` 的库名改为 `orbigate_restore` 并执行 `docker compose up -d --no-deps --wait gateway`。检查管理 API 返回的配置版本、指定请求的日志和分类 token 用量。已开启归档时，按请求 ID 读回归档清单和四段报文。验证后用原连接串再次启动网关即可回到原库。
+
+2026-12-09 在本地 Docker Compose 和 PostgreSQL 16 完成演练。三种协议各发送一次 JSON 和 SSE 请求，随后在重启后及恢复库上分别比对配置版本 2、六条请求日志、六份归档清单和 24 段报文。
+
+## 性能基线
+
+使用 Python 3.8 或更新版本，在仓库根目录运行。
+
+```bash
+cargo build --locked --release
+python3 scripts/benchmark_gateway.py --requests 120 --concurrency 8
+```
+
+脚本在本地启动 Release 网关和固定响应的上游，逐项验证三种协议的 JSON 响应和 SSE 完整结束事件。每种模式先预热，再发送 120 个请求，并发为 8，每次请求建立新连接。SSE 上游在首个事件与结束事件之间固定等待 15 ms。报告包括成功吞吐、完整响应 P95、首个 SSE 事件 P95 和失败率。测试使用回环网络并关闭 PostgreSQL 和报文归档，用于对比网关转发回归。
+
+2026-12-09 单次测量，Apple M2、macOS 27.2.1、Rust 1.100.0、Python 3.9.6。每种模式失败率均为 0%，共完成 720 个计时请求。
+
+| 协议 | 模式 | 成功请求/秒 | 完整响应 P95（ms） | 首事件 P95（ms） |
+| --- | --- | ---: | ---: | ---: |
+| Chat Completions | JSON | 2485.13 | 4.36 | — |
+| Chat Completions | SSE | 394.80 | 21.89 | 2.85 |
+| Responses | JSON | 1530.54 | 8.35 | — |
+| Responses | SSE | 404.89 | 21.52 | 2.79 |
+| Anthropic Messages | JSON | 2528.57 | 4.55 | — |
+| Anthropic Messages | SSE | 387.88 | 23.10 | 3.62 |

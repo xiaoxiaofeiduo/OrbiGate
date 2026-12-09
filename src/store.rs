@@ -8,7 +8,7 @@ use tokio::{fs, io::AsyncReadExt, sync::mpsc};
 
 use crate::config::RoutingConfig;
 
-const SCHEMA: &str = include_str!("../migrations/0001_management.sql");
+static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
 #[derive(Clone)]
 pub(crate) struct Store(PgPool);
@@ -54,7 +54,7 @@ impl Store {
             .acquire_timeout(Duration::from_secs(5))
             .connect(url)
             .await?;
-        sqlx::raw_sql(SCHEMA).execute(&pool).await?;
+        MIGRATIONS.run(&pool).await?;
         Ok(Self(pool))
     }
 
@@ -209,12 +209,15 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+
     use super::*;
     use serde_json::json;
 
-    #[tokio::test]
-    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
-    async fn postgres_preserves_revisions_request_logs_and_archive_chunks() {
+    async fn with_test_schema<F>(test: impl FnOnce(url::Url) -> F)
+    where
+        F: Future<Output = ()> + Send + 'static,
+    {
         let database = std::env::var("ORBIGATE_TEST_DATABASE_URL").unwrap();
         let root = PgPoolOptions::new().connect(&database).await.unwrap();
         // The identifier consists of a fixed prefix and generated hexadecimal digits.
@@ -226,8 +229,19 @@ mod tests {
         let mut url = url::Url::parse(&database).unwrap();
         url.query_pairs_mut()
             .append_pair("options", &format!("-csearch_path={schema}"));
+        let result = tokio::spawn(test(url)).await;
 
-        let fixture = tokio::spawn(async move {
+        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
+            .execute(&root)
+            .await
+            .unwrap();
+        result.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_preserves_revisions_request_logs_and_archive_chunks() {
+        with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
             let config = RoutingConfig::default();
             assert_eq!(
@@ -317,11 +331,43 @@ mod tests {
             assert_eq!(restored, body);
         })
         .await;
+    }
 
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
-            .execute(&root)
-            .await
-            .unwrap();
-        fixture.unwrap();
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_adopts_existing_unversioned_schema() {
+        with_test_schema(|url| async move {
+            let pool = PgPoolOptions::new().connect(url.as_str()).await.unwrap();
+            sqlx::raw_sql(include_str!("../migrations/0001_management.sql"))
+                .execute(&pool)
+                .await
+                .unwrap();
+            let legacy = Store(pool);
+            legacy
+                .replace(0, "legacy", &RoutingConfig::default())
+                .await
+                .unwrap()
+                .unwrap();
+            let record = json!({"request_id":"legacy-id", "status":200});
+            sqlx::query("INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2)")
+                .bind("legacy-id")
+                .bind(&record)
+                .execute(&legacy.0)
+                .await
+                .unwrap();
+
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let revision = store.latest().await.unwrap().unwrap();
+            assert_eq!(revision.metadata.revision, 1);
+            assert_eq!(revision.metadata.activated_by, "legacy");
+            assert_eq!(store.log("legacy-id").await.unwrap(), Some(record));
+            let versions: Vec<i64> =
+                sqlx::query_scalar("SELECT version FROM _sqlx_migrations WHERE success")
+                    .fetch_all(&store.0)
+                    .await
+                    .unwrap();
+            assert!(versions.contains(&1));
+        })
+        .await;
     }
 }
