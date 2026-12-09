@@ -11,6 +11,7 @@ base_url = "https://api.deepseek.com"
 anthropic_base_url = "https://api.deepseek.com/anthropic/v1"
 model = "deepseek-flash"
 timeout_secs = 30
+# recovery_probe_model = "deepseek-flash" # Requires resilience.consecutive_failures.
 
 [[access.clients]]
 name = "local-client"

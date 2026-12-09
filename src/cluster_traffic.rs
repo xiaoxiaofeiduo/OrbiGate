@@ -28,6 +28,8 @@ pub struct ClusterAdmission<'a> {
     pub revision: i64,
     pub client_limits: &'a ClientLimits,
     pub model_limits: Option<&'a ClientLimits>,
+    /// The tenant and its shared limits, when the client has a tenant.
+    pub tenant: Option<(&'a str, &'a ClientLimits)>,
 }
 
 pub trait ClusterTrafficStore: Send + Sync {

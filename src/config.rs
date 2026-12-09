@@ -11,9 +11,10 @@ use std::{
 };
 
 use orbigate::{
-    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ClusterTrafficStore, ModelPrice,
-    ModelTrafficPolicy, Protocol, QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage,
-    ResiliencePolicy, TenantAccess, Upstream, UpstreamInstance, UpstreamPool,
+    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ClientSuspension,
+    ClusterTrafficStore, ModelPrice, ModelTrafficPolicy, Protocol, QuotaAggregation, QuotaMode,
+    QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess, Upstream, UpstreamInstance,
+    UpstreamPool,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -98,7 +99,13 @@ impl ManagementConfig {
                 .access
                 .clients
                 .iter()
-                .filter_map(|client| client.api_key_env.clone()),
+                .flat_map(|client| {
+                    client
+                        .api_key_env
+                        .iter()
+                        .chain(&client.rotation_api_key_env)
+                })
+                .cloned(),
         );
         if self.database_url_env == self.api_key_env
             || upstream.union(&clients).any(|name| {
@@ -253,6 +260,10 @@ pub(crate) struct AccessConfig {
 #[serde(default, deny_unknown_fields)]
 struct TenantConfig {
     quotas: Vec<QuotaRule>,
+    #[serde(skip_serializing_if = "ClientLimits::is_empty")]
+    traffic_limits: ClientLimits,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     model_upstreams: BTreeMap<String, Vec<String>>,
 }
@@ -275,9 +286,15 @@ impl TrafficScope {
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     name: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
     api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rotation_credential_id: Option<String>,
     models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
@@ -291,10 +308,59 @@ struct ClientConfig {
     max_output_tokens: Option<NonZeroU64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_output_limits: BTreeMap<String, NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_stream_duration_secs: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_stream_duration_limits: BTreeMap<String, NonZeroU32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_traffic: BTreeMap<String, ModelTrafficPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_upstreams: BTreeMap<String, Vec<String>>,
+}
+
+impl ClientConfig {
+    fn load_key(
+        &self,
+        api_key_env: Option<&str>,
+        credential_id: Option<&str>,
+        scope: Option<&CredentialScope>,
+        upstream_keys: &[String],
+    ) -> Result<(String, String), Box<dyn Error>> {
+        let (key, reference) = match (api_key_env, credential_id) {
+            (Some(env), None) => {
+                if let Some(scope) = scope {
+                    scope.check(env, false)?;
+                }
+                let key = optional_env(env)?
+                    .ok_or_else(|| format!("{env} must be set for gateway client {}", self.name))?;
+                (key, format!("env:{env}"))
+            }
+            (None, Some(id)) => (
+                scope
+                    .ok_or("managed credentials require PostgreSQL management")?
+                    .managed_key(id, Kind::Client)?,
+                format!("stored:{id}"),
+            ),
+            _ => {
+                return Err(format!(
+                    "gateway client {} needs exactly one credential reference per key",
+                    self.name
+                )
+                .into())
+            }
+        };
+        if let Some(scope) = scope {
+            scope.check_value(&key)?;
+        }
+        if upstream_keys.contains(&key) {
+            return Err(format!(
+                "gateway client {} must use a separate key from the upstream",
+                self.name
+            )
+            .into());
+        }
+        Ok((key, reference))
+    }
 }
 
 impl AccessConfig {
@@ -309,36 +375,12 @@ impl AccessConfig {
         let tenants = self.load_tenants(pool, quota_usage)?;
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
-            let key = match (&client.api_key_env, &client.credential_id) {
-                (Some(env), None) => {
-                    if let Some(scope) = scope {
-                        scope.check(env, false)?;
-                    }
-                    optional_env(env)?.ok_or_else(|| {
-                        format!("{env} must be set for gateway client {}", client.name)
-                    })?
-                }
-                (None, Some(id)) => scope
-                    .ok_or("managed credentials require PostgreSQL management")?
-                    .managed_key(id, Kind::Client)?,
-                _ => {
-                    return Err(format!(
-                        "gateway client {} needs exactly one credential",
-                        client.name
-                    )
-                    .into())
-                }
-            };
-            if let Some(scope) = scope {
-                scope.check_value(&key)?;
-            }
-            if upstream_keys.contains(&key) {
-                return Err(format!(
-                    "gateway client {} must use a separate key from the upstream",
-                    client.name
-                )
-                .into());
-            }
+            let (key, primary_ref) = client.load_key(
+                client.api_key_env.as_deref(),
+                client.credential_id.as_deref(),
+                scope,
+                upstream_keys,
+            )?;
             let mut access = ClientAccess::new(client.name.clone(), &key, client.models.clone())?
                 .with_limits(ClientLimits {
                     requests_per_second: client.requests_per_second,
@@ -349,7 +391,28 @@ impl AccessConfig {
                     client.max_output_tokens,
                     client.model_output_limits.clone(),
                 )
+                .and_then(|access| {
+                    access.with_stream_duration_limits(
+                        client.max_stream_duration_secs,
+                        client.model_stream_duration_limits.clone(),
+                    )
+                })
                 .map_err(|error| format!("gateway client {}: {error}", client.name))?;
+            let rotation_ref = if client.rotation_api_key_env.is_some()
+                || client.rotation_credential_id.is_some()
+            {
+                let (rotation, reference) = client.load_key(
+                    client.rotation_api_key_env.as_deref(),
+                    client.rotation_credential_id.as_deref(),
+                    scope,
+                    upstream_keys,
+                )?;
+                access = access.with_rotation_key(&rotation)?;
+                Some(reference)
+            } else {
+                None
+            };
+            access = access.with_credential_refs(primary_ref, rotation_ref);
             if matches!(client.traffic_scope, TrafficScope::Cluster) {
                 access = access.with_cluster_traffic(
                     cluster_traffic
@@ -358,6 +421,7 @@ impl AccessConfig {
                 );
             }
             let mut upstreams = client.model_upstreams.clone();
+            let mut suspension = client.suspended.then_some(ClientSuspension::Client);
             if let Some(tenant_name) = &client.tenant {
                 let tenant = tenants.get(tenant_name).ok_or_else(|| {
                     format!(
@@ -365,9 +429,12 @@ impl AccessConfig {
                         client.name
                     )
                 })?;
-                let tenant_upstreams = &self.tenants[tenant_name].model_upstreams;
+                let tenant_config = &self.tenants[tenant_name];
+                if tenant_config.suspended {
+                    suspension = Some(ClientSuspension::Tenant);
+                }
                 for model in &client.models {
-                    if let Some(allowed) = tenant_upstreams.get(model) {
+                    if let Some(allowed) = tenant_config.model_upstreams.get(model) {
                         let names = upstreams
                             .entry(model.clone())
                             .or_insert_with(|| allowed.clone());
@@ -376,10 +443,13 @@ impl AccessConfig {
                         }
                     }
                 }
-                access = access.with_tenant(tenant.clone());
+                access = access
+                    .with_tenant(tenant.clone())
+                    .with_tenant_traffic_limits(tenant_config.traffic_limits.clone());
             }
             clients.push(
                 access
+                    .with_suspension(suspension)
                     .with_model_traffic(client.model_traffic.clone())
                     .and_then(|access| access.with_model_upstreams(upstreams))
                     .map_err(|error| format!("gateway client {}: {error}", client.name))?,
@@ -412,6 +482,20 @@ impl AccessConfig {
                     "tenant names must be nonempty with no leading or trailing whitespace".into(),
                 );
             }
+            config
+                .traffic_limits
+                .validate()
+                .map_err(|error| format!("tenant {name}: {error}"))?;
+            if !config.traffic_limits.is_empty() {
+                if let Some(member) = self.clients.iter().find(|client| {
+                    client.tenant.as_ref() == Some(name) && client.traffic_scope.is_node()
+                }) {
+                    return Err(format!(
+                        "tenant {name} traffic limits require gateway client {} to use cluster traffic scope",
+                        member.name,
+                    ).into());
+                }
+            }
             for (model, upstreams) in &config.model_upstreams {
                 pool.validate_model_upstreams(model, upstreams, &Protocol::ALL)
                     .map_err(|error| format!("tenant {name}: {error}"))?;
@@ -423,11 +507,16 @@ impl AccessConfig {
                 .map(|client| (client.name.as_str(), &client.models))
                 .collect();
             for rule in &config.quotas {
-                if matches!(rule.mode, QuotaMode::Reserve) != rule.reserve_input_tokens.is_some() {
-                    return Err(format!("tenant {name} quota reserve mode requires reserve_input_tokens, which only applies in reserve mode").into());
+                let reserves_tokens_or_cost = matches!(rule.mode, QuotaMode::Reserve)
+                    && (rule.tokens.is_some() || rule.cost_micros.is_some());
+                if reserves_tokens_or_cost != rule.reserve_input_tokens.is_some() {
+                    return Err(format!("tenant {name} requires reserve_input_tokens only for Token or cost rules in reserve mode").into());
                 }
-                if rule.tokens.is_none() && rule.cost_micros.is_none() {
-                    return Err(format!("tenant {name} quota needs tokens or cost_micros").into());
+                if rule.tokens.is_none() && rule.cost_micros.is_none() && rule.requests.is_none() {
+                    return Err(format!(
+                        "tenant {name} quota needs requests, tokens, or cost_micros"
+                    )
+                    .into());
                 }
                 if matches!(rule.aggregation, QuotaAggregation::Each)
                     && rule.clients.is_empty()
@@ -593,6 +682,8 @@ pub(crate) struct UpstreamConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     priority: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_concurrent_requests: Option<NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     weight: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_weights: BTreeMap<String, NonZeroU16>,
@@ -601,6 +692,8 @@ pub(crate) struct UpstreamConfig {
     pub(crate) token_count_protocols: Vec<Protocol>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     request_chat_stream_usage: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    recovery_probe_model: Option<String>,
     timeout_secs: NonZeroU64,
     api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -701,6 +794,14 @@ impl UpstreamConfig {
         .with_token_counting(&self.token_count_protocols)?
         .with_chat_stream_usage(self.request_chat_stream_usage)
         .with_priority(self.priority.unwrap_or_default());
+        let upstream = match self.max_concurrent_requests {
+            Some(limit) => upstream.with_max_concurrent_requests(limit),
+            None => upstream,
+        };
+        let upstream = match self.recovery_probe_model {
+            Some(model) => upstream.with_recovery_probe_model(model)?,
+            None => upstream,
+        };
         tracing::info!(upstream = %name, models = ?upstream.models(), ?protocols, timeout_secs, api_key_configured = key.is_some(), "Upstream configuration loaded");
         Ok((
             UpstreamInstance {
@@ -820,12 +921,12 @@ impl RoutingConfig {
             .iter()
             .chain(&self.upstreams)
             .filter_map(|source| source.credential_id.as_ref())
-            .chain(
-                self.access
-                    .clients
+            .chain(self.access.clients.iter().flat_map(|client| {
+                client
+                    .credential_id
                     .iter()
-                    .filter_map(|client| client.credential_id.as_ref()),
-            )
+                    .chain(&client.rotation_credential_id)
+            }))
             .cloned()
             .collect()
     }
@@ -862,6 +963,11 @@ impl RoutingConfig {
         let mut instances = Vec::with_capacity(sources.len());
         let mut keys = Vec::new();
         for source in sources {
+            if source.recovery_probe_model.is_some()
+                && self.resilience.consecutive_failures.is_none()
+            {
+                return Err("recovery_probe_model requires resilience.consecutive_failures".into());
+            }
             let (instance, key) = source.build(scope)?;
             instances.push(instance);
             keys.extend(key);
@@ -888,6 +994,10 @@ impl RoutingConfig {
                 && entry.tenant.as_deref() == Some(tenant)
                 && entry.models.iter().any(|allowed| allowed == model)
         })?;
+        self.quotas_for_tenant(tenant)
+    }
+
+    pub(crate) fn quotas_for_tenant(&self, tenant: &str) -> Option<&[QuotaRule]> {
         Some(&self.access.tenants.get(tenant)?.quotas)
     }
 }

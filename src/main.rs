@@ -13,7 +13,7 @@ use std::{error::Error, io, path::Path, time::Duration};
 use axum::Router;
 use config::{Config, NodeSettings};
 use node_settings::{NodeControl, SavedSettings};
-use orbigate::{app, routed_app, Observer};
+use orbigate::{app, routed_app, Observer, UpstreamPool};
 use tokio::{
     net::TcpListener,
     signal,
@@ -29,6 +29,7 @@ struct Servers {
     metrics: Option<Service>,
     admin: Option<Service>,
     tasks: Option<management::ManagementTasks>,
+    recovery: Option<UpstreamPool>,
 }
 
 #[tokio::main]
@@ -82,11 +83,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
         (baseline, servers)
     };
     log_handle.reload(config.log_filter()?)?;
-    if let Some(tasks) = servers.tasks {
-        tasks.start();
-    }
-
     let (shutdown, receiver) = watch::channel(false);
+    if let Some(tasks) = servers.tasks {
+        tasks.start(receiver.clone());
+    }
+    if let Some(pool) = servers.recovery {
+        let receiver = receiver.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = pool.run_recovery() => {}
+                _ = shutdown_requested(receiver) => {}
+            }
+        });
+    }
     let server_tasks = async {
         tokio::try_join!(
             serve(Some(servers.gateway), "OrbiGate", receiver.clone()),
@@ -159,27 +168,33 @@ async fn prepare(
         effective,
         saved: Mutex::new(saved),
     });
-    let (gateway, observer, admin, tasks) = if let Some(settings) = config.management.take() {
-        let managed = management::start(settings, routing, archive, control).await?;
-        (
-            managed.gateway,
-            managed.observer,
-            Some(managed.admin),
-            Some(managed.tasks),
-        )
-    } else {
-        let observer = Observer::new(archive)?;
-        let gateway = match routing.build(None, None, None)? {
-            Some((pool, access)) => routed_app(pool, access, observer.clone()),
-            None => app(),
+    let (gateway, observer, admin, tasks, recovery) =
+        if let Some(settings) = config.management.take() {
+            let managed = management::start(settings, routing, archive, control).await?;
+            (
+                managed.gateway,
+                managed.observer,
+                Some(managed.admin),
+                Some(managed.tasks),
+                None,
+            )
+        } else {
+            let observer = Observer::new(archive)?;
+            let (gateway, recovery) = match routing.build(None, None, None)? {
+                Some((pool, access)) => (
+                    routed_app(pool.clone(), access, observer.clone()),
+                    Some(pool),
+                ),
+                None => (app(), None),
+            };
+            (gateway, observer, None, None, recovery)
         };
-        (gateway, observer, None, None)
-    };
     Ok(Servers {
         gateway: (listener, gateway),
         metrics: metrics_listener.map(|listener| (listener, observer.metrics_router())),
         admin: admin_listener.zip(admin),
         tasks,
+        recovery,
     })
 }
 

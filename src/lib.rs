@@ -12,7 +12,7 @@ mod traffic;
 mod upstream;
 mod usage;
 
-pub use access::{AccessControl, ClientAccess, ModelTrafficPolicy};
+pub use access::{AccessControl, ClientAccess, ClientSuspension, ModelTrafficPolicy};
 pub use cluster_traffic::{ClusterAdmission, ClusterTrafficStore, CLUSTER_LEASE_SECONDS};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,

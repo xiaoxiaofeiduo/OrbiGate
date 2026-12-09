@@ -198,15 +198,21 @@ function changes(prior, edit) {
   ];
   const labels = {
     name: t("name"),
+    suspended: t("trafficAccess"),
     base_url: t("baseUrl"), anthropic_base_url: t("messagesUrlShort"), model: t("boundModels"), models: t("availableModels"),
     model_aliases: t("modelAliases"), priority: t("upstreamPriority"),
     weight: t("upstreamWeight"), model_weights: t("modelWeights"),
     token_count_protocols: t("inputTokenCounting"), request_chat_stream_usage: t("requestChatStreamUsage"),
+    recovery_probe_model: t("recoveryProbeModel"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
+    rotation_api_key_env: t("rotationCredential"), rotation_credential_id: t("rotationCredential"),
     tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
     traffic_scope: t("trafficLimitScope"),
+    traffic_limits: t("tenantTrafficLimits"),
     max_request_body_bytes: t("requestBodyBytesLimit"), max_output_tokens: t("requestOutputTokenLimit"),
     model_output_limits: t("modelOutputLimits"),
+    max_stream_duration_secs: t("streamDurationLimit"),
+    model_stream_duration_limits: t("modelStreamDurationLimits"),
     model_traffic: t("modelTrafficPolicies"),
     model_upstreams: t("allowedUpstreams"),
     quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
@@ -215,16 +221,24 @@ function changes(prior, edit) {
   };
   const rows = [];
   const display = (value, key) => {
+    if (key === "suspended") return t(value ? "trafficPaused" : "trafficEnabled");
     if (key === "traffic_scope") return t(value === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
     if (key === "weight") return formatNumber(value ?? 1);
     if (value == null) return t("notSet");
+    if (key === "traffic_limits") return [
+      `${t("requestsPerSecond")} · ${value.requests_per_second ?? t("unlimited")}`,
+      `${t("concurrencyLimit")} · ${value.max_concurrent_requests ?? t("unlimited")}`,
+    ].join("\n");
     if (key === "model_upstreams") return Object.entries(value).map(([model, names]) =>
       `${model} · ${formatList(names)}`).join("\n");
     if (key === "model_weights") return Object.entries(value).map(([model, weight]) =>
       `${model} · ${t("upstreamWeightValue", {weight: formatNumber(weight)})}`).join("\n");
+    if (key === "model_stream_duration_limits") return Object.entries(value).map(([model, seconds]) =>
+      t("modelStreamDurationSummary", {model, seconds: formatNumber(seconds)})).join("\n");
     if (key === "quotas") return value.map((rule, index) => [
       rule.name || t("numberedRule", {number: index + 1}), {day: t("day"), week: t("week"), month: t("month"), quarter: t("quarter")}[rule.period],
       rule.tokens == null ? null : numTokens(rule.tokens),
+      rule.requests == null ? null : t("quotaRequestCount", {count: formatNumber(rule.requests)}),
       rule.cost_micros == null ? null : `${amount(rule.cost_micros)} ${rule.currency}`,
       t("scopedClients", {names: scopeNames(rule.clients)}), t("scopedModels", {names: scopeNames(rule.models)}),
       rule.aggregation === "each" ? t("each") : t("combined"),
@@ -342,7 +356,7 @@ const filterSelector = ".filters :is(input, select)[name]";
 
 async function navigate(filterValues) {
   if (!session || !active) return;
-  const route = location.hash.slice(1) || "overview";
+  const [route, query] = (location.hash.slice(1) || "overview").split("?", 2);
   const selected = route.split("/")[0];
   const name = Object.hasOwn(pages, selected) ? selected : "overview";
   const run = ++pageRun;
@@ -353,7 +367,7 @@ async function navigate(filterValues) {
   const main = box("stack");
   $("page").replaceChildren(main);
   const view = {
-    main, route, current: () => pageRun === run && Boolean(session),
+    main, route, query: new URLSearchParams(query), current: () => pageRun === run && Boolean(session),
     heading(title, ...actions) {
       main.append(box("page-heading", el("h1", title), box("actions", ...actions)));
     },

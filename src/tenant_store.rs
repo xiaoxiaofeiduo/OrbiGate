@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use futures_util::future::BoxFuture;
 use orbigate::{QuotaAggregation, QuotaMode, QuotaPeriod, QuotaReservation, QuotaRule, QuotaUsage};
 use serde::{Deserialize, Serialize};
@@ -26,10 +28,25 @@ pub(crate) struct QuotaStatus {
     pub(crate) window_end: String,
     pub(crate) tokens_used: Value,
     pub(crate) tokens_reserved: Value,
+    pub(crate) requests_used: Value,
+    pub(crate) requests_reserved: Value,
     pub(crate) cost_micros_used: Value,
     pub(crate) cost_micros_reserved: Value,
     pub(crate) exceeded: bool,
     pub(crate) retry_after_seconds: u64,
+}
+
+pub(crate) enum QuotaOverview {
+    Page(Value),
+    RevisionChanged(i64),
+    UnknownTenant,
+}
+
+struct QuotaScope<'a> {
+    index: usize,
+    rule: &'a QuotaRule,
+    clients: &'a [String],
+    models: &'a [String],
 }
 
 impl Store {
@@ -111,7 +128,8 @@ impl Store {
              SELECT day, record->>'tenant', record->>'client', record->>'model', COALESCE(record->'price'->>'currency', ''),
                 1, (input IS NOT NULL)::int, (cached IS NOT NULL)::int, (output IS NOT NULL)::int,
                 COALESCE((record->>'stream')::boolean AND record->>'outcome' IN
-                    ('client_cancelled', 'stream_truncated', 'stream_timeout', 'upstream_stream_error', 'upstream_incomplete', 'traffic_state_unavailable'), false)::int,
+                    ('client_cancelled', 'stream_truncated', 'stream_timeout', 'stream_duration_exceeded',
+                     'upstream_stream_error', 'upstream_incomplete', 'traffic_state_unavailable'), false)::int,
                 (cost_picos IS NOT NULL)::int, COALESCE(input, 0), COALESCE(cached, 0), COALESCE(output, 0), COALESCE(cost_picos, 0)
              FROM billed
              ON CONFLICT (tenant, day, client, model, currency) DO UPDATE SET
@@ -179,15 +197,125 @@ impl Store {
         enforced_only: bool,
     ) -> Result<Vec<QuotaStatus>, sqlx::Error> {
         let rules = scoped_rules(rules, client, model, enforced_only);
+        Self::read_quota_status(tenant, &rules, &self.0).await
+    }
+
+    async fn read_quota_status<'a>(
+        tenant: &str,
+        rules: &[Value],
+        executor: impl sqlx::PgExecutor<'a>,
+    ) -> Result<Vec<QuotaStatus>, sqlx::Error> {
         let rows: Vec<sqlx::types::Json<QuotaStatus>> = sqlx::query_scalar(
-            "SELECT status FROM orbigate_quota_status($1, $2, statement_timestamp() AT TIME ZONE 'UTC')",
+            "SELECT status FROM orbigate_quota_status($1, $2, statement_timestamp() AT TIME ZONE 'UTC')
+             ORDER BY (status->>'rule')::int",
         )
         .bind(tenant)
         .bind(json!(rules))
-        .fetch_all(&self.0)
+        .fetch_all(executor)
         .await?;
         Ok(rows.into_iter().map(|row| row.0).collect())
     }
+
+    pub(crate) async fn quota_overview(
+        &self,
+        tenant: &str,
+        expected_revision: Option<i64>,
+        offset: usize,
+        limit: usize,
+    ) -> Result<QuotaOverview, sqlx::Error> {
+        let mut transaction = self
+            .0
+            .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .await?;
+        let Some(revision) = Self::read_latest_after(0, &mut *transaction).await? else {
+            return Ok(QuotaOverview::UnknownTenant);
+        };
+        let version = revision.metadata.revision;
+        if expected_revision.is_some_and(|expected| expected != version) {
+            return Ok(QuotaOverview::RevisionChanged(version));
+        }
+        let Some(rules) = revision.config.quotas_for_tenant(tenant) else {
+            return Ok(QuotaOverview::UnknownTenant);
+        };
+        let mut scopes = quota_scope_page(rules, offset, limit + 1);
+        let next_offset = (scopes.len() > limit).then(|| offset + limit);
+        scopes.truncate(limit);
+        let scoped_rules: Vec<_> = scopes
+            .iter()
+            .enumerate()
+            .map(|(position, scope)| {
+                quota_rule_json(position, scope.rule, scope.clients, scope.models)
+            })
+            .collect();
+        let statuses = Self::read_quota_status(tenant, &scoped_rules, &mut *transaction).await?;
+        transaction.commit().await?;
+        let buckets: Vec<_> = statuses.into_iter().zip(scopes).map(|(mut status, scope)| {
+            status.rule = scope.index;
+            json!({
+                "name": scope.rule.name, "mode": scope.rule.mode, "aggregation": scope.rule.aggregation,
+                "clients": scope.clients, "models": scope.models,
+                "limits": {"requests": scope.rule.requests, "tokens": scope.rule.tokens,
+                    "cost_micros": scope.rule.cost_micros, "currency": scope.rule.currency},
+                "status": status,
+            })
+        }).collect();
+        Ok(QuotaOverview::Page(json!({
+            "tenant": tenant, "revision": version, "buckets": buckets, "next_offset": next_offset,
+        })))
+    }
+}
+
+fn quota_scope_page(rules: &[QuotaRule], mut offset: usize, limit: usize) -> Vec<QuotaScope<'_>> {
+    let mut scopes = Vec::with_capacity(limit);
+    for (index, rule) in rules.iter().enumerate() {
+        let each = matches!(rule.aggregation, QuotaAggregation::Each);
+        let clients = quota_dimension(&rule.clients, each);
+        let models = quota_dimension(&rule.models, each);
+        let size = clients.len().saturating_mul(models.len());
+        if offset >= size {
+            offset -= size;
+            continue;
+        }
+        let take = (limit - scopes.len()).min(size - offset);
+        for position in offset..offset + take {
+            scopes.push(QuotaScope {
+                index,
+                rule,
+                clients: clients[position / models.len()],
+                models: models[position % models.len()],
+            });
+        }
+        if scopes.len() == limit {
+            break;
+        }
+        offset = 0;
+    }
+    scopes
+}
+
+fn quota_dimension(values: &[String], each: bool) -> Vec<&[String]> {
+    if !each || values.is_empty() {
+        return vec![values];
+    }
+    let mut seen = HashSet::new();
+    values
+        .iter()
+        .filter(|value| seen.insert(*value))
+        .map(std::slice::from_ref)
+        .collect()
+}
+
+fn quota_rule_json(
+    index: usize,
+    rule: &QuotaRule,
+    clients: impl Serialize,
+    models: impl Serialize,
+) -> Value {
+    json!({
+        "rule": index, "period": rule.period.as_str(), "clients": clients, "models": models,
+        "requests": rule.requests, "tokens": rule.tokens, "cost_micros": rule.cost_micros, "currency": rule.currency,
+        "reserve": matches!(rule.mode, QuotaMode::Reserve),
+    })
 }
 
 fn scoped_rules(rules: &[QuotaRule], client: &str, model: &str, enforced_only: bool) -> Vec<Value> {
@@ -210,11 +338,7 @@ fn scoped_rules(rules: &[QuotaRule], client: &str, model: &str, enforced_only: b
             } else {
                 json!(rule.models)
             };
-            json!({
-                "rule": index, "period": rule.period.as_str(), "clients": clients, "models": models,
-                "tokens": rule.tokens, "cost_micros": rule.cost_micros, "currency": rule.currency,
-                "reserve": matches!(rule.mode, QuotaMode::Reserve),
-            })
+            quota_rule_json(index, rule, clients, models)
         })
         .collect()
 }
@@ -273,7 +397,7 @@ impl QuotaUsage for Store {
                 true
             )))
             .bind(currency)
-            .bind(request.input.get().to_string())
+            .bind(request.input.map_or(0, |value| value.get()).to_string())
             .bind(request.output.to_string())
             .bind(input_rate.to_string())
             .bind(output_rate.to_string())
@@ -297,6 +421,73 @@ mod tests {
 
     use super::*;
     use crate::{config::RoutingConfig, store::tests::with_test_schema};
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_quota_overview_pages_distinct_scopes_and_tracks_published_revision() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let config: RoutingConfig = serde_json::from_value(json!({
+                "access": {"tenants": {"team": {"quotas": [
+                    {"name":"Shared", "period":"month", "requests":10},
+                    {"name":"Pair", "period":"week", "mode":"reserve", "requests":1, "aggregation":"each",
+                        "clients":["alpha","beta","alpha"], "models":["one","two"]},
+                    {"name":"Model", "period":"quarter", "requests":5, "aggregation":"each", "models":["one"]},
+                    {"name":"Client", "period":"day", "requests":5, "aggregation":"each", "clients":["alpha"]}
+                ]}}}
+            })).unwrap();
+            store.replace(0, "test", &config).await.unwrap().unwrap();
+            for (id, tenant, client, model) in [
+                ("completed-a1", "team", "alpha", "one"),
+                ("completed-a2", "team", "alpha", "two"),
+                ("external", "other", "beta", "one"),
+            ] {
+                store.persist_log(id, &json!({
+                    "request_id":id, "tenant":tenant, "client":client, "model":model,
+                    "upstream_attempts":[{}],
+                })).await.unwrap();
+            }
+            assert_eq!(store.reserve(QuotaReservation {
+                id: Uuid::new_v4(), revision: 1, tenant: "team", client: "beta", model: "one",
+                rules: config.quotas_for_tenant("team").unwrap(), input: None, output: 0, price: None,
+            }).await, Ok(None));
+
+            let QuotaOverview::Page(first) = store.quota_overview("team", None, 0, 2).await.unwrap() else {
+                panic!("tenant quota overview missing");
+            };
+            assert_eq!(first["next_offset"], 2);
+            assert_eq!(first["buckets"][0]["name"], "Shared");
+            assert_eq!(first["buckets"][0]["status"]["requests_used"], 2);
+            assert_eq!(first["buckets"][0]["status"]["requests_reserved"], 1);
+            assert_eq!(first["buckets"][1]["clients"], json!(["alpha"]));
+            assert_eq!(first["buckets"][1]["models"], json!(["one"]));
+            assert_eq!(first["buckets"][1]["status"]["requests_used"], 1);
+            assert_eq!(first["buckets"][1]["status"]["requests_reserved"], 0);
+            assert_eq!(first["buckets"][1]["status"]["exceeded"], true);
+
+            let QuotaOverview::Page(rest) = store.quota_overview("team", Some(1), 2, 10).await.unwrap() else {
+                panic!("second page missing");
+            };
+            assert!(rest["next_offset"].is_null());
+            let rows = rest["buckets"].as_array().unwrap();
+            assert_eq!(rows.len(), 5);
+            assert_eq!(rows[0]["clients"], json!(["alpha"]));
+            assert_eq!(rows[0]["models"], json!(["two"]));
+            assert_eq!(rows[1]["clients"], json!(["beta"]));
+            assert_eq!(rows[1]["models"], json!(["one"]));
+            assert_eq!(rows[1]["status"]["requests_reserved"], 1);
+            assert_eq!(rows[2]["status"]["requests_reserved"], 0);
+            assert_eq!(rows[3]["clients"], json!([]));
+            assert_eq!(rows[3]["models"], json!(["one"]));
+            assert_eq!(rows[4]["clients"], json!(["alpha"]));
+            assert_eq!(rows[4]["models"], json!([]));
+            assert_eq!(rows[4]["status"]["requests_used"], 2);
+
+            store.replace(1, "test", &config).await.unwrap().unwrap();
+            assert!(matches!(store.quota_overview("team", Some(1), 2, 10).await.unwrap(), QuotaOverview::RevisionChanged(2)));
+            assert!(matches!(store.quota_overview("unknown", None, 0, 2).await.unwrap(), QuotaOverview::UnknownTenant));
+        }).await;
+    }
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
@@ -373,7 +564,7 @@ mod tests {
             })).unwrap();
             let request = |id, client, model, output, revision| QuotaReservation {
                 id, revision, client, model, output, tenant:"team", rules:&rules, price:Some(&price),
-                input:NonZeroU64::new(8).unwrap(),
+                input:NonZeroU64::new(8),
             };
             let left = Uuid::new_v4();
             let right = Uuid::new_v4();
@@ -411,6 +602,13 @@ mod tests {
             assert_eq!(status[0].tokens_reserved, 0);
             assert_eq!(status[1].cost_micros_used.as_f64(), Some(13.0));
             assert_eq!(status[1].cost_micros_reserved.as_f64(), Some(12.0));
+            let count_rules: Vec<QuotaRule> = serde_json::from_value(json!([
+                {"period":"quarter", "mode":"reserve", "requests":2},
+            ])).unwrap();
+            let counts = b.quota_status("team", "beta", "m2", &count_rules, false).await.unwrap();
+            assert_eq!(counts[0].requests_used, 2);
+            assert_eq!(counts[0].requests_reserved, 0);
+            assert!(counts[0].exceeded);
 
             a.replace(1, "test", &config).await.unwrap().unwrap();
             assert_eq!(b.reserve(request(Uuid::new_v4(),client,model,2,1)).await, Err(()));
@@ -428,6 +626,61 @@ mod tests {
             assert_eq!(retained, [partial.to_string()]);
             let finished = QuotaReservation {rules: &relaxed, ..request(abandoned,client,model,2,2)};
             assert_eq!(a.reserve(finished).await, Err(()));
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_request_quotas_reserve_admission_and_settle_once_without_token_usage() {
+        with_test_schema(|url| async move {
+            let a = Store::connect(url.as_str()).await.unwrap();
+            let b = Store::connect(url.as_str()).await.unwrap();
+            a.replace(0, "test", &RoutingConfig::default()).await.unwrap().unwrap();
+            let rules: Vec<QuotaRule> = serde_json::from_value(json!([
+                {"period":"day", "mode":"reserve", "requests":1},
+                {"period":"week", "mode":"reserve", "aggregation":"each", "clients":["alpha","beta"], "requests":2},
+            ])).unwrap();
+            let request = |id, client| QuotaReservation {
+                id, client, revision: 1, model: "model", tenant: "team", rules: &rules,
+                input: None, output: 0, price: None,
+            };
+            let a_id = Uuid::new_v4();
+            let b_id = Uuid::new_v4();
+            let (left, right) = tokio::join!(a.reserve(request(a_id, "alpha")), b.reserve(request(b_id, "beta")));
+            let (reserved_id, reserved_client) = if left == Ok(None) {
+                assert_eq!(right, Ok(Some(1)));
+                (a_id, "alpha")
+            } else {
+                assert_eq!(left, Ok(Some(1)));
+                assert_eq!(right, Ok(None));
+                (b_id, "beta")
+            };
+            let status = a.quota_status("team", reserved_client, "model", &rules, false).await.unwrap();
+            assert_eq!(status[0].requests_reserved, 1);
+            assert_eq!(status[0].requests_used, 0);
+            assert!(status[0].exceeded);
+            assert_eq!(status[0].tokens_reserved, 0);
+            let reserved_id = reserved_id.to_string();
+            a.persist_log(&reserved_id, &json!({
+                "request_id":reserved_id, "tenant":"team", "client":reserved_client, "model":"model",
+                "quota_reservation":true, "upstream_attempts":[],
+            })).await.unwrap();
+
+            let dispatched = Uuid::new_v4();
+            assert_eq!(b.reserve(request(dispatched, "beta")).await, Ok(None));
+            let dispatched = dispatched.to_string();
+            let log = json!({
+                "request_id":dispatched, "tenant":"team", "client":"beta", "model":"model",
+                "quota_reservation":true, "upstream_attempts":[{}, {}], "usage_final":false,
+            });
+            b.persist_log(&dispatched, &log).await.unwrap();
+            a.persist_log(&dispatched, &log).await.unwrap();
+            let status = a.quota_status("team", "alpha", "model", &rules, false).await.unwrap();
+            assert_eq!(status[0].requests_used, 1);
+            assert_eq!(status[0].requests_reserved, 0);
+            assert_eq!(status[1].requests_used, 0);
+            assert!(status[0].exceeded);
+            assert!(matches!(a.reserve(request(Uuid::new_v4(), "alpha")).await, Ok(Some(_))));
         }).await;
     }
 }

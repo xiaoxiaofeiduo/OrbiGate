@@ -37,3 +37,9 @@ export const formatNumber = (value, options) => value == null ? "—" : value.to
 export const formatList = (items) => items.join(locales[locale].listSeparator);
 export const calendarPeriods = ["day", "week", "month", "quarter"];
 export const translatedOptions = (items) => items.map(([value, key]) => [value, t(key)]);
+
+const tokenCountEndpoints = {responses_input_tokens: "Responses", messages_count_tokens: "Messages"};
+export const isTokenCountEndpoint = (endpoint) => Object.hasOwn(tokenCountEndpoints, endpoint);
+export const endpointName = (endpoint) => isTokenCountEndpoint(endpoint)
+  ? `${tokenCountEndpoints[endpoint]} · ${t("inputTokenCounting")}`
+  : ({chat_completions: "Chat Completions", responses: "Responses", messages: "Messages"}[endpoint] || endpoint);

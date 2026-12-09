@@ -2,6 +2,7 @@ use std::{
     collections::{BTreeMap, HashSet},
     num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::Arc,
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -40,14 +41,42 @@ struct ModelTraffic {
 pub struct ClientAccess {
     name: String,
     key_digest: [u8; 32],
+    rotation_digest: Option<[u8; 32]>,
+    primary_key_ref: Option<String>,
+    rotation_key_ref: Option<String>,
     traffic: Traffic,
     model_traffic: BTreeMap<String, ModelTraffic>,
     pub(crate) max_request_body_bytes: Option<NonZeroUsize>,
     max_output_tokens: Option<NonZeroU64>,
     model_output_limits: BTreeMap<String, NonZeroU64>,
+    max_stream_duration_secs: Option<NonZeroU32>,
+    model_stream_duration_limits: BTreeMap<String, NonZeroU32>,
     cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
     revision: i64,
     tenant: Option<Arc<TenantAccess>>,
+    tenant_traffic_limits: ClientLimits,
+    suspension: Option<ClientSuspension>,
+}
+
+#[derive(Clone, Copy)]
+pub enum ClientSuspension {
+    Client,
+    Tenant,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum CredentialSlot {
+    Primary,
+    Rotation,
+}
+
+impl CredentialSlot {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Primary => "primary",
+            Self::Rotation => "rotation",
+        }
+    }
 }
 
 impl ClientAccess {
@@ -55,13 +84,13 @@ impl ClientAccess {
         if name.trim().is_empty() {
             return Err("gateway client name must not be blank".into());
         }
-        if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
-            return Err(format!("gateway client {name} must have a nonempty API key containing only visible ASCII characters"));
-        }
-
+        let key_digest = client_key_digest(&name, api_key)?;
         Ok(Self {
             name,
-            key_digest: Sha256::digest(api_key.as_bytes()).into(),
+            key_digest,
+            rotation_digest: None,
+            primary_key_ref: None,
+            rotation_key_ref: None,
             traffic: Traffic::default(),
             model_traffic: models
                 .into_iter()
@@ -70,10 +99,34 @@ impl ClientAccess {
             max_request_body_bytes: None,
             max_output_tokens: None,
             model_output_limits: BTreeMap::new(),
+            max_stream_duration_secs: None,
+            model_stream_duration_limits: BTreeMap::new(),
             cluster_traffic: None,
             revision: 0,
             tenant: None,
+            tenant_traffic_limits: ClientLimits::default(),
+            suspension: None,
         })
+    }
+
+    /// Adds a temporary second key that uses this client's existing policies and counters.
+    pub fn with_rotation_key(mut self, api_key: &str) -> Result<Self, String> {
+        self.rotation_digest = Some(client_key_digest(&self.name, api_key)?);
+        Ok(self)
+    }
+
+    /// Attaches non-secret configuration references used for request attribution.
+    pub fn with_credential_refs(mut self, primary: String, rotation: Option<String>) -> Self {
+        self.primary_key_ref = Some(primary);
+        self.rotation_key_ref = rotation;
+        self
+    }
+
+    pub(crate) fn credential_ref(&self, slot: CredentialSlot) -> Option<&str> {
+        match slot {
+            CredentialSlot::Primary => self.primary_key_ref.as_deref(),
+            CredentialSlot::Rotation => self.rotation_key_ref.as_deref(),
+        }
     }
 
     pub fn with_limits(mut self, limits: ClientLimits) -> Result<Self, String> {
@@ -162,9 +215,49 @@ impl ClientAccess {
             .min()
     }
 
+    /// Applies a client's overall streaming limit and optional tighter limits by model.
+    pub fn with_stream_duration_limits(
+        mut self,
+        max_stream_duration_secs: Option<NonZeroU32>,
+        model_stream_duration_limits: BTreeMap<String, NonZeroU32>,
+    ) -> Result<Self, String> {
+        if let Some(model) = model_stream_duration_limits
+            .keys()
+            .find(|model| !self.allows(model))
+        {
+            return Err(format!("model_stream_duration_limits references {model:?}, which is outside the client's model access"));
+        }
+        self.max_stream_duration_secs = max_stream_duration_secs;
+        self.model_stream_duration_limits = model_stream_duration_limits;
+        Ok(self)
+    }
+
+    pub(crate) fn stream_duration_limit(&self, model: &str) -> Option<Duration> {
+        self.max_stream_duration_secs
+            .into_iter()
+            .chain(self.model_stream_duration_limits.get(model).copied())
+            .min()
+            .map(|secs| Duration::from_secs(secs.get().into()))
+    }
+
     pub fn with_tenant(mut self, tenant: Arc<TenantAccess>) -> Self {
         self.tenant = Some(tenant);
         self
+    }
+
+    /// Sets shared limits for the tenant of a cluster-scoped client.
+    pub fn with_tenant_traffic_limits(mut self, limits: ClientLimits) -> Self {
+        self.tenant_traffic_limits = limits;
+        self
+    }
+
+    pub fn with_suspension(mut self, suspension: Option<ClientSuspension>) -> Self {
+        self.suspension = suspension;
+        self
+    }
+
+    pub(crate) fn suspension(&self) -> Option<ClientSuspension> {
+        self.suspension
     }
 
     pub fn with_cluster_traffic(mut self, store: Arc<dyn ClusterTrafficStore>) -> Self {
@@ -192,6 +285,9 @@ impl ClientAccess {
                     revision: self.revision,
                     client_limits: self.traffic.limits(),
                     model_limits: traffic.map(Traffic::limits),
+                    tenant: self
+                        .tenant()
+                        .map(|tenant| (tenant.name.as_str(), &self.tenant_traffic_limits)),
                 },
             )
             .await?;
@@ -226,6 +322,13 @@ pub struct AccessControl {
     clients: Vec<Arc<ClientAccess>>,
 }
 
+fn client_key_digest(name: &str, api_key: &str) -> Result<[u8; 32], String> {
+    if api_key.is_empty() || !api_key.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(format!("gateway client {name} must have a nonempty API key containing only visible ASCII characters"));
+    }
+    Ok(Sha256::digest(api_key.as_bytes()).into())
+}
+
 impl AccessControl {
     pub fn new(clients: Vec<ClientAccess>) -> Result<Self, String> {
         if clients.is_empty() {
@@ -240,7 +343,10 @@ impl AccessControl {
             if !names.insert(&client.name) {
                 return Err(format!("duplicate gateway client name: {}", client.name));
             }
-            if !keys.insert(client.key_digest) {
+            if std::iter::once(client.key_digest)
+                .chain(client.rotation_digest)
+                .any(|digest| !keys.insert(digest))
+            {
                 return Err("gateway client API keys must be unique".into());
             }
         }
@@ -302,18 +408,63 @@ impl AccessControl {
         self
     }
 
-    pub(crate) fn authenticate(&self, api_key: &[u8]) -> Option<Arc<ClientAccess>> {
+    pub(crate) fn authenticate(
+        &self,
+        api_key: &[u8],
+    ) -> Option<(Arc<ClientAccess>, CredentialSlot)> {
         let digest: [u8; 32] = Sha256::digest(api_key).into();
-        self.clients
-            .iter()
-            .find(|client| bool::from(client.key_digest.ct_eq(&digest)))
-            .cloned()
+        self.clients.iter().find_map(|client| {
+            let primary = bool::from(client.key_digest.ct_eq(&digest));
+            let rotation = client
+                .rotation_digest
+                .as_ref()
+                .is_some_and(|key| bool::from(key.ct_eq(&digest)));
+            if primary {
+                Some((client.clone(), CredentialSlot::Primary))
+            } else if rotation {
+                Some((client.clone(), CredentialSlot::Rotation))
+            } else {
+                None
+            }
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn rotation_key_shares_client_concurrency_and_cannot_be_reused() {
+        let client = ClientAccess::new("client".into(), "primary", vec!["model".into()])
+            .unwrap()
+            .with_rotation_key("rotation")
+            .unwrap()
+            .with_limits(ClientLimits {
+                max_concurrent_requests: NonZeroUsize::new(1),
+                ..Default::default()
+            })
+            .unwrap();
+        let duplicate =
+            ClientAccess::new("other".into(), "rotation", vec!["model".into()]).unwrap();
+        assert!(AccessControl::new(vec![client.clone(), duplicate]).is_err());
+        let same_key = client.clone().with_rotation_key("primary").unwrap();
+        assert!(AccessControl::new(vec![same_key]).is_err());
+
+        let access = AccessControl::new(vec![client]).unwrap();
+        let (primary, primary_slot) = access.authenticate(b"primary").unwrap();
+        let (rotation, rotation_slot) = access.authenticate(b"rotation").unwrap();
+        assert_eq!(primary_slot.as_str(), "primary");
+        assert_eq!(rotation_slot.as_str(), "rotation");
+        assert!(Arc::ptr_eq(&primary, &rotation));
+        let permit = primary.admit("model").await.unwrap();
+        assert!(matches!(
+            rotation.admit("model").await,
+            Err(TrafficDenied::Concurrency)
+        ));
+        drop(permit);
+        assert!(rotation.admit("model").await.is_ok());
+    }
 
     #[test]
     fn model_traffic_requires_an_existing_model_grant_and_valid_protocols() {

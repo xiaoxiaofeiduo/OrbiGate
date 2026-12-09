@@ -20,8 +20,8 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use orbigate::{
     app_with_access, app_with_upstream, routed_app, AccessControl, ClientAccess, ClientLimits,
-    ModelTrafficPolicy, Observer, Protocol, ResiliencePolicy, Upstream, UpstreamInstance,
-    UpstreamPool,
+    ClientSuspension, ModelTrafficPolicy, Observer, Protocol, ResiliencePolicy, Upstream,
+    UpstreamInstance, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
@@ -71,6 +71,74 @@ async fn protected_gateway(mock: Router) -> Router {
         upstream(mock, Duration::from_secs(2), Some("upstream-key")).await,
         access,
     )
+}
+
+#[tokio::test]
+async fn paused_clients_are_rejected_on_all_model_routes_before_forwarding() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let access = AccessControl::new(vec![
+        ClientAccess::new("active".into(), "caller-key", vec![MODEL.into()]).unwrap(),
+        ClientAccess::new("paused-client".into(), "paused-key", vec![MODEL.into()])
+            .unwrap()
+            .with_suspension(Some(ClientSuspension::Client)),
+        ClientAccess::new(
+            "paused-tenant-client".into(),
+            "tenant-key",
+            vec![MODEL.into()],
+        )
+        .unwrap()
+        .with_suspension(Some(ClientSuspension::Tenant)),
+    ])
+    .unwrap();
+    let gateway = app_with_access(upstream(mock, Duration::from_secs(2), None).await, access);
+
+    for (method, path) in [
+        ("GET", "/v1/models"),
+        ("POST", CHAT),
+        ("POST", RESPONSES),
+        ("POST", MESSAGES),
+        ("POST", "/v1/responses/input_tokens"),
+        ("POST", "/v1/messages/count_tokens"),
+    ] {
+        for (key, reason) in [
+            ("paused-key", "client_suspended"),
+            ("tenant-key", "tenant_suspended"),
+        ] {
+            let request = Request::builder()
+                .method(method)
+                .uri(path)
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap();
+            let response = gateway.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+            let body: Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 2048).await.unwrap())
+                    .unwrap();
+            if path.starts_with(MESSAGES) {
+                assert_eq!(body["error"]["type"], "permission_error");
+            } else {
+                assert_eq!(body["error"]["code"], reason);
+            }
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let valid = gateway
+        .oneshot(chat_request(payload().to_string()))
+        .await
+        .unwrap();
+    assert_eq!(valid.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
 }
 
 fn chat_request(body: impl Into<Body>) -> Request<Body> {

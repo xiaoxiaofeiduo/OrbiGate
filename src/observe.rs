@@ -27,9 +27,10 @@ use uuid::Uuid;
 
 pub use crate::archive::{ArchiveConfig, ArchivedExchange};
 use crate::{
+    access::CredentialSlot,
     archive::{Archive, Capture, Leg},
     usage::Usage,
-    ModelPrice, PendingWrite, RecoverySpool,
+    ClientAccess, ModelPrice, PendingWrite, RecoverySpool,
 };
 
 #[derive(Clone)]
@@ -339,6 +340,8 @@ pub(crate) struct Exchange {
 #[derive(Default)]
 struct Record {
     client: Option<String>,
+    client_credential_slot: Option<&'static str>,
+    client_credential_ref: Option<String>,
     tenant: Option<String>,
     quota_reservation: bool,
     price: Option<ModelPrice>,
@@ -455,13 +458,15 @@ impl Drop for Finish {
 pub(crate) fn authenticated(
     context: &Observation,
     mut request: Request,
-    client: &str,
-    tenant: Option<&str>,
+    client: &ClientAccess,
+    slot: CredentialSlot,
 ) -> Request {
     {
         let mut data = context.data.lock().unwrap();
-        data.client = Some(client.to_owned());
-        data.tenant = tenant.map(str::to_owned);
+        data.client = Some(client.name().to_owned());
+        data.client_credential_slot = Some(slot.as_str());
+        data.client_credential_ref = client.credential_ref(slot).map(str::to_owned);
+        data.tenant = client.tenant().map(|tenant| tenant.name.clone());
         data.capture = context
             .observer
             .0
@@ -765,6 +770,7 @@ impl Exchange {
         tracing::info!(
             request_id = %self.id, endpoint = self.endpoint, method = %self.method, stream = mode,
             client = data.client.as_deref(), tenant = data.tenant.as_deref(), model = data.model.as_deref(), upstream = data.upstream.as_deref(),
+            client_credential_slot = data.client_credential_slot,
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
@@ -781,6 +787,7 @@ impl Exchange {
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
                 "quota_reservation": data.quota_reservation,
                 "client": data.client, "tenant": data.tenant, "price": data.price, "endpoint": self.endpoint, "method": self.method, "model": data.model,
+                "client_credential_slot": data.client_credential_slot, "client_credential_ref": data.client_credential_ref,
                 "upstream": data.upstream, "upstream_attempts": data.attempts, "stream": data.stream,
                 "status": data.status, "upstream_status": data.upstream_status, "outcome": outcome,
                 "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
@@ -833,6 +840,7 @@ impl Exchange {
             }
             let queued = archive.finish(capture, json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "tenant": data.tenant, "endpoint": self.endpoint,
+                "client_credential_slot": data.client_credential_slot, "client_credential_ref": data.client_credential_ref,
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,

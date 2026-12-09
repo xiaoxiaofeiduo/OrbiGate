@@ -22,6 +22,7 @@ const RETENTION_BATCH: i64 = 500;
 #[serde(deny_unknown_fields)]
 pub(crate) struct LogQuery {
     pub(crate) client: Option<String>,
+    pub(crate) credential_ref: Option<String>,
     pub(crate) tenant: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) outcome: Option<String>,
@@ -99,10 +100,17 @@ impl Store {
     }
 
     pub(crate) async fn latest_after(&self, active: i64) -> Result<Option<Revision>, sqlx::Error> {
+        Self::read_latest_after(active, &self.0).await
+    }
+
+    pub(crate) async fn read_latest_after<'a>(
+        active: i64,
+        executor: impl sqlx::PgExecutor<'a>,
+    ) -> Result<Option<Revision>, sqlx::Error> {
         let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
             "SELECT revision, activated_at::text, activated_by, config FROM orbigate_config_revisions
              WHERE revision > $1 ORDER BY revision DESC LIMIT 1",
-        ).bind(active).fetch_optional(&self.0).await?;
+        ).bind(active).fetch_optional(executor).await?;
         Ok(row.map(Revision::from))
     }
 
@@ -271,6 +279,7 @@ impl Store {
                AND ($8::text IS NULL OR record->>'model' = $8)
                AND ($9::text IS NULL OR CASE WHEN $9 = 'failed'
                     THEN record->>'outcome' <> 'success' ELSE record->>'outcome' = $9 END)
+               AND ($10::text IS NULL OR record->>'client_credential_ref' = $10)
              ORDER BY recorded_at DESC, request_id DESC LIMIT $6",
         )
         .bind(query.client)
@@ -282,6 +291,7 @@ impl Store {
         .bind(query.tenant)
         .bind(query.model)
         .bind(query.outcome)
+        .bind(query.credential_ref)
         .fetch_all(&self.0)
         .await?;
         let next_cursor = if rows.len() > usize::from(limit) {
@@ -672,16 +682,25 @@ pub(crate) mod tests {
         with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
             let id = "test-credential";
+            let rotation_id = "test-rotation-credential";
             let ciphertext = vec![1, 2, 3];
             store
                 .add_credential(id, "test key", "upstream", ciphertext.clone())
+                .await
+                .unwrap();
+            store
+                .add_credential(rotation_id, "test rotation key", "client", ciphertext.clone())
                 .await
                 .unwrap();
             let config = serde_json::from_value(json!({
                 "upstream": {
                     "base_url": "https://example.org", "model": "test", "timeout_secs": 1,
                     "credential_id": id,
-                }
+                },
+                "access": {"clients": [{
+                    "name": "rotating", "api_key_env": "PRIMARY_KEY", "models": ["test"],
+                    "rotation_credential_id": rotation_id
+                }]}
             }))
             .unwrap();
             assert!(store
@@ -690,11 +709,15 @@ pub(crate) mod tests {
                 .unwrap()
                 .is_some());
             assert_eq!(store.retire_credential(id).await.unwrap(), Some(false));
+            assert_eq!(store.retire_credential(rotation_id).await.unwrap(), Some(false));
             let keys = store.credential_values(&[id.into()]).await.unwrap();
             assert_eq!(keys, [(id.into(), "upstream".into(), ciphertext)]);
             assert_eq!(
                 store.credential_list().await.unwrap(),
-                [json!({"id": id, "name": "test key", "kind": "upstream", "disabled": false})]
+                [
+                    json!({"id": id, "name": "test key", "kind": "upstream", "disabled": false}),
+                    json!({"id": rotation_id, "name": "test rotation key", "kind": "client", "disabled": false}),
+                ]
             );
             store
                 .replace(1, "management", &RoutingConfig::default())
@@ -702,6 +725,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .unwrap();
             assert_eq!(store.retire_credential(id).await.unwrap(), Some(true));
+            assert_eq!(store.retire_credential(rotation_id).await.unwrap(), Some(true));
             assert!(store
                 .credential_values(&[id.into()])
                 .await
@@ -865,7 +889,17 @@ pub(crate) mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            let legacy_admission: Option<String> = sqlx::query_scalar(
+                "SELECT orbigate_admit_traffic(
+                    '00000000-0000-0000-0000-000000000001'::uuid,
+                    'legacy-client', 'model', 1, NULL, NULL, NULL, NULL, 30
+                )",
+            )
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+            assert_eq!(legacy_admission, None);
         })
         .await;
     }
@@ -901,6 +935,7 @@ pub(crate) mod tests {
             }
             let filter = || LogQuery {
                 client: Some("team".into()),
+                credential_ref: None,
                 tenant: None,
                 model: None,
                 outcome: None,
@@ -914,6 +949,24 @@ pub(crate) mod tests {
             assert_eq!(page.next_cursor, Some(format!("{}:b", timestamp * 1000)));
             let page = store.logs(filter(), 1, Some((timestamp * 1000, "b".into()))).await.unwrap();
             assert_eq!(page.logs, [json!({"request_id":"a", "client":"team"})]);
+            assert!(page.next_cursor.is_none());
+
+            sqlx::query(
+                "UPDATE orbigate_request_logs
+                 SET record = record || jsonb_build_object('client_credential_ref', $1::text)
+                 WHERE request_id IN ('b', 'c', 'd')",
+            )
+            .bind("env:CLIENT_KEY")
+            .execute(&store.0)
+            .await
+            .unwrap();
+            let page = store.logs(LogQuery {
+                credential_ref: Some("env:CLIENT_KEY".into()),
+                ..filter()
+            }, 1, None).await.unwrap();
+            assert_eq!(page.logs, [json!({
+                "request_id":"b", "client":"team", "client_credential_ref":"env:CLIENT_KEY"
+            })]);
             assert!(page.next_cursor.is_none());
 
             for (id, age) in [("a", 3), ("b", 0), ("c", 3)] {
@@ -980,7 +1033,7 @@ pub(crate) mod tests {
                 let record = json!({
                     "request_id": id, "tenant": tenant, "client": client, "model": model,
                     "upstream_attempts": [{}], "stream": !complete, "usage_final": complete,
-                    "outcome": if complete { "success" } else { "stream_truncated" },
+                    "outcome": if complete { "success" } else { "stream_duration_exceeded" },
                     "usage": {"input":8, "input_cache_hit":2, "output":3},
                     "price": {"currency":currency, "input_micros_per_million":1_000_000,
                         "cached_input_micros_per_million":500_000, "output_micros_per_million":2_000_000},

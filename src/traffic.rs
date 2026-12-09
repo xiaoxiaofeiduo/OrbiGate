@@ -12,16 +12,36 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
+use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
 use crate::{cluster_traffic::ClusterPermit, observe::Observation};
 
 pub(crate) const TRAFFIC_STATE_UNAVAILABLE: &str = "traffic_state_unavailable";
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
 pub struct ClientLimits {
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub requests_per_second: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub max_concurrent_requests: Option<NonZeroUsize>,
+}
+
+impl ClientLimits {
+    pub fn is_empty(&self) -> bool {
+        self.requests_per_second.is_none() && self.max_concurrent_requests.is_none()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self
+            .max_concurrent_requests
+            .is_some_and(|limit| limit.get() > Semaphore::MAX_PERMITS)
+        {
+            return Err("max_concurrent_requests exceeds the supported permit count".into());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Default)]
@@ -53,6 +73,8 @@ pub enum TrafficDenied {
     Concurrency,
     ModelRate,
     ModelConcurrency,
+    TenantRate,
+    TenantConcurrency,
     Unavailable,
 }
 
@@ -86,12 +108,7 @@ impl TrafficRegistry {
 
 impl Traffic {
     pub(crate) fn new(limits: ClientLimits) -> Result<Self, String> {
-        if limits
-            .max_concurrent_requests
-            .is_some_and(|limit| limit.get() > Semaphore::MAX_PERMITS)
-        {
-            return Err("max_concurrent_requests exceeds the supported permit count".into());
-        }
+        limits.validate()?;
         Ok(Self {
             limits,
             ..Self::default()
@@ -100,6 +117,16 @@ impl Traffic {
 
     pub(crate) fn limits(&self) -> &ClientLimits {
         &self.limits
+    }
+
+    pub(crate) fn active_requests(&self) -> usize {
+        self.counters.lock().unwrap().active
+    }
+
+    pub(crate) fn concurrency_available(&self) -> bool {
+        self.limits
+            .max_concurrent_requests
+            .is_none_or(|limit| self.active_requests() < limit.get())
     }
 
     pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, TrafficDenied> {

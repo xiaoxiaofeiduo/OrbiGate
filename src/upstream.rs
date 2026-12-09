@@ -2,7 +2,7 @@ use std::{
     borrow::Cow,
     collections::{BTreeMap, HashSet},
     error::Error,
-    num::NonZeroU16,
+    num::{NonZeroU16, NonZeroUsize},
     time::Duration,
 };
 
@@ -101,6 +101,7 @@ pub struct Upstream {
     responses_token_count_url: Option<Url>,
     messages_token_count_url: Option<Url>,
     request_chat_stream_usage: bool,
+    pub(crate) recovery_probe_model: Option<String>,
     api_key: Option<HeaderValue>,
     bearer: Option<HeaderValue>,
     models: Vec<String>,
@@ -108,6 +109,7 @@ pub struct Upstream {
     weight: NonZeroU16,
     model_weights: BTreeMap<String, NonZeroU16>,
     pub(crate) priority: u16,
+    pub(crate) max_concurrent_requests: Option<NonZeroUsize>,
     timeout: Duration,
 }
 
@@ -154,6 +156,7 @@ impl Upstream {
             responses_token_count_url: None,
             messages_token_count_url: None,
             request_chat_stream_usage: false,
+            recovery_probe_model: None,
             api_key,
             bearer,
             models,
@@ -161,6 +164,7 @@ impl Upstream {
             weight: NonZeroU16::MIN,
             model_weights: BTreeMap::new(),
             priority: 0,
+            max_concurrent_requests: None,
             timeout,
         })
     }
@@ -171,6 +175,23 @@ impl Upstream {
 
     pub fn models(&self) -> &[String] {
         &self.models
+    }
+
+    /// Sets the node-local concurrency ceiling across this instance's models and protocols.
+    pub fn with_max_concurrent_requests(mut self, limit: NonZeroUsize) -> Self {
+        self.max_concurrent_requests = Some(limit);
+        self
+    }
+
+    /// Selects a public model for circuit recovery when the pool's recovery worker is running.
+    pub fn with_recovery_probe_model(mut self, model: String) -> Result<Self, String> {
+        if !self.models.contains(&model) {
+            return Err(
+                "recovery_probe_model must be a public model served by this upstream".into(),
+            );
+        }
+        self.recovery_probe_model = Some(model);
+        Ok(self)
     }
 
     /// Maps the public model IDs in this instance to provider model IDs.
@@ -266,7 +287,8 @@ impl Upstream {
     }
 
     pub async fn probe(&self, protocol: Protocol) -> (Option<u16>, Option<&'static str>) {
-        self.probe_endpoint(Endpoint::generation(protocol)).await
+        self.probe_endpoint(Endpoint::generation(protocol), self.model())
+            .await
     }
 
     pub async fn probe_token_count(
@@ -281,15 +303,15 @@ impl Upstream {
         if self.url(endpoint).is_none() {
             return (None, Some("token_count_unavailable"));
         }
-        self.probe_endpoint(endpoint).await
+        self.probe_endpoint(endpoint, self.model()).await
     }
 
     pub(crate) async fn probe_endpoint(
         &self,
         endpoint: Endpoint,
+        model: &str,
     ) -> (Option<u16>, Option<&'static str>) {
         use serde_json::json;
-        let model = self.model();
         let messages = json!([{"role": "user", "content": "Reply with OK."}]);
         let body = match endpoint {
             Endpoint::ChatCompletions | Endpoint::Messages => json!({

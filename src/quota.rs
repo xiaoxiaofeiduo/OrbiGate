@@ -57,6 +57,8 @@ pub struct QuotaRule {
     #[serde(default)]
     pub models: Vec<String>,
     pub tokens: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<NonZeroU64>,
     pub cost_micros: Option<NonZeroU64>,
     pub currency: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -103,7 +105,7 @@ pub struct QuotaReservation<'a> {
     pub client: &'a str,
     pub model: &'a str,
     pub rules: &'a [QuotaRule],
-    pub input: NonZeroU64,
+    pub input: Option<NonZeroU64>,
     pub output: u128,
     pub price: Option<&'a ModelPrice>,
 }
@@ -122,6 +124,14 @@ impl TenantAccess {
             .filter(|rule| matches!(rule.mode, QuotaMode::Reserve) && rule.applies(client, model))
             .filter_map(|rule| rule.reserve_input_tokens)
             .max()
+    }
+
+    pub(crate) fn reserves_requests(&self, client: &str, model: &str) -> bool {
+        self.rules.iter().any(|rule| {
+            matches!(rule.mode, QuotaMode::Reserve)
+                && rule.requests.is_some()
+                && rule.applies(client, model)
+        })
     }
 
     pub(crate) async fn retry_after(&self, client: &str, model: &str) -> Result<Option<u64>, ()> {

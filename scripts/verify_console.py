@@ -5,10 +5,11 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+from secrets import token_hex
 import socket
 import subprocess
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
 
 from benchmark_gateway import CASES, Fixture, MODEL, Upstream
 from verify_ha import ADMIN_KEY, CLIENT_KEY, eventually, request
@@ -23,11 +24,17 @@ class ConsoleUpstream(Upstream):
             return super().do_POST()
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert request["model"] == "fixture-provider-model", request
+        status = 200
         reply = {"input_tokens": 19}
         if self.path == "/v1/responses/input_tokens":
             reply["object"] = "response.input_tokens"
+            if request["input"] == "exercise active recovery":
+                self.server.ejected.set()
+                status, reply = 503, {"error": {"message": "fixture unavailable"}}
+            elif request["input"] == "Reply with OK." and self.server.ejected.is_set():
+                self.server.probed.set()
         body = json.dumps(reply).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -67,8 +74,8 @@ def run(binary, database_url, upstream, directory):
     console_config(config, upstream.server_port, gateway_port, admin_port)
     env = dict(os.environ, ORBIGATE_CONFIG=str(config), ORBIGATE_LISTEN=f"127.0.0.1:{gateway_port}",
                ORBIGATE_DATABASE_URL=database_url, ORBIGATE_ADMIN_API_KEY=ADMIN_KEY,
-               ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY, RUST_LOG="warn")
-    for name in ("ORBIGATE_UPSTREAM_API_KEY", "ORBIGATE_NODE_STATE_DIR", "ORBIGATE_CREDENTIAL_KEY"):
+               ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY, ORBIGATE_CREDENTIAL_KEY=token_hex(32), RUST_LOG="warn")
+    for name in ("ORBIGATE_UPSTREAM_API_KEY", "ORBIGATE_NODE_STATE_DIR"):
         env.pop(name, None)
 
     with subprocess.Popen([str(binary.resolve())], env=env) as gateway:
@@ -97,6 +104,7 @@ def run(binary, database_url, upstream, directory):
                 env=dict(os.environ, ORBIGATE_CONSOLE_TEST_ADMIN=ADMIN_KEY, ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY),
                 check=True, timeout=90,
             )
+            assert upstream.probed.is_set(), "No recovery probe reached the ejected counting endpoint"
         finally:
             gateway.terminate()
             try:
@@ -114,6 +122,8 @@ def main():
     if not database_url:
         parser.error("set ORBIGATE_TEST_DATABASE_URL to a fresh test database")
     with TemporaryDirectory(prefix="orbigate-console-test-") as path, Fixture(("127.0.0.1", 0), ConsoleUpstream) as upstream:
+        upstream.ejected = Event()
+        upstream.probed = Event()
         worker = Thread(target=upstream.serve_forever)
         worker.start()
         try:

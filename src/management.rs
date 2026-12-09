@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{
-    sync::Mutex,
+    sync::{watch, Mutex},
     time::{interval, MissedTickBehavior},
 };
 use tower::ServiceExt;
@@ -44,7 +44,7 @@ use crate::{
     node_settings::{NodeControl, SavedSettings},
     operator_store::{Operator, Role},
     store::{LogPage, LogQuery, Revision, Store},
-    tenant_store::UsageQuery,
+    tenant_store::{QuotaOverview, UsageQuery},
 };
 
 pub(crate) struct ManagedGateway {
@@ -60,7 +60,7 @@ pub(crate) struct ManagementTasks {
 }
 
 impl ManagementTasks {
-    pub(crate) fn start(self) {
+    pub(crate) fn start(self, shutdown: watch::Receiver<bool>) {
         let config = self.config;
         self.state
             .store
@@ -71,12 +71,20 @@ impl ManagementTasks {
             Duration::from_secs(config.config_sync_interval_secs.get().into()),
         );
         start_heartbeat(&self.state);
+        let updates = self.state.recovery.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                _ = watch_recovery(updates) => {}
+                _ = crate::shutdown_requested(shutdown) => {}
+            }
+        });
     }
 }
 
 struct Management {
     store: Store,
     active: RwLock<Active>,
+    recovery: watch::Sender<Option<UpstreamPool>>,
     updates: Mutex<()>,
     credentials: CredentialScope,
     admin_digest: [u8; 32],
@@ -91,6 +99,7 @@ struct Active {
     router: Router,
     blocked_revision: Option<i64>,
     traffic: TrafficRegistry,
+    upstream_traffic: TrafficRegistry,
 }
 
 type GatewayConfig = Option<(UpstreamPool, AccessControl)>;
@@ -161,12 +170,15 @@ pub(crate) async fn start(
     );
     let (revision, routing) = active;
     let mut traffic = TrafficRegistry::default();
-    let router = build_router(
+    let mut upstream_traffic = TrafficRegistry::default();
+    let (router, pool) = build_router(
         routing,
         revision.metadata.revision,
         observer.clone(),
         &mut traffic,
+        &mut upstream_traffic,
     );
+    let (recovery, _) = watch::channel(pool);
     let state = Arc::new(Management {
         store,
         active: RwLock::new(Active {
@@ -174,7 +186,9 @@ pub(crate) async fn start(
             router,
             blocked_revision: None,
             traffic,
+            upstream_traffic,
         }),
+        recovery,
         updates: Mutex::new(()),
         credentials,
         admin_digest,
@@ -281,14 +295,43 @@ fn activate(state: &Management, revision: Revision, config: GatewayConfig) {
         previous_revision = active.revision.metadata.revision,
         "Gateway configuration activated"
     );
-    active.router = build_router(
+    let Active {
+        traffic,
+        upstream_traffic,
+        ..
+    } = &mut *active;
+    let (router, recovery_pool) = build_router(
         config,
         revision.metadata.revision,
         state.observer.clone(),
-        &mut active.traffic,
+        traffic,
+        upstream_traffic,
     );
+    active.router = router;
     active.revision = revision;
     active.blocked_revision = None;
+    state.recovery.send_replace(recovery_pool);
+}
+
+async fn watch_recovery(mut updates: watch::Receiver<Option<UpstreamPool>>) {
+    loop {
+        let pool = updates.borrow_and_update().clone();
+        let recover = async {
+            if let Some(pool) = pool {
+                pool.run_recovery().await;
+            }
+            std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            biased;
+            changed = updates.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+            _ = recover => {}
+        }
+    }
 }
 
 fn admin_router(state: Arc<Management>) -> Router {
@@ -314,8 +357,11 @@ fn admin_router(state: Arc<Management>) -> Router {
             axum::routing::delete(retire_credential),
         )
         .route("/v1/admin/upstreams/probe", post(probe_upstream))
+        .route("/v1/admin/upstreams/health", get(upstream_health))
         .route("/v1/admin/usage", get(usage))
         .route("/v1/admin/quotas", get(quotas))
+        .route("/v1/admin/quotas/overview", get(quota_overview))
+        .route("/v1/admin/tenant-traffic", get(tenant_traffic))
         .route("/v1/admin/logs/{request_id}", get(log))
         .route("/v1/admin/logs/{request_id}/exchange", get(exchange))
         .route("/v1/admin/logs/{request_id}/bodies/{leg}", get(body))
@@ -355,16 +401,21 @@ fn build_router(
     revision: i64,
     observer: Observer,
     traffic: &mut TrafficRegistry,
-) -> Router {
+    upstream_traffic: &mut TrafficRegistry,
+) -> (Router, Option<UpstreamPool>) {
     match config {
-        Some((pool, access)) => routed_app(
-            pool,
-            access
-                .with_traffic_registry(traffic)
-                .with_revision(revision),
-            observer,
-        ),
-        None => app(),
+        Some((pool, access)) => {
+            let pool = pool.with_traffic_registry(upstream_traffic);
+            let router = routed_app(
+                pool.clone(),
+                access
+                    .with_traffic_registry(traffic)
+                    .with_revision(revision),
+                observer,
+            );
+            (router, Some(pool))
+        }
+        None => (app(), None),
     }
 }
 
@@ -598,6 +649,17 @@ async fn current(State(state): State<Arc<Management>>) -> Json<Revision> {
     Json(state.active.read().unwrap().revision.clone())
 }
 
+async fn upstream_health(State(state): State<Arc<Management>>) -> Json<Value> {
+    let active = state.active.read().unwrap();
+    let pool = state.recovery.borrow();
+    Json(json!({
+        "node_id": state.node_id,
+        "revision": active.revision.metadata.revision,
+        "blocked_revision": active.blocked_revision,
+        "health": pool.as_ref().map(UpstreamPool::health_snapshot)
+    }))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Update {
@@ -737,6 +799,58 @@ async fn quotas(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaOverviewQuery {
+    tenant: String,
+    revision: Option<i64>,
+    #[serde(default)]
+    offset: usize,
+    limit: Option<usize>,
+}
+
+async fn quota_overview(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<QuotaOverviewQuery>,
+) -> AdminResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(25);
+    if query.tenant.trim().is_empty() || !(1..=100).contains(&limit) {
+        return Err(AdminError::BadRequest(
+            "expected a tenant name and limit between 1 and 100".into(),
+        ));
+    }
+    match state
+        .store
+        .quota_overview(&query.tenant, query.revision, query.offset, limit)
+        .await?
+    {
+        QuotaOverview::Page(page) => Ok(Json(page)),
+        QuotaOverview::RevisionChanged(revision) => Err(AdminError::Conflict(revision)),
+        QuotaOverview::UnknownTenant => Err(AdminError::NotFound),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TenantTrafficQuery {
+    tenant: String,
+}
+
+async fn tenant_traffic(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<TenantTrafficQuery>,
+) -> AdminResult<Json<Value>> {
+    if query.tenant.trim().is_empty() {
+        return Err(AdminError::BadRequest("expected a tenant name".into()));
+    }
+    state
+        .store
+        .tenant_traffic(&query.tenant)
+        .await?
+        .map(Json)
+        .ok_or(AdminError::NotFound)
+}
+
 async fn logs(
     State(state): State<Arc<Management>>,
     Query(query): Query<LogQuery>,
@@ -761,10 +875,16 @@ async fn logs(
             "expected valid Unix milliseconds with from_ms earlier than to_ms".into(),
         ));
     }
-    if [&query.client, &query.tenant, &query.model, &query.outcome]
-        .into_iter()
-        .flatten()
-        .any(|value| value.trim().is_empty())
+    if [
+        &query.client,
+        &query.credential_ref,
+        &query.tenant,
+        &query.model,
+        &query.outcome,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|value| value.trim().is_empty())
     {
         return Err(AdminError::BadRequest(
             "log filters must not be blank".into(),
@@ -1128,7 +1248,9 @@ mod tests {
                     router: app(),
                     blocked_revision: None,
                     traffic: TrafficRegistry::default(),
+                    upstream_traffic: TrafficRegistry::default(),
                 }),
+                recovery: watch::channel(None).0,
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default()
                     .credential_scope(&initial, "sync-test-key")
@@ -1206,7 +1328,9 @@ mod tests {
                 store: store.clone(),
                 active: RwLock::new(Active {
                     revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                    upstream_traffic: TrafficRegistry::default(),
                 }),
+                recovery: watch::channel(None).0,
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default().credential_scope(&first, key).unwrap(),
                 admin_digest: Sha256::digest(key.as_bytes()).into(),
@@ -1259,7 +1383,9 @@ mod tests {
                 store: store.clone(),
                 active: RwLock::new(Active {
                     revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                    upstream_traffic: TrafficRegistry::default(),
                 }),
+                recovery: watch::channel(None).0,
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default().credential_scope(&config, owner).unwrap(),
                 admin_digest: Sha256::digest(owner.as_bytes()).into(),
@@ -1289,6 +1415,15 @@ mod tests {
             }
             let change = json!({"expected_revision": 1, "config": {"resilience": {"max_attempts": 2}}});
             let config_path = "/v1/admin/config";
+            let health_path = "/v1/admin/upstreams/health";
+            assert_eq!(send("invalid", Method::GET, health_path, Value::Null).await.status(), StatusCode::UNAUTHORIZED);
+            let health = send(&operators["viewer"].0, Method::GET, health_path, Value::Null).await;
+            assert_eq!(health.status(), StatusCode::OK);
+            assert_eq!(health.headers()[CACHE_CONTROL], "no-store");
+            let body = to_bytes(health.into_body(), 4096).await.unwrap();
+            assert_eq!(serde_json::from_slice::<Value>(&body).unwrap(), json!({
+                "node_id": "test", "revision": 1, "blocked_revision": null, "health": null
+            }));
             assert_eq!(send(&operators["viewer"].0, Method::PUT, config_path, change.clone()).await.status(), StatusCode::FORBIDDEN);
             let upstream_change = json!({"expected_revision": 1, "config": {
                 "upstream": {"base_url": "https://example.invalid/v1", "model": "test", "timeout_secs": 5}

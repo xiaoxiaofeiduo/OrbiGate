@@ -1,9 +1,9 @@
-use std::{io, time::Duration};
+use std::{future::pending, io, time::Duration};
 
 use axum::body::Body;
 use futures_util::stream;
 use reqwest::Response;
-use tokio::time::timeout;
+use tokio::time::{sleep_until, timeout, Instant};
 
 use crate::{
     archive::Leg,
@@ -14,11 +14,21 @@ use crate::{
 };
 
 const MAX_EVENT_BYTES: usize = 1024 * 1024;
+pub(crate) const STREAM_DURATION_EXCEEDED: &str = "stream_duration_exceeded";
+pub(crate) const STREAM_DURATION_MESSAGE: &str = "The stream reached its configured duration limit";
+
+pub(crate) async fn wait_for_deadline(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => sleep_until(deadline).await,
+        None => pending::<()>().await,
+    }
+}
 
 pub(crate) fn body(
     response: Response,
     protocol: Protocol,
     read_timeout: Duration,
+    deadline: Option<Instant>,
     observation: Option<Observation>,
     attempt: HealthAttempt,
 ) -> Body {
@@ -29,7 +39,20 @@ pub(crate) fn body(
         (response, EndEvent::default(), observation, Some(attempt)),
         move |(mut response, mut end, observation, mut attempt)| async move {
             let context = observation.as_deref();
-            let result = timeout(read_timeout, response.chunk()).await;
+            let result = tokio::select! {
+                biased;
+                _ = wait_for_deadline(deadline) => {
+                    if end.finished {
+                        return Ok(None);
+                    }
+                    if let Some(context) = context {
+                        context.outcome(STREAM_DURATION_EXCEEDED);
+                    }
+                    // Dropping the attempt releases the health lease without treating a policy cutoff as an upstream failure.
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, STREAM_DURATION_MESSAGE));
+                }
+                result = timeout(read_timeout, response.chunk()) => result,
+            };
             if !end.finished && !matches!(&result, Ok(Ok(Some(_)))) {
                 if let Some(attempt) = attempt.take() {
                     attempt.finish(false);

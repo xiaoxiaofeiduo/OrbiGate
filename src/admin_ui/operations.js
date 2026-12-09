@@ -1,6 +1,6 @@
 import {el, box, button, tag, card, cardHead, grid, field, read, metrics, amount, time, duration} from "/admin/components.js";
 
-import {t, calendarPeriods, formatNumber as num} from "/admin/i18n.js";
+import {t, calendarPeriods, endpointName as protocolName, isTokenCountEndpoint, formatNumber as num} from "/admin/i18n.js";
 const states = {complete: "complete", partial: "partial", not_attempted: "notAttempted", not_observed: "notObserved",
   not_received: "notReceived", disabled: "disabled", expired: "expired", unavailable: "unavailable",
   queued: "archiveQueued", metadata_only: "metadataOnly", failed: "archiveFailed"};
@@ -13,18 +13,16 @@ const auditActions = {
   "archive.body": "readArchiveBody", "node.stage": "saveNodeSettings", "node.discard": "discardPendingSettings",
   "upstream.probe": "upstreamProbe",
 };
-const tokenCountEndpoints = {responses_input_tokens: "Responses", messages_count_tokens: "Messages"};
-const protocolName = (name) => Object.hasOwn(tokenCountEndpoints, name)
-  ? `${tokenCountEndpoints[name]} · ${t("inputTokenCounting")}`
-  : ({chat_completions: "Chat Completions", responses: "Responses", messages: "Messages"}[name] || name);
 const outcomes = {
   success: "success", upstream_timeout: "upstreamTimeout",
   client_cancelled: "clientCancelled", stream_truncated: "incompleteStream",
   unauthenticated: "unauthenticated", forbidden: "forbidden", upstream_4xx: "upstream4xx",
   upstream_5xx: "upstream5xx", client_error: "clientError", gateway_error: "gatewayError",
   stream_timeout: "streamTimeout", upstream_stream_error: "upstreamStreamError",
+  stream_duration_exceeded: "streamDurationExceeded",
   upstream_incomplete: "upstreamIncomplete", quota_limited: "quotaLimited", rate_limited: "rateLimited",
   concurrency_limited: "concurrencyLimited", upstreams_unavailable: "serviceUnavailableOutcome",
+  upstreams_busy: "upstreamCapacityReached",
   quota_unavailable: "quotaUnavailable", upstream_invalid_response: "invalidUpstreamResponse",
   upstream_connect_error: "upstreamConnectError", upstream_transport_error: "upstreamTransportError",
   request_body_limit_exceeded: "requestBodyLimitExceeded",
@@ -32,19 +30,26 @@ const outcomes = {
   invalid_output_token_limit: "invalidOutputTokenLimit",
   output_token_limit_exceeded: "outputTokenLimitExceeded",
   model_protocol_denied: "modelProtocolDenied",
+  client_suspended: "trafficPaused", tenant_suspended: "trafficTenantPaused",
   upstream_policy_denied: "upstreamPolicyDenied",
   model_rate_limited: "modelRateLimited",
   model_concurrency_limited: "modelConcurrencyLimited",
+  tenant_rate_limited: "tenantRateLimited",
+  tenant_concurrency_limited: "tenantConcurrencyLimited",
   traffic_state_unavailable: "trafficStateUnavailable",
   token_count_unavailable: "tokenCountUnavailable",
 };
 const outcomeName = (name) => Object.hasOwn(outcomes, name) ? t(outcomes[name]) : name;
-const limitOutcomes = ["request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
+const limitOutcomes = ["client_suspended", "tenant_suspended", "stream_duration_exceeded", "request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
   "output_token_limit_exceeded", "rate_limited", "concurrency_limited", "quota_limited", "model_protocol_denied",
-  "model_rate_limited", "model_concurrency_limited", "traffic_state_unavailable", "token_count_unavailable", "upstream_policy_denied"];
+  "model_rate_limited", "model_concurrency_limited", "tenant_rate_limited", "tenant_concurrency_limited", "upstreams_busy",
+  "traffic_state_unavailable", "token_count_unavailable", "upstream_policy_denied"];
 const total = (usage) => usage?.input == null || usage.output == null ? null : BigInt(usage.input) + BigInt(usage.output);
 const archiveState = (state) => Object.hasOwn(states, state) ? t(states[state]) : state || "—";
 const requestPath = (id) => "/logs/" + encodeURIComponent(id);
+const credentialSlot = (record) => record.client_credential_slot === "primary" ? t("primaryCredential")
+  : record.client_credential_slot === "rotation" ? t("rotationCredential") : null;
+const emptyRequestFilters = () => ({client: "", credential_ref: "", tenant: "", model: "", outcome: "", from: "", to: ""});
 
 function queryString(values) {
   return "?" + new URLSearchParams(Object.entries(values).filter(([, value]) => value != null && value !== ""));
@@ -95,7 +100,8 @@ function tokenDistribution(usage) {
 
 function summaryRows(rows) {
   return rows.map((record) => [
-    time(record.started_unix_ms), link(record.request_id, "requests/" + record.request_id), record.model, record.client, record.tenant,
+    time(record.started_unix_ms), link(record.request_id, "requests/" + record.request_id), record.model,
+    box("stack", el("span", record.client), credentialSlot(record) ? el("small", credentialSlot(record)) : null), record.tenant,
     tag(record.status ?? outcomeName(record.outcome), record.outcome === "success" ? "ok" : "bad"),
     num(total(record.usage)), duration(record.sse_first_event_seconds), duration(record.duration_seconds),
   ]);
@@ -106,7 +112,7 @@ function requestGrid(rows) {
 }
 
 export function operationPages(ctx) {
-  let requestFilters = {client: "", tenant: "", model: "", outcome: "", from: "", to: ""};
+  let requestFilters = emptyRequestFilters();
   let usageFilters = {period: "day"};
   const refresh = () => button(t("refresh"), () => ctx.navigate());
 
@@ -129,9 +135,18 @@ export function operationPages(ctx) {
   async function requests(view) {
     const [, id] = view.route.split("/");
     if (id) return requestDetail(view, id);
+    if (view.query.has("credential_ref")) {
+      requestFilters = {...emptyRequestFilters(), client: view.query.get("client") || "", credential_ref: view.query.get("credential_ref")};
+    }
+    const applyFilters = (values) => {
+      requestFilters = values;
+      if (view.query.has("credential_ref")) history.replaceState(history.state, "", "#requests");
+      ctx.navigate();
+    };
     view.heading(t("requestsAndArchives"), refresh());
     const filters = [
       ...[["client", t("client")], ["tenant", t("tenant")], ["model", t("model")]].map(([name, label]) => field(name, label, {value: requestFilters[name]})),
+      field("credential_ref", t("credentialReference"), {value: requestFilters.credential_ref, placeholder: "env:ORBIGATE_CLIENT_KEY"}),
       field("outcome", t("outcome"), {value: requestFilters.outcome, choices: [
         ["", t("all")], ["success", t("success")], ["failed", t("failedRequests")],
         ...limitOutcomes.map((outcome) => [outcome, outcomeName(outcome)]),
@@ -142,8 +157,7 @@ export function operationPages(ctx) {
     const requestTable = box("stack");
     const status = el("p", "", "muted");
     const search = filterForm(filters, (data) => {
-      requestFilters = Object.fromEntries(Object.keys(requestFilters).map((key) => [key, data.get(key).trim()]));
-      ctx.navigate();
+      applyFilters(Object.fromEntries(Object.keys(requestFilters).map((key) => [key, data.get(key).trim()])));
     });
     const requestId = filterForm([field("requestId", t("requestId"), {
       placeholder: t("pasteRequestId"), required: true,
@@ -151,10 +165,7 @@ export function operationPages(ctx) {
     })], (data) => { location.hash = "requests/" + data.get("requestId"); });
     requestId.querySelector("button").textContent = t("openDetails");
     requestId.querySelector("button").classList.remove("primary");
-    search.append(button(t("clear"), () => {
-      requestFilters = {client: "", tenant: "", model: "", outcome: "", from: "", to: ""};
-      ctx.navigate();
-    }));
+    search.append(button(t("clear"), () => applyFilters(emptyRequestFilters())));
     view.main.append(card(t("searchRequests"), box("stack", search, requestId, status)), card(t("requestList"), requestTable));
     const {from, to, ...selected} = requestFilters;
     const bounds = {from_ms: from ? new Date(from).getTime() : null, to_ms: to ? new Date(to).getTime() : null};
@@ -198,10 +209,11 @@ export function operationPages(ctx) {
     ]);
     if (!view.current()) return;
     const usage = record.usage || {};
-    const countOnly = Object.hasOwn(tokenCountEndpoints, record.endpoint);
+    const countOnly = isTokenCountEndpoint(record.endpoint);
     view.main.append(card(null, box("actions request-id", tag(outcomeName(record.outcome), record.outcome === "success" ? "ok" : "bad"),
       el("code", record.request_id, "mono"), tag(record.stream ? "SSE" : "JSON")),
     metrics([[t("model"), record.model], [t("client"), record.client], [t("tenant"), record.tenant], [t("endpoint"), protocolName(record.endpoint)],
+      [t("clientCredential"), [credentialSlot(record), record.client_credential_ref].filter(Boolean).join(" · ") || "—"],
       [t("requestTime"), time(record.started_unix_ms)], [t("httpStatus"), record.status], [t("totalDuration"), duration(record.duration_seconds)],
       [t("sseFirstEvent"), duration(record.sse_first_event_seconds)]], "facts")),
     countOnly ? card(t("inputTokenCounting"), metrics([[t("countedInputTokens"), num(record.counted_input_tokens)]])) :
