@@ -72,13 +72,11 @@ impl UsageAccumulator {
                 output: reported.output_tokens,
             },
             Protocol::Messages => Usage {
-                input: reported
-                    .input_tokens
-                    .zip(reported.cache_read_input_tokens)
-                    .zip(reported.cache_creation_input_tokens)
-                    .and_then(|((input, cached), created)| {
-                        input.checked_add(cached)?.checked_add(created)
-                    }),
+                input: reported.input_tokens.and_then(|input| {
+                    input
+                        .checked_add(reported.cache_read_input_tokens.unwrap_or(0))?
+                        .checked_add(reported.cache_creation_input_tokens.unwrap_or(0))
+                }),
                 input_cache_hit: reported.cache_read_input_tokens,
                 output: reported.output_tokens,
             },
@@ -190,5 +188,33 @@ mod tests {
             br#"{"response":{"usage":{"input_tokens_details":{"cached_tokens":0}}}}"#,
         );
         assert_eq!(usage.usage(Protocol::Responses).input_cache_hit, Some(0));
+    }
+
+    #[test]
+    fn messages_counts_input_with_optional_cache_components() {
+        for (body, expected) in [
+            (
+                br#"{"usage":{"input_tokens":8,"output_tokens":3}}"#.as_slice(),
+                (Some(8), None),
+            ),
+            (
+                br#"{"usage":{"input_tokens":8,"cache_read_input_tokens":3,"cache_creation_input_tokens":null,"output_tokens":3}}"#,
+                (Some(11), Some(3)),
+            ),
+            (
+                br#"{"usage":{"input_tokens":8,"cache_creation_input_tokens":2,"output_tokens":3}}"#,
+                (Some(10), None),
+            ),
+            (
+                br#"{"usage":{"cache_read_input_tokens":3,"output_tokens":3}}"#,
+                (None, Some(3)),
+            ),
+        ] {
+            let mut usage = UsageAccumulator::default();
+            usage.observe(Protocol::Messages, body);
+            let usage = usage.usage(Protocol::Messages);
+            assert_eq!((usage.input, usage.input_cache_hit), expected);
+            assert_eq!(usage.output, Some(3));
+        }
     }
 }

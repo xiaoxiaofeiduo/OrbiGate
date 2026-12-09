@@ -864,7 +864,7 @@ async fn returns_anthropic_error_for_invalid_messages_request() {
 }
 
 #[tokio::test]
-async fn forwards_native_sse_for_all_routes() {
+async fn forwards_native_sse_through_the_terminal_event_for_all_routes() {
     for (route, upstream_route, wire) in [
         (CHAT, CHAT, "data: {\"chunk\":1}\n\ndata: [DONE]\n\n"),
         (
@@ -887,11 +887,15 @@ async fn forwards_native_sse_for_all_routes() {
                         "text/event-stream, application/json"
                     );
                     assert_eq!(request, streaming_payload(route));
-                    event_stream(wire)
+                    let chunks = stream::iter([Ok::<_, Infallible>(Bytes::from(format!(
+                        "{wire}: trailing heartbeat\n\n"
+                    )))])
+                    .chain(stream::pending());
+                    event_stream(Body::from_stream(chunks))
                 },
             ),
         );
-        let response = gateway(mock, Duration::from_secs(2), None)
+        let response = gateway(mock, Duration::from_secs(10), None)
             .await
             .oneshot(streaming_request(route))
             .await
@@ -901,7 +905,13 @@ async fn forwards_native_sse_for_all_routes() {
             response.headers()[header::CONTENT_TYPE],
             "text/event-stream; charset=utf-8"
         );
-        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), wire);
+        assert_eq!(
+            timeout(Duration::from_secs(1), to_bytes(response.into_body(), 4096))
+                .await
+                .unwrap()
+                .unwrap(),
+            wire
+        );
     }
 }
 

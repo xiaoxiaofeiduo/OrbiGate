@@ -48,6 +48,7 @@ impl ClientLimits {
 pub(crate) struct Traffic {
     limits: ClientLimits,
     counters: Arc<Mutex<Counters>>,
+    respect_upstream_retry_after: bool,
 }
 
 /// Reuses node-local counters across published configuration revisions.
@@ -60,6 +61,8 @@ pub struct TrafficRegistry {
 struct Counters {
     active: usize,
     window: Option<Window>,
+    upstream_suspended: bool,
+    upstream_retry_at: Option<Instant>,
 }
 
 struct Window {
@@ -75,6 +78,16 @@ pub enum TrafficDenied {
     ModelConcurrency,
     TenantRate,
     TenantConcurrency,
+    TenantModelRate,
+    TenantModelConcurrency,
+    UpstreamCooldown(u64),
+    Unavailable,
+}
+
+pub(crate) enum UpstreamAdmission {
+    Suspended,
+    Busy,
+    RateLimited(u64),
     Unavailable,
 }
 
@@ -84,8 +97,14 @@ pub(crate) struct LocalPermits {
 }
 
 pub(crate) enum Permits {
-    Local { _permits: LocalPermits },
+    Local {
+        _permits: LocalPermits,
+    },
     Cluster(ClusterPermit),
+    SharedUpstream {
+        _local: LocalPermits,
+        lease: ClusterPermit,
+    },
 }
 
 impl TrafficRegistry {
@@ -119,14 +138,83 @@ impl Traffic {
         &self.limits
     }
 
-    pub(crate) fn active_requests(&self) -> usize {
-        self.counters.lock().unwrap().active
+    pub(crate) fn upstream_status(&self) -> (bool, usize) {
+        let counts = self.counters.lock().unwrap();
+        (counts.upstream_suspended, counts.active)
     }
 
-    pub(crate) fn concurrency_available(&self) -> bool {
-        self.limits
-            .max_concurrent_requests
-            .is_none_or(|limit| self.active_requests() < limit.get())
+    pub(crate) fn with_upstream_retry_after(mut self, enabled: bool) -> Self {
+        self.respect_upstream_retry_after = enabled;
+        self
+    }
+
+    pub(crate) fn upstream_available(&self) -> bool {
+        let counts = self.counters.lock().unwrap();
+        !counts.upstream_suspended
+            && !counts.at_concurrency_limit(&self.limits)
+            && !counts.at_rate_limit(&self.limits, Instant::now())
+            && (!self.respect_upstream_retry_after || counts.upstream_retry_after().is_none())
+    }
+
+    pub(crate) fn requests_in_window(&self) -> u64 {
+        self.counters
+            .lock()
+            .unwrap()
+            .window
+            .as_ref()
+            .filter(|window| window.current(Instant::now()))
+            .map_or(0, |window| window.used)
+    }
+
+    pub(crate) fn upstream_retry_after(&self) -> Option<u64> {
+        if self.respect_upstream_retry_after {
+            self.counters.lock().unwrap().upstream_retry_after()
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn extend_upstream_cooldown(&self, delay: Duration) {
+        if !delay.is_zero() {
+            let until = Instant::now() + delay;
+            let mut counts = self.counters.lock().unwrap();
+            counts.upstream_retry_at = counts.upstream_retry_at.max(Some(until));
+        }
+    }
+
+    pub(crate) fn set_upstream_suspended(&self, suspended: bool) {
+        self.counters.lock().unwrap().upstream_suspended = suspended;
+    }
+
+    pub(crate) fn enter_upstream(
+        &self,
+        count_locally: bool,
+    ) -> Result<LocalPermits, UpstreamAdmission> {
+        let mut counts = self.counters.lock().unwrap();
+        if counts.upstream_suspended {
+            return Err(UpstreamAdmission::Suspended);
+        }
+        if self.respect_upstream_retry_after {
+            if let Some(seconds) = counts.upstream_retry_after() {
+                return Err(UpstreamAdmission::RateLimited(seconds));
+            }
+        }
+        if counts.at_concurrency_limit(&self.limits) {
+            return Err(UpstreamAdmission::Busy);
+        }
+        if count_locally {
+            let now = Instant::now();
+            if counts.at_rate_limit(&self.limits, now) {
+                return Err(UpstreamAdmission::RateLimited(1));
+            }
+            counts.record_admission(now);
+        } else {
+            counts.active += 1;
+        }
+        Ok(LocalPermits {
+            client: self.counters.clone(),
+            model: None,
+        })
     }
 
     pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, TrafficDenied> {
@@ -162,6 +250,14 @@ impl Traffic {
 }
 
 impl Counters {
+    fn upstream_retry_after(&self) -> Option<u64> {
+        let remaining = self
+            .upstream_retry_at?
+            .checked_duration_since(Instant::now())?;
+        (!remaining.is_zero())
+            .then(|| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
+    }
+
     fn at_concurrency_limit(&self, limits: &ClientLimits) -> bool {
         limits
             .max_concurrent_requests
@@ -243,8 +339,8 @@ impl HttpBody for PermittedBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
-        if let Some(Permits::Cluster(lease)) = &mut self.permits {
-            if lease.poll_expired(context).is_ready() {
+        if let Some(permits) = &mut self.permits {
+            if permits.poll_expired(context).is_ready() {
                 if let Some(observation) = &self.observation {
                     observation.outcome(TRAFFIC_STATE_UNAVAILABLE);
                 }
@@ -272,10 +368,19 @@ impl HttpBody for PermittedBody {
 }
 
 impl Permits {
+    fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
+        match self {
+            Self::Cluster(lease) | Self::SharedUpstream { lease, .. } => {
+                lease.poll_expired(context)
+            }
+            Self::Local { .. } => Poll::Pending,
+        }
+    }
+
     pub(crate) async fn expired(permits: &mut Option<Self>) {
         match permits {
-            Some(Self::Cluster(permit)) => std::future::poll_fn(|cx| permit.poll_expired(cx)).await,
-            _ => std::future::pending::<()>().await,
+            Some(permits) => std::future::poll_fn(|cx| permits.poll_expired(cx)).await,
+            None => std::future::pending::<()>().await,
         }
     }
 }

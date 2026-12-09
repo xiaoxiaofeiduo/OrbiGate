@@ -1,5 +1,5 @@
-import {$, el, box, button, tag, card, grid, amount, encode, parse} from "/admin/components.js";
-import {t, locale, languages, setLocale, formatList, formatNumber} from "/admin/i18n.js";
+import {$, el, box, button, tag, card, grid, amount, encode, parse, utcDateTime} from "/admin/components.js";
+import {t, locale, languages, setLocale, endpointName, formatList, formatNumber, tokenCategoryName} from "/admin/i18n.js";
 import {resourcePages} from "/admin/resources.js";
 import {operationPages} from "/admin/operations.js";
 
@@ -201,43 +201,77 @@ function changes(prior, edit) {
     suspended: t("trafficAccess"),
     base_url: t("baseUrl"), anthropic_base_url: t("messagesUrlShort"), model: t("boundModels"), models: t("availableModels"),
     model_aliases: t("modelAliases"), priority: t("upstreamPriority"),
+    model_priorities: t("modelPriorities"),
     weight: t("upstreamWeight"), model_weights: t("modelWeights"),
     token_count_protocols: t("inputTokenCounting"), request_chat_stream_usage: t("requestChatStreamUsage"),
     recovery_probe_model: t("recoveryProbeModel"),
+    isolate_model_failures: t("isolateModelFailures"),
+    fallback_on_rate_limit: t("fallbackOnRateLimit"),
+    retry_after_max_secs: t("retryAfterLimit"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
     rotation_api_key_env: t("rotationCredential"), rotation_credential_id: t("rotationCredential"),
+    primary_key_expires_at: t("primaryKeyExpiresAt"), rotation_key_expires_at: t("rotationKeyExpiresAt"),
     tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
     traffic_scope: t("trafficLimitScope"),
     traffic_limits: t("tenantTrafficLimits"),
+    model_traffic_limits: t("tenantModelTrafficLimits"),
+    request_limits: t("tenantRequestLimits"),
+    model_prices: t("tenantPricingOverride"),
     max_request_body_bytes: t("requestBodyBytesLimit"), max_output_tokens: t("requestOutputTokenLimit"),
     model_output_limits: t("modelOutputLimits"),
     max_stream_duration_secs: t("streamDurationLimit"),
     model_stream_duration_limits: t("modelStreamDurationLimits"),
+    max_stream_first_output_secs: t("streamFirstOutputLimit"),
+    model_stream_first_output_limits: t("modelStreamFirstOutputLimits"),
     model_traffic: t("modelTrafficPolicies"),
+    model_protocols: t("tenantModelProtocols"),
     model_upstreams: t("allowedUpstreams"),
+    model_upstream_priorities: t("tenantUpstreamPriorities"),
     quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
     cached_input_micros_per_million: t("cachedPricePerMillion"), output_micros_per_million: t("outputPricePerMillion"),
     currency: t("currency"), max_attempts: t("maximumAttempts"), consecutive_failures: t("ejectionThreshold"), cooldown_secs: t("cooldown"),
   };
   const rows = [];
   const display = (value, key) => {
+    if (key === "isolate_model_failures" || key === "fallback_on_rate_limit") return t(value ? "enabled" : "disabled");
     if (key === "suspended") return t(value ? "trafficPaused" : "trafficEnabled");
     if (key === "traffic_scope") return t(value === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
     if (key === "weight") return formatNumber(value ?? 1);
     if (value == null) return t("notSet");
+    if (key === "primary_key_expires_at" || key === "rotation_key_expires_at") return utcDateTime(value) + "Z";
     if (key === "traffic_limits") return [
       `${t("requestsPerSecond")} · ${value.requests_per_second ?? t("unlimited")}`,
       `${t("concurrencyLimit")} · ${value.max_concurrent_requests ?? t("unlimited")}`,
     ].join("\n");
+    if (key === "model_traffic_limits") return Object.entries(value).map(([model, limits]) =>
+      `${model}\n${display(limits, "traffic_limits")}`).join("\n");
+    if (key === "request_limits") {
+      const {models, ...defaults} = value;
+      return [[t("allModels"), defaults], ...Object.entries(models || {})].filter(([, limits]) => Object.keys(limits).length)
+        .map(([scope, limits]) => scope + "\n" + Object.entries(limits).map(([name, limit]) =>
+          `${labels[name]} · ${formatNumber(limit)}`).join("\n")).join("\n");
+    }
+    if (key === "model_prices") return Object.entries(value).map(([model, price]) =>
+      `${model} · ${price.currency}\n${t("input")} ${amount(price.input_micros_per_million)} · ${t("cacheHitInput")} ${price.cached_input_micros_per_million == null ? t("sameAsInput") : amount(price.cached_input_micros_per_million)} · ${t("output")} ${amount(price.output_micros_per_million)}`).join("\n");
     if (key === "model_upstreams") return Object.entries(value).map(([model, names]) =>
       `${model} · ${formatList(names)}`).join("\n");
+    if (key === "model_upstream_priorities") return Object.entries(value).map(([model, priorities]) =>
+      `${model}\n${Object.entries(priorities).map(([name, priority]) =>
+        `${name === "default" ? t("defaultInstance") : name} · ${t("upstreamPriorityValue", {priority: formatNumber(priority)})}`
+      ).join("\n")}`).join("\n");
+    if (key === "model_protocols") return Object.entries(value).map(([model, names]) =>
+      `${model} · ${formatList(names.map(endpointName))}`).join("\n");
+    if (key === "model_priorities") return Object.entries(value).map(([model, priority]) =>
+      `${model} · ${t("upstreamPriorityValue", {priority: formatNumber(priority)})}`).join("\n");
     if (key === "model_weights") return Object.entries(value).map(([model, weight]) =>
       `${model} · ${t("upstreamWeightValue", {weight: formatNumber(weight)})}`).join("\n");
     if (key === "model_stream_duration_limits") return Object.entries(value).map(([model, seconds]) =>
       t("modelStreamDurationSummary", {model, seconds: formatNumber(seconds)})).join("\n");
+    if (key === "model_stream_first_output_limits") return Object.entries(value).map(([model, seconds]) =>
+      t("modelStreamFirstOutputSummary", {model, seconds: formatNumber(seconds)})).join("\n");
     if (key === "quotas") return value.map((rule, index) => [
       rule.name || t("numberedRule", {number: index + 1}), {day: t("day"), week: t("week"), month: t("month"), quarter: t("quarter")}[rule.period],
-      rule.tokens == null ? null : numTokens(rule.tokens),
+      rule.tokens == null ? null : `${tokenCategoryName(rule.token_category)} ${formatNumber(rule.tokens)}`,
       rule.requests == null ? null : t("quotaRequestCount", {count: formatNumber(rule.requests)}),
       rule.cost_micros == null ? null : `${amount(rule.cost_micros)} ${rule.currency}`,
       t("scopedClients", {names: scopeNames(rule.clients)}), t("scopedModels", {names: scopeNames(rule.models)}),
@@ -267,7 +301,6 @@ function changes(prior, edit) {
   return rows;
 }
 
-const numTokens = (count) => t("tokenCount", {count: formatNumber(count)});
 const scopeNames = (items) => items?.length ? formatList(items) : t("all");
 
 async function release(view) {

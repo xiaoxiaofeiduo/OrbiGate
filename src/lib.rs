@@ -12,14 +12,16 @@ mod traffic;
 mod upstream;
 mod usage;
 
-pub use access::{AccessControl, ClientAccess, ClientSuspension, ModelTrafficPolicy};
+pub use access::{
+    AccessControl, ClientAccess, ClientSuspension, ModelTrafficPolicy, TenantRequestLimits,
+};
 pub use cluster_traffic::{ClusterAdmission, ClusterTrafficStore, CLUSTER_LEASE_SECONDS};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
 };
 pub use quota::{
     ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaReservation, QuotaRule, QuotaUsage,
-    TenantAccess,
+    TenantAccess, TokenCategory,
 };
 pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;

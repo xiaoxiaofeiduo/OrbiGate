@@ -189,7 +189,13 @@ async fn archives_four_http_legs_and_correlates_usage_and_auth_failures() {
                 assert_eq!(headers[header::AUTHORIZATION], "Bearer provider-test-key");
                 let input: Value = serde_json::from_slice(&body).unwrap();
                 assert_eq!(input["model"], "test-model");
-                ([(header::CONTENT_TYPE, "application/json")], OUTPUT)
+                (
+                    [
+                        ("content-type", "application/json"),
+                        ("x-request-id", "req-fixture-json"),
+                    ],
+                    OUTPUT,
+                )
             },
         ),
     );
@@ -212,10 +218,19 @@ async fn archives_four_http_legs_and_correlates_usage_and_auth_failures() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let id = request_id(&response);
+    assert_eq!(
+        response.headers()["x-upstream-request-id"],
+        "req-fixture-json"
+    );
+    assert_ne!(id, "req-fixture-json");
     assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), OUTPUT);
     let (dir, manifest) = directory.manifest(&id).await;
     assert_eq!(manifest["archive_state"], "complete");
     assert_eq!(manifest["request_id"], id);
+    assert_eq!(
+        manifest["upstream_attempts"][0]["upstream_request_id"],
+        "req-fixture-json"
+    );
     assert_eq!(
         manifest["usage"],
         json!({"input":12,"input_cache_hit":7,"output":4})
@@ -304,8 +319,13 @@ async fn attributes_sse_usage_per_category_once_and_counts_truncation() {
         .route("/v1/messages", post(|axum::Json(input): axum::Json<Value>| async move {
             let start = "event: message_start\ndata: {\"message\":{\"usage\":{\"input_tokens\":5,\"cache_read_input_tokens\":3,\"cache_creation_input_tokens\":2,\"output_tokens\":1}}}\n\n";
             let update = "event: message_delta\ndata: {\"usage\":{\"output_tokens\":4}}\n\n";
-            let stop = if input["max_tokens"] == 8 { "event: message_stop\ndata: {}\n\n" } else { "" };
-            ([(header::CONTENT_TYPE, "text/event-stream")], format!("{start}{update}{stop}"))
+            let body = if input["max_tokens"] == 8 {
+                let stopped = "event: message_delta\ndata: {\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":3}}\n\n";
+                format!("{start}{stopped}{update}event: message_stop\ndata: {{}}\n\n")
+            } else {
+                format!("{start}{update}")
+            };
+            ([(header::CONTENT_TYPE, "text/event-stream")], body)
         }));
     let gateway = gateway(mock, observer.clone()).await;
     for (route, body, complete) in [
@@ -453,7 +473,7 @@ async fn archive_budget_failure_leaves_the_gateway_response_usable() {
 }
 
 #[tokio::test]
-async fn client_disconnect_cancels_upstream_and_records_partial_archive() {
+async fn client_disconnect_keeps_confirmed_usage_and_partial_archive() {
     use axum::body::Bytes;
     use futures_util::{stream, StreamExt};
     use std::{convert::Infallible, future::pending};
@@ -466,7 +486,10 @@ async fn client_disconnect_cancels_upstream_and_records_partial_archive() {
         }
     }
 
-    const FIRST: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n";
+    const FIRST: &str = concat!(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3}}\n\n"
+    );
     let (closed, mut disconnected) = mpsc::unbounded_channel();
     let mock = Router::new().route(
         "/v1/chat/completions",
@@ -513,6 +536,11 @@ async fn client_disconnect_cancels_upstream_and_records_partial_archive() {
     let (path, manifest) = directory.manifest(&id).await;
     assert_eq!(manifest["archive_state"], "partial");
     assert_eq!(manifest["outcome"], "client_cancelled");
+    assert_eq!(manifest["usage_final"], true);
+    assert_eq!(
+        manifest["usage"],
+        json!({"input":8,"input_cache_hit":null,"output":3})
+    );
     for leg in ["upstream_response", "client_response"] {
         assert_eq!(manifest["stages"][leg]["state"], "partial");
         assert_eq!(
@@ -530,6 +558,96 @@ async fn client_disconnect_cancels_upstream_and_records_partial_archive() {
         1
     );
     assert_eq!(sample(&exposition, "orbigate_requests_in_flight", &[]), 0);
+}
+
+#[tokio::test]
+async fn preserves_observed_upstream_bytes_beyond_the_client_terminal_event() {
+    const TERMINAL: &str = "data: [DONE]\n\n";
+    const UPSTREAM_BODY: &str = "data: [DONE]\n\n: trailing heartbeat\n\n";
+    let directory = Directory::new();
+    let observer = Observer::new(Some(ArchiveConfig {
+        directory: directory.0.clone(),
+        retention: Duration::from_secs(3600),
+        max_bytes: 1024 * 1024,
+    }))
+    .unwrap();
+    let mock = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            (
+                [
+                    ("content-type", "text/event-stream"),
+                    ("x-request-id", "req-fixture-sse"),
+                ],
+                UPSTREAM_BODY,
+            )
+        }),
+    );
+    let response = gateway(mock, observer)
+        .await
+        .oneshot(request(
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{}],"stream":true}"#,
+        ))
+        .await
+        .unwrap();
+    let id = request_id(&response);
+    assert_eq!(
+        response.headers()["x-upstream-request-id"],
+        "req-fixture-sse"
+    );
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await.unwrap(),
+        TERMINAL
+    );
+    let (path, manifest) = directory.manifest(&id).await;
+    assert_eq!(manifest["archive_state"], "complete");
+    assert_eq!(
+        manifest["upstream_attempts"][0]["upstream_request_id"],
+        "req-fixture-sse"
+    );
+    assert_eq!(
+        fs::read(path.join("upstream_response.body")).unwrap(),
+        UPSTREAM_BODY.as_bytes()
+    );
+    assert_eq!(
+        fs::read(path.join("client_response.body")).unwrap(),
+        TERMINAL.as_bytes()
+    );
+}
+
+#[tokio::test]
+async fn failed_response_without_final_usage_preserves_provisional_counts() {
+    let directory = Directory::new();
+    let observer = Observer::new(Some(ArchiveConfig {
+        directory: directory.0.clone(),
+        retention: Duration::from_secs(3600),
+        max_bytes: 1024 * 1024,
+    }))
+    .unwrap();
+    let mock = Router::new().route(
+        "/v1/responses",
+        post(|| async {
+            ([(header::CONTENT_TYPE, "text/event-stream")], concat!(
+                "event: response.in_progress\ndata: {\"response\":{\"usage\":{\"input_tokens\":8,\"output_tokens\":2}}}\n\n",
+                "event: response.failed\ndata: {\"response\":{\"status\":\"failed\"}}\n\n"
+            ))
+        }),
+    );
+    let response = gateway(mock, observer)
+        .await
+        .oneshot(request(
+            "/v1/responses",
+            r#"{"model":"test-model","input":"test","stream":true}"#,
+        ))
+        .await
+        .unwrap();
+    let id = request_id(&response);
+    to_bytes(response.into_body(), 4096).await.unwrap();
+    let (_, manifest) = directory.manifest(&id).await;
+    assert_eq!(manifest["outcome"], "upstream_stream_error");
+    assert_eq!(manifest["usage_final"], false);
+    assert_eq!(manifest["usage"]["input"], 8);
 }
 
 #[tokio::test]

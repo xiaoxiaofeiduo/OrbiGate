@@ -1,5 +1,6 @@
 use std::{
     future::Future,
+    num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
@@ -40,6 +41,67 @@ pub trait ClusterTrafficStore: Send + Sync {
     fn renew<'a>(&'a self, id: Uuid, client: &'a str)
         -> BoxFuture<'a, Result<bool, TrafficDenied>>;
     fn release(&self, id: Uuid) -> BoxFuture<'_, ()>;
+
+    fn admit_upstream<'a>(
+        &'a self,
+        _id: Uuid,
+        _upstream: &'a str,
+        _revision: i64,
+        _max_concurrent: Option<NonZeroUsize>,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
+    fn renew_upstream<'a>(
+        &'a self,
+        _id: Uuid,
+        _upstream: &'a str,
+    ) -> BoxFuture<'a, Result<bool, TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
+    fn admit_upstream_with_rate<'a>(
+        &'a self,
+        id: Uuid,
+        upstream: &'a str,
+        revision: i64,
+        max_concurrent: Option<NonZeroUsize>,
+        requests_per_second: Option<NonZeroU32>,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        if requests_per_second.is_some() {
+            Box::pin(async { Err(TrafficDenied::Unavailable) })
+        } else {
+            self.admit_upstream(id, upstream, revision, max_concurrent)
+        }
+    }
+
+    fn release_upstream(&self, _id: Uuid) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
+
+    fn admit_upstream_with_cooldown<'a>(
+        &'a self,
+        _id: Uuid,
+        _upstream: &'a str,
+        _revision: i64,
+        _max_concurrent: Option<NonZeroUsize>,
+        _requests_per_second: Option<NonZeroU32>,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
+    fn defer_upstream<'a>(
+        &'a self,
+        _upstream: &'a str,
+        _delay: Duration,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+}
+
+enum LeaseScope {
+    Client(String),
+    Upstream(String),
 }
 
 pub(crate) struct ClusterPermit {
@@ -54,28 +116,75 @@ impl ClusterPermit {
         request: ClusterAdmission<'_>,
     ) -> Result<Self, TrafficDenied> {
         let id = request.id;
-        let client = request.client.to_owned();
+        let scope = LeaseScope::Client(request.client.to_owned());
         let started = Instant::now();
         timeout(ADMISSION_TIMEOUT, store.admit(request))
             .await
             .map_err(|_| TrafficDenied::Unavailable)??;
+        Ok(Self::start(store, id, scope, started))
+    }
+
+    pub(crate) async fn acquire_upstream(
+        store: &Arc<dyn ClusterTrafficStore>,
+        upstream: &str,
+        revision: i64,
+        max_concurrent: Option<NonZeroUsize>,
+        requests_per_second: Option<NonZeroU32>,
+        respect_retry_after: bool,
+    ) -> Result<Self, TrafficDenied> {
+        let id = Uuid::new_v4();
+        let started = Instant::now();
+        let admission = if respect_retry_after {
+            store.admit_upstream_with_cooldown(
+                id,
+                upstream,
+                revision,
+                max_concurrent,
+                requests_per_second,
+            )
+        } else {
+            store.admit_upstream_with_rate(
+                id,
+                upstream,
+                revision,
+                max_concurrent,
+                requests_per_second,
+            )
+        };
+        timeout(ADMISSION_TIMEOUT, admission)
+            .await
+            .map_err(|_| TrafficDenied::Unavailable)??;
+        Ok(Self::start(
+            store,
+            id,
+            LeaseScope::Upstream(upstream.to_owned()),
+            started,
+        ))
+    }
+
+    fn start(
+        store: &Arc<dyn ClusterTrafficStore>,
+        id: Uuid,
+        scope: LeaseScope,
+        started: Instant,
+    ) -> Self {
         let (stop, stopped) = oneshot::channel();
         let (lose, expired) = oneshot::channel();
         let deadline = Arc::new(Mutex::new(started + LEASE_DURATION));
         tokio::spawn(maintain(
             store.clone(),
             id,
-            client,
+            scope,
             deadline.clone(),
             started + RENEW_AFTER,
             stopped,
             lose,
         ));
-        Ok(Self {
+        Self {
             deadline,
             expired,
             _stop: stop,
-        })
+        }
     }
 
     pub(crate) fn poll_expired(&mut self, context: &mut Context<'_>) -> Poll<()> {
@@ -89,7 +198,7 @@ impl ClusterPermit {
 async fn maintain(
     store: Arc<dyn ClusterTrafficStore>,
     id: Uuid,
-    client: String,
+    scope: LeaseScope,
     deadline: Arc<Mutex<Instant>>,
     mut next: Instant,
     mut stopped: oneshot::Receiver<()>,
@@ -106,10 +215,14 @@ async fn maintain(
         if started >= valid_until {
             break true;
         }
+        let renew = match &scope {
+            LeaseScope::Client(name) => store.renew(id, name),
+            LeaseScope::Upstream(name) => store.renew_upstream(id, name),
+        };
         let renewal = tokio::select! {
             biased;
             _ = &mut stopped => break false,
-            result = timeout_at(valid_until, store.renew(id, &client)) => result,
+            result = timeout_at(valid_until, renew) => result,
         };
         match renewal {
             Ok(Ok(true)) if Instant::now() < valid_until => {
@@ -124,5 +237,9 @@ async fn maintain(
     if expired {
         let _ = lose.send(());
     }
-    let _ = timeout(ADMISSION_TIMEOUT, store.release(id)).await;
+    let release = match scope {
+        LeaseScope::Client(_) => store.release(id),
+        LeaseScope::Upstream(_) => store.release_upstream(id),
+    };
+    let _ = timeout(ADMISSION_TIMEOUT, release).await;
 }

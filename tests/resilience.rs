@@ -19,7 +19,8 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use orbigate::{
     routed_app, AccessControl, ArchiveConfig, ClientAccess, ClientLimits, Observer,
-    PersistenceSinks, Protocol, ResiliencePolicy, Upstream, UpstreamInstance, UpstreamPool,
+    PersistenceSinks, Protocol, ResiliencePolicy, TrafficRegistry, Upstream, UpstreamInstance,
+    UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -245,6 +246,185 @@ async fn upstream_capacity_shares_protocol_slots_and_skips_busy_instances_before
 }
 
 #[tokio::test]
+async fn pausing_an_upstream_blocks_old_routers_and_preserves_live_streams() {
+    let backend = instance(
+        "backend",
+        Router::new().route(
+            CHAT,
+            post(|Json(body): Json<Value>| async move {
+                if body["stream"] != true {
+                    return Json(json!({"backend":"backend"})).into_response();
+                }
+                let chunks = stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                    FIRST_EVENT.as_bytes(),
+                ))])
+                .chain(stream::pending());
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(chunks),
+                )
+                    .into_response()
+            }),
+        ),
+    )
+    .await;
+    let make_pool = |paused, registry: &mut TrafficRegistry| {
+        UpstreamPool::new(vec![UpstreamInstance {
+            name: backend.name.clone(),
+            upstream: backend.upstream.clone().with_suspension(paused),
+            protocols: backend.protocols.clone(),
+        }])
+        .unwrap()
+        .with_traffic_registry(registry)
+    };
+    let router = |pool| {
+        let client =
+            ClientAccess::new("limited".into(), "limited-key", vec!["example".into()]).unwrap();
+        routed_app(
+            pool,
+            AccessControl::new(vec![client]).unwrap(),
+            Observer::new(None).unwrap(),
+        )
+    };
+    let mut registry = TrafficRegistry::default();
+    let old_router = router(make_pool(false, &mut registry));
+    let response = send(&old_router, "limited", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), FIRST_EVENT);
+
+    let paused = make_pool(true, &mut registry);
+    let paused_router = router(paused.clone());
+    for gateway in [&old_router, &paused_router] {
+        let blocked = send(gateway, "limited", false).await;
+        assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(!blocked.headers().contains_key(header::RETRY_AFTER));
+        assert_eq!(
+            json_body(blocked).await["error"]["code"],
+            "upstreams_paused"
+        );
+    }
+    let live = serde_json::to_value(paused.health_snapshot()).unwrap();
+    assert_eq!(live["instances"][0]["suspended"], true);
+    assert_eq!(live["instances"][0]["active_requests"], 1);
+    drop(body);
+    let live = serde_json::to_value(paused.health_snapshot()).unwrap();
+    assert_eq!(live["instances"][0]["active_requests"], 0);
+
+    let resumed = router(make_pool(false, &mut registry));
+    assert_eq!(
+        json_body(send(&resumed, "limited", false).await).await["backend"],
+        "backend"
+    );
+}
+
+#[tokio::test]
+async fn stream_first_output_limit_expires_on_heartbeats_and_releases_admission() {
+    let mock = Router::new().route(CHAT, post(|Json(body): Json<Value>| async move {
+        if body["stream"] != true {
+            return Json(json!({"ok":true})).into_response();
+        }
+        let chunks = match body["messages"][0]["content"].as_str() {
+            Some("headers") => {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                stream::once(async { Ok::<_, std::convert::Infallible>(Bytes::from_static(FIRST_EVENT.as_bytes())) }).boxed()
+            }
+            Some("tool") => stream::iter([Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\"}]}}]}\n\n",
+            ))]).chain(stream::once(async {
+                tokio::time::sleep(Duration::from_millis(1200)).await;
+                Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+            })).boxed(),
+            _ => stream::iter([Ok(Bytes::from_static(
+                b"data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n",
+            ))]).chain(stream::unfold((), |()| async {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                Some((Ok(Bytes::from_static(b": still waiting\n\n")), ()))
+            })).boxed(),
+        };
+        ([(header::CONTENT_TYPE, "text/event-stream")], Body::from_stream(chunks)).into_response()
+    }));
+    let pool = UpstreamPool::new(vec![instance("backend", mock).await])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            consecutive_failures: NonZeroU32::new(1),
+            ..Default::default()
+        });
+    let client = ClientAccess::new("limited".into(), "limited-key", vec!["example".into()])
+        .unwrap()
+        .with_limits(ClientLimits {
+            max_concurrent_requests: NonZeroUsize::new(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_stream_first_output_limits(NonZeroU32::new(3), Default::default())
+        .unwrap()
+        .with_tenant_request_limits(
+            &serde_json::from_value(json!({
+                "models": {"example": {"max_stream_first_output_secs": 1}},
+            }))
+            .unwrap(),
+        );
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(vec![client]).unwrap(), observer);
+    let streamed = |prompt: &str| {
+        gateway.clone().oneshot(
+            Request::post(CHAT).header(header::AUTHORIZATION, "Bearer limited-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"model":"example","messages":[{"role":"user","content":prompt}],"stream":true}).to_string()))
+                .unwrap(),
+        )
+    };
+    let pre_headers = streamed("headers").await.unwrap();
+    assert_eq!(pre_headers.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        json_body(pre_headers).await["error"]["code"],
+        "stream_first_output_timeout"
+    );
+
+    let response = streamed("heartbeat").await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut stream = response.into_body().into_data_stream();
+    assert!(stream.next().await.unwrap().is_ok());
+    assert_eq!(
+        send(&gateway, "limited", false).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Err(error) = stream
+                .next()
+                .await
+                .expect("first output timeout must end the body")
+            {
+                break error;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error
+        .to_string()
+        .contains("configured first output timeout"));
+    drop(stream);
+    assert_eq!(
+        send(&gateway, "limited", false).await.status(),
+        StatusCode::OK
+    );
+
+    let tool_output = streamed("tool").await.unwrap();
+    let body = to_bytes(tool_output.into_body(), 4096).await.unwrap();
+    assert!(body.ends_with(b"data: [DONE]\n\n"));
+    let logged = std::iter::from_fn(|| records.try_recv().ok())
+        .filter(|record| record["outcome"] == "stream_first_output_timeout")
+        .count();
+    assert_eq!(logged, 2);
+}
+
+#[tokio::test]
 async fn stream_duration_limits_bound_active_streams_without_ejecting_the_upstream() {
     let mock = Router::new().route(
         CHAT,
@@ -282,11 +462,14 @@ async fn stream_duration_limits_bound_active_streams_without_ejecting_the_upstre
             ..Default::default()
         })
         .unwrap()
-        .with_stream_duration_limits(
-            NonZeroU32::new(3),
-            [("example".into(), NonZeroU32::MIN)].into(),
-        )
-        .unwrap();
+        .with_stream_duration_limits(NonZeroU32::new(3), Default::default())
+        .unwrap()
+        .with_tenant_request_limits(
+            &serde_json::from_value(json!({
+                "models": {"example": {"max_stream_duration_secs": 1}},
+            }))
+            .unwrap(),
+        );
     let (logs, mut records) = tokio::sync::mpsc::channel(8);
     let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
     let observer =

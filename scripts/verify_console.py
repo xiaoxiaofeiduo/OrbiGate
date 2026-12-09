@@ -25,17 +25,26 @@ class ConsoleUpstream(Upstream):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         assert request["model"] == "fixture-provider-model", request
         status = 200
+        retry_after = None
         reply = {"input_tokens": 19}
         if self.path == "/v1/responses/input_tokens":
             reply["object"] = "response.input_tokens"
             if request["input"] == "exercise active recovery":
                 self.server.ejected.set()
                 status, reply = 503, {"error": {"message": "fixture unavailable"}}
+            elif request["input"] == "exercise upstream rate limit":
+                status, reply = 429, {"error": {"message": "fixture rate limited"}}
+                retry_after = "7"
             elif request["input"] == "Reply with OK." and self.server.ejected.is_set():
                 self.server.probed.set()
         body = json.dumps(reply).encode()
         self.send_response(status)
         self.send_header("Content-Type", "application/json")
+        if self.path == "/v1/responses/input_tokens":
+            self.send_header("X-Request-Id", "req-console-count")
+            self.send_header("X-RateLimit-Remaining-Requests", "17")
+        if retry_after is not None:
+            self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -74,7 +83,8 @@ def run(binary, database_url, upstream, directory):
     console_config(config, upstream.server_port, gateway_port, admin_port)
     env = dict(os.environ, ORBIGATE_CONFIG=str(config), ORBIGATE_LISTEN=f"127.0.0.1:{gateway_port}",
                ORBIGATE_DATABASE_URL=database_url, ORBIGATE_ADMIN_API_KEY=ADMIN_KEY,
-               ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY, ORBIGATE_CREDENTIAL_KEY=token_hex(32), RUST_LOG="warn")
+               ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY, ORBIGATE_CREDENTIAL_KEY=token_hex(32),
+               ORBIGATE_NODE_ID="console-test-node", RUST_LOG="warn")
     for name in ("ORBIGATE_UPSTREAM_API_KEY", "ORBIGATE_NODE_STATE_DIR"):
         env.pop(name, None)
 

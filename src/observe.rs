@@ -30,11 +30,16 @@ use crate::{
     access::CredentialSlot,
     archive::{Archive, Capture, Leg},
     usage::Usage,
-    ClientAccess, ModelPrice, PendingWrite, RecoverySpool,
+    ClientAccess, ModelPrice, PendingWrite, Protocol, RecoverySpool,
 };
 
 #[derive(Clone)]
-pub struct Observer(Arc<Metrics>);
+pub struct Observer(Arc<Metrics>, Option<Arc<RequestOrigin>>);
+
+struct RequestOrigin {
+    node_id: String,
+    config_revision: i64,
+}
 
 pub struct PersistenceSinks {
     pub logs: Sender<Value>,
@@ -246,26 +251,38 @@ impl Observer {
                 }
             }
         });
-        Ok(Self(Arc::new(Metrics {
-            registry,
-            requests,
-            upstream_attempts,
-            duration,
-            headers,
-            first_event,
-            in_flight,
-            tokens,
-            cache_comparable,
-            usage,
-            archive_outcomes,
-            archive,
-            archive_enabled,
-            persistence,
-            recovery,
-            persistence_outcomes,
-            persistence_queue_depth,
-            recovery_bytes,
-        })))
+        Ok(Self(
+            Arc::new(Metrics {
+                registry,
+                requests,
+                upstream_attempts,
+                duration,
+                headers,
+                first_event,
+                in_flight,
+                tokens,
+                cache_comparable,
+                usage,
+                archive_outcomes,
+                archive,
+                archive_enabled,
+                persistence,
+                recovery,
+                persistence_outcomes,
+                persistence_queue_depth,
+                recovery_bytes,
+            }),
+            None,
+        ))
+    }
+
+    /// Labels requests observed by a managed router without changing its shared metrics.
+    pub fn with_request_origin(mut self, node_id: &str, config_revision: i64) -> Self {
+        self.1 = Some(Arc::new(RequestOrigin {
+            node_id: node_id.to_owned(),
+            config_revision,
+        }));
+        self
     }
 
     pub fn persistence_metrics(&self) -> PersistenceMetrics {
@@ -358,6 +375,7 @@ struct Record {
     counted_input_tokens: Option<u64>,
     final_usage: bool,
     usage_limit: bool,
+    archive_requested: bool,
     capture: Option<Arc<Capture>>,
     legs: HashMap<Leg, Stage>,
     attempts: Vec<Attempt>,
@@ -367,6 +385,8 @@ struct Record {
 struct Attempt {
     upstream: Option<String>,
     upstream_model: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    upstream_request_id: Option<String>,
     status: Option<u16>,
     header_seconds: Option<f64>,
     outcome: Option<&'static str>,
@@ -419,10 +439,15 @@ pub(crate) async fn request(
     };
     request.extensions_mut().insert(context.clone());
     let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        "x-request-id",
-        HeaderValue::from_str(&context.id.to_string()).expect("request UUID is a header value"),
-    );
+    let request_id =
+        HeaderValue::from_str(&context.id.to_string()).expect("request UUID is a header value");
+    if endpoint.is_some_and(|endpoint| endpoint.protocol() == Protocol::Messages) {
+        response
+            .headers_mut()
+            .entry("request-id")
+            .or_insert_with(|| request_id.clone());
+    }
+    response.headers_mut().insert("x-request-id", request_id);
     let status = response.status();
     let stream = {
         let mut data = context.data.lock().unwrap();
@@ -463,10 +488,8 @@ pub(crate) fn authenticated(
 ) -> Request {
     {
         let mut data = context.data.lock().unwrap();
-        data.client = Some(client.name().to_owned());
-        data.client_credential_slot = Some(slot.as_str());
-        data.client_credential_ref = client.credential_ref(slot).map(str::to_owned);
-        data.tenant = client.tenant().map(|tenant| tenant.name.clone());
+        identify_client(&mut data, client, slot);
+        data.archive_requested = context.observer.0.archive_enabled;
         data.capture = context
             .observer
             .0
@@ -485,6 +508,23 @@ pub(crate) fn authenticated(
         request = Request::from_parts(parts, tap(body, context.clone(), Leg::ClientRequest, None));
     }
     request
+}
+
+fn identify_client(data: &mut Record, client: &ClientAccess, slot: CredentialSlot) {
+    data.client = Some(client.name().to_owned());
+    data.client_credential_slot = Some(slot.as_str());
+    data.client_credential_ref = client.credential_ref(slot).map(str::to_owned);
+    data.tenant = client.tenant().map(|tenant| tenant.name.clone());
+}
+
+pub(crate) fn expired_credential(
+    context: &Observation,
+    client: &ClientAccess,
+    slot: CredentialSlot,
+) {
+    let mut data = context.data.lock().unwrap();
+    identify_client(&mut data, client, slot);
+    data.outcome = Some("client_credential_expired");
 }
 
 fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) -> Body {
@@ -554,6 +594,7 @@ impl Exchange {
         data.attempts.push(Attempt {
             upstream,
             upstream_model: upstream_model.to_owned(),
+            upstream_request_id: None,
             status: None,
             header_seconds: None,
             outcome: None,
@@ -568,7 +609,12 @@ impl Exchange {
         data.attempts.len()
     }
 
-    pub(crate) fn upstream_headers(&self, status: StatusCode, headers: &HeaderMap) {
+    pub(crate) fn upstream_headers(
+        &self,
+        status: StatusCode,
+        headers: &HeaderMap,
+        request_id: Option<&HeaderValue>,
+    ) {
         let mut data = self.data.lock().unwrap();
         data.upstream_status = Some(status.as_u16());
         data.header_seconds = data
@@ -579,6 +625,9 @@ impl Exchange {
         if let Some(summary) = data.attempts.last_mut() {
             summary.status = Some(status.as_u16());
             summary.header_seconds = header_seconds;
+            summary.upstream_request_id = request_id
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
         }
         drop(data);
         self.head(
@@ -757,7 +806,7 @@ impl Exchange {
 
         let archive_state = if data.capture.is_some() {
             "queued"
-        } else if metrics.archive_enabled && data.client.is_some() {
+        } else if data.archive_requested {
             metrics
                 .archive_outcomes
                 .with_label_values(&["failed"])
@@ -767,8 +816,19 @@ impl Exchange {
         } else {
             "metadata_only"
         };
+        let node_id = self
+            .observer
+            .1
+            .as_ref()
+            .map(|origin| origin.node_id.as_str());
+        let config_revision = self
+            .observer
+            .1
+            .as_ref()
+            .map(|origin| origin.config_revision);
         tracing::info!(
             request_id = %self.id, endpoint = self.endpoint, method = %self.method, stream = mode,
+            node_id, config_revision,
             client = data.client.as_deref(), tenant = data.tenant.as_deref(), model = data.model.as_deref(), upstream = data.upstream.as_deref(),
             client_credential_slot = data.client_credential_slot,
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
@@ -785,6 +845,7 @@ impl Exchange {
         if let Some(sinks) = &metrics.persistence {
             let record = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
+                "node_id": node_id, "config_revision": config_revision,
                 "quota_reservation": data.quota_reservation,
                 "client": data.client, "tenant": data.tenant, "price": data.price, "endpoint": self.endpoint, "method": self.method, "model": data.model,
                 "client_credential_slot": data.client_credential_slot, "client_credential_ref": data.client_credential_ref,
@@ -840,6 +901,7 @@ impl Exchange {
             }
             let queued = archive.finish(capture, json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "tenant": data.tenant, "endpoint": self.endpoint,
+                "node_id": node_id, "config_revision": config_revision,
                 "client_credential_slot": data.client_credential_slot, "client_credential_ref": data.client_credential_ref,
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,

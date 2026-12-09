@@ -27,6 +27,7 @@ impl Default for ResiliencePolicy {
 
 pub(crate) struct Circuit {
     upstream: Arc<str>,
+    model: Option<Arc<str>>,
     endpoint: Endpoint,
     active_recovery: bool,
     state: Mutex<State>,
@@ -69,9 +70,15 @@ struct Lease {
 }
 
 impl Circuit {
-    pub(crate) fn new(upstream: Arc<str>, endpoint: Endpoint, active_recovery: bool) -> Arc<Self> {
+    pub(crate) fn new(
+        upstream: Arc<str>,
+        model: Option<Arc<str>>,
+        endpoint: Endpoint,
+        active_recovery: bool,
+    ) -> Arc<Self> {
         Arc::new(Self {
             upstream,
+            model,
             endpoint,
             active_recovery,
             state: Mutex::new(State::default()),
@@ -173,7 +180,7 @@ impl HealthAttempt {
                 state.opened = None;
                 state.probing = false;
                 state.generation = state.generation.wrapping_add(1);
-                tracing::info!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream returned to service");
+                tracing::info!(upstream = %lease.circuit.upstream, model = lease.circuit.model.as_deref(), protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream returned to service");
             }
         } else {
             state.failures = state.failures.saturating_add(1);
@@ -181,7 +188,7 @@ impl HealthAttempt {
                 state.opened = Some(Instant::now());
                 state.probing = false;
                 state.generation = state.generation.wrapping_add(1);
-                tracing::warn!(upstream = %lease.circuit.upstream, protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream temporarily removed from routing");
+                tracing::warn!(upstream = %lease.circuit.upstream, model = lease.circuit.model.as_deref(), protocol = ?lease.circuit.endpoint.protocol(), endpoint = lease.circuit.endpoint.name(), "Upstream temporarily removed from routing");
             }
         }
     }
@@ -204,7 +211,7 @@ mod tests {
 
     #[test]
     fn permits_only_one_recovery_probe_and_ignores_stale_results() {
-        let circuit = Circuit::new("example".into(), Endpoint::ChatCompletions, false);
+        let circuit = Circuit::new("example".into(), None, Endpoint::ChatCompletions, false);
         let policy = ResiliencePolicy {
             consecutive_failures: NonZeroU32::new(1),
             cooldown: Duration::ZERO,
@@ -230,7 +237,7 @@ mod tests {
 
     #[test]
     fn active_health_snapshot_tracks_cooldown_probe_and_recovery() {
-        let circuit = Circuit::new("example".into(), Endpoint::ChatCompletions, true);
+        let circuit = Circuit::new("example".into(), None, Endpoint::ChatCompletions, true);
         let disabled = ResiliencePolicy::default();
         assert_eq!(circuit.snapshot(disabled).state, CircuitState::Disabled);
         let policy = ResiliencePolicy {

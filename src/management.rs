@@ -66,6 +66,7 @@ impl ManagementTasks {
             .store
             .start_retention(config.log_retention_days, config.body_retention_days);
         self.state.store.start_traffic_cleanup();
+        self.state.store.start_request_log_indexes(shutdown.clone());
         start_config_sync(
             &self.state,
             Duration::from_secs(config.config_sync_interval_secs.get().into()),
@@ -174,6 +175,7 @@ pub(crate) async fn start(
     let (router, pool) = build_router(
         routing,
         revision.metadata.revision,
+        &node_id,
         observer.clone(),
         &mut traffic,
         &mut upstream_traffic,
@@ -303,6 +305,7 @@ fn activate(state: &Management, revision: Revision, config: GatewayConfig) {
     let (router, recovery_pool) = build_router(
         config,
         revision.metadata.revision,
+        &state.node_id,
         state.observer.clone(),
         traffic,
         upstream_traffic,
@@ -399,19 +402,22 @@ async fn build(
 fn build_router(
     config: GatewayConfig,
     revision: i64,
+    node_id: &str,
     observer: Observer,
     traffic: &mut TrafficRegistry,
     upstream_traffic: &mut TrafficRegistry,
 ) -> (Router, Option<UpstreamPool>) {
     match config {
         Some((pool, access)) => {
-            let pool = pool.with_traffic_registry(upstream_traffic);
+            let pool = pool
+                .with_traffic_registry(upstream_traffic)
+                .with_revision(revision);
             let router = routed_app(
                 pool.clone(),
                 access
                     .with_traffic_registry(traffic)
                     .with_revision(revision),
-                observer,
+                observer.with_request_origin(node_id, revision),
             );
             (router, Some(pool))
         }
@@ -650,14 +656,30 @@ async fn current(State(state): State<Arc<Management>>) -> Json<Revision> {
 }
 
 async fn upstream_health(State(state): State<Arc<Management>>) -> Json<Value> {
-    let active = state.active.read().unwrap();
-    let pool = state.recovery.borrow();
-    Json(json!({
-        "node_id": state.node_id,
-        "revision": active.revision.metadata.revision,
-        "blocked_revision": active.blocked_revision,
-        "health": pool.as_ref().map(UpstreamPool::health_snapshot)
-    }))
+    let (mut snapshot, shared) = {
+        let active = state.active.read().unwrap();
+        let pool = state.recovery.borrow();
+        (
+            json!({
+                "node_id": state.node_id,
+                "revision": active.revision.metadata.revision,
+                "blocked_revision": active.blocked_revision,
+                "health": pool.as_ref().map(UpstreamPool::health_snapshot)
+            }),
+            pool.as_ref()
+                .is_some_and(UpstreamPool::has_shared_upstreams),
+        )
+    };
+    if shared {
+        if let Ok(Ok((active, requests, cooldowns))) =
+            tokio::time::timeout(Duration::from_secs(2), state.store.shared_upstream_counts()).await
+        {
+            snapshot["shared_active_requests"] = active;
+            snapshot["shared_requests_in_window"] = requests;
+            snapshot["shared_retry_after_seconds"] = cooldowns;
+        }
+    }
+    Json(snapshot)
 }
 
 #[derive(Deserialize)]
@@ -881,6 +903,9 @@ async fn logs(
         &query.tenant,
         &query.model,
         &query.outcome,
+        &query.node_id,
+        &query.endpoint,
+        &query.attempted_upstream,
     ]
     .into_iter()
     .flatten()
@@ -888,6 +913,11 @@ async fn logs(
     {
         return Err(AdminError::BadRequest(
             "log filters must not be blank".into(),
+        ));
+    }
+    if query.config_revision.is_some_and(|revision| revision <= 0) {
+        return Err(AdminError::BadRequest(
+            "config_revision must be positive".into(),
         ));
     }
     let cursor = query

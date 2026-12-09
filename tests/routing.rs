@@ -1,6 +1,8 @@
 use std::{
     collections::HashMap,
     num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    sync::atomic::{AtomicUsize, Ordering},
+    sync::Arc,
     time::Duration,
 };
 
@@ -13,7 +15,8 @@ use axum::{
 };
 use orbigate::{
     routed_app, AccessControl, ClientAccess, ClientLimits, ModelTrafficPolicy, Observer,
-    PersistenceSinks, Protocol, ResiliencePolicy, Upstream, UpstreamInstance, UpstreamPool,
+    PersistenceSinks, Protocol, ResiliencePolicy, TrafficRegistry, Upstream, UpstreamInstance,
+    UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -333,6 +336,385 @@ async fn priority_prefers_healthy_primaries_then_falls_back_with_the_backup_mode
         record["upstream_attempts"][1]["upstream_model"],
         "backup-model"
     );
+}
+
+#[tokio::test]
+async fn preserves_rate_limit_hints_and_only_falls_back_when_enabled_and_allowed() {
+    let limited = |uri: axum::http::Uri| async move {
+        let status = StatusCode::TOO_MANY_REQUESTS;
+        match uri.path() {
+            CHAT => (
+                status,
+                [(header::RETRY_AFTER, "17")],
+                Json(json!({"provider":"limited"})),
+            )
+                .into_response(),
+            RESPONSES => (
+                status,
+                [(header::RETRY_AFTER, "Fri, 31 Dec 1999 23:59:59 GMT")],
+                Json(json!({"provider":"limited"})),
+            )
+                .into_response(),
+            _ => (status, [(header::RETRY_AFTER, "9")], "plain provider limit").into_response(),
+        }
+    };
+    let provider = Router::new()
+        .route(CHAT, post(limited))
+        .route(RESPONSES, post(limited))
+        .route(MESSAGES, post(limited));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, provider).await.unwrap() });
+
+    for enabled in [false, true] {
+        let primary = UpstreamInstance {
+            name: "primary".into(),
+            upstream: Upstream::new(
+                format!("http://{address}/v1").parse().unwrap(),
+                None,
+                "shared".into(),
+                Duration::from_secs(2),
+                None,
+            )
+            .unwrap()
+            .with_rate_limit_fallback(enabled),
+            protocols: Protocol::ALL.to_vec(),
+        };
+        let mut backup = backend("backup", &["shared"], &Protocol::ALL, StatusCode::OK).await;
+        backup.upstream = backup.upstream.with_priority(10);
+        let pool = UpstreamPool::new(vec![primary, backup])
+            .unwrap()
+            .with_resilience(ResiliencePolicy {
+                max_attempts: NonZeroUsize::new(2).unwrap(),
+                consecutive_failures: NonZeroU32::new(1),
+                ..Default::default()
+            });
+        let gateway = gateway_with_pool(pool.clone(), &["shared"], Observer::new(None).unwrap());
+        for (path, retry_after) in [
+            (CHAT, "17"),
+            (RESPONSES, "Fri, 31 Dec 1999 23:59:59 GMT"),
+            (MESSAGES, "9"),
+        ] {
+            let response = send(&gateway, path, "shared", false).await;
+            if enabled {
+                assert_eq!(response.status(), StatusCode::OK);
+                assert!(!response.headers().contains_key(header::RETRY_AFTER));
+                assert_eq!(json_body(response).await["instance"], "backup");
+                let response = send(&gateway, path, "shared", true).await;
+                assert_eq!(response.status(), StatusCode::OK);
+                let events = to_bytes(response.into_body(), 4096).await.unwrap();
+                assert!(std::str::from_utf8(&events)
+                    .unwrap()
+                    .contains("\"instance\":\"backup\""));
+            } else {
+                assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(response.headers()[header::RETRY_AFTER], retry_after);
+                let body = json_body(response).await;
+                if path == MESSAGES {
+                    assert_eq!(body["error"]["type"], "rate_limit_error");
+                } else {
+                    assert_eq!(body["provider"], "limited");
+                }
+            }
+        }
+        let client = ClientAccess::new("restricted".into(), "gateway-key", vec!["shared".into()])
+            .unwrap()
+            .with_model_upstreams([("shared".into(), vec!["primary".into()])].into())
+            .unwrap();
+        let restricted = routed_app(
+            pool,
+            AccessControl::new(vec![client]).unwrap(),
+            Observer::new(None).unwrap(),
+        );
+        let limited = send(&restricted, CHAT, "shared", false).await;
+        assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(limited.headers()[header::RETRY_AFTER], "17");
+    }
+}
+
+#[tokio::test]
+async fn upstream_local_rate_counts_requests_across_models_and_protocols() {
+    let models = ["shared", "other"];
+    let mut primary = backend("primary", &models, &Protocol::ALL, StatusCode::OK).await;
+    primary.upstream = primary
+        .upstream
+        .with_requests_per_second(NonZeroU32::new(1));
+    let mut backup = backend("backup", &models, &Protocol::ALL, StatusCode::OK).await;
+    backup.upstream = backup.upstream.with_priority(10);
+    let normal = ClientAccess::new(
+        "normal".into(),
+        "gateway-key",
+        models.map(String::from).into(),
+    )
+    .unwrap();
+    let restricted = ClientAccess::new("restricted".into(), "restricted-key", vec!["other".into()])
+        .unwrap()
+        .with_model_upstreams([("other".into(), vec!["primary".into()])].into())
+        .unwrap();
+    let pool = UpstreamPool::new(vec![primary, backup]).unwrap();
+    let gateway = routed_app(
+        pool.clone(),
+        AccessControl::new(vec![normal, restricted]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+
+    let admitted = send(&gateway, CHAT, "shared", false).await;
+    assert_eq!(json_body(admitted).await["instance"], "primary");
+    let blocked = send_as(&gateway, RESPONSES, "other", false, "restricted-key").await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(blocked.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        json_body(blocked).await["error"]["code"],
+        "upstreams_rate_limited"
+    );
+    let routed = send(&gateway, RESPONSES, "other", false).await;
+    assert_eq!(json_body(routed).await["instance"], "backup");
+    let snapshot = serde_json::to_value(pool.health_snapshot()).unwrap();
+    let primary_capacity = snapshot["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|instance| instance["instance"] == "primary")
+        .unwrap();
+    assert_eq!(primary_capacity["requests_in_window"], 1);
+    assert_eq!(primary_capacity["active_requests"], 0);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let resumed = send_as(&gateway, RESPONSES, "other", false, "restricted-key").await;
+    assert_eq!(json_body(resumed).await["instance"], "primary");
+}
+
+#[tokio::test]
+async fn upstream_retry_after_cools_all_endpoints_and_survives_routing_publication() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let mock = {
+        let attempts = attempts.clone();
+        let respond = move || {
+            let attempts = attempts.clone();
+            async move {
+                if attempts.fetch_add(1, Ordering::Relaxed) == 0 {
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "60")],
+                        Json(json!({"error": "limited"})),
+                    )
+                        .into_response()
+                } else {
+                    Json(json!({"instance": "primary"})).into_response()
+                }
+            }
+        };
+        Router::new()
+            .route(CHAT, post(respond.clone()))
+            .route(RESPONSES, post(respond))
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    let primary = Upstream::new(
+        format!("http://{address}/v1").parse().unwrap(),
+        None,
+        "shared".into(),
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap()
+    .with_retry_after_limit(NonZeroU32::new(2));
+    let backup = backend("backup", &["shared"], &Protocol::ALL, StatusCode::OK).await;
+    let pool = || {
+        UpstreamPool::new(vec![
+            UpstreamInstance {
+                name: "primary".into(),
+                upstream: primary.clone(),
+                protocols: Protocol::ALL.to_vec(),
+            },
+            UpstreamInstance {
+                name: "backup".into(),
+                upstream: backup.upstream.clone().with_priority(10),
+                protocols: Protocol::ALL.to_vec(),
+            },
+        ])
+        .unwrap()
+    };
+    let app_for_pool = |pool| {
+        let unrestricted =
+            ClientAccess::new("general".into(), "gateway-key", vec!["shared".into()]).unwrap();
+        let restricted =
+            ClientAccess::new("restricted".into(), "restricted-key", vec!["shared".into()])
+                .unwrap()
+                .with_model_upstreams([("shared".into(), vec!["primary".into()])].into())
+                .unwrap();
+        routed_app(
+            pool,
+            AccessControl::new(vec![unrestricted, restricted]).unwrap(),
+            Observer::new(None).unwrap(),
+        )
+    };
+    let mut registry = TrafficRegistry::default();
+    let original = app_for_pool(pool().with_traffic_registry(&mut registry));
+    let response = send(&original, CHAT, "shared", false).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()[header::RETRY_AFTER], "60");
+    let revised = pool().with_traffic_registry(&mut registry);
+    let snapshot = serde_json::to_value(revised.health_snapshot()).unwrap();
+    let primary_capacity = snapshot["instances"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|instance| instance["instance"] == "primary")
+        .unwrap();
+    assert!(primary_capacity["rate_limit_remaining_secs"]
+        .as_u64()
+        .is_some_and(|seconds| (1..=2).contains(&seconds)));
+    let gateway = app_for_pool(revised);
+
+    let blocked = send_as(&gateway, RESPONSES, "shared", false, "restricted-key").await;
+    assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert!((1..=2).contains(
+        &blocked.headers()[header::RETRY_AFTER]
+            .to_str()
+            .unwrap()
+            .parse::<u64>()
+            .unwrap()
+    ));
+    assert_eq!(
+        json_body(blocked).await["error"]["code"],
+        "upstreams_rate_limited"
+    );
+    let response = send(&gateway, RESPONSES, "shared", false).await;
+    assert_eq!(json_body(response).await["instance"], "backup");
+    assert_eq!(attempts.load(Ordering::Relaxed), 1);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let response = send(&gateway, CHAT, "shared", false).await;
+    assert_eq!(json_body(response).await["instance"], "primary");
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn model_priorities_choose_different_primaries_and_order_fallbacks() {
+    let models = ["interactive", "batch"];
+    let (mut a, mut b, mut failed) = tokio::join!(
+        backend("a", &models, &Protocol::ALL, StatusCode::OK),
+        backend("b", &models, &Protocol::ALL, StatusCode::OK),
+        backend(
+            "failed",
+            &models,
+            &Protocol::ALL,
+            StatusCode::SERVICE_UNAVAILABLE
+        ),
+    );
+    a.upstream = a.upstream.with_priority(5);
+    b.upstream = b
+        .upstream
+        .with_priority(10)
+        .with_model_priorities([("batch".into(), 1)].into())
+        .unwrap();
+    failed.upstream = failed
+        .upstream
+        .with_priority(20)
+        .with_model_priorities([("batch".into(), 0)].into())
+        .unwrap();
+    let pool = UpstreamPool::new(vec![a, b, failed])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        });
+    let (logs, mut recorded) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = gateway_with_pool(pool, &models, observer);
+
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        for (model, expected) in [("interactive", &["a"][..]), ("batch", &["failed", "b"][..])] {
+            let response = send(&gateway, path, model, false).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await["instance"].as_str(),
+                expected.last().copied()
+            );
+            let record = recorded.try_recv().unwrap();
+            let attempts: Vec<_> = record["upstream_attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|attempt| attempt["upstream"].as_str().unwrap())
+                .collect();
+            assert_eq!(attempts, expected);
+        }
+    }
+}
+
+#[tokio::test]
+async fn tenant_priorities_select_distinct_primaries_and_keep_fallback_within_client_grants() {
+    let models = ["shared"];
+    let (mut a, mut b, mut failed) = tokio::join!(
+        backend("a", &models, &Protocol::ALL, StatusCode::OK),
+        backend("b", &models, &Protocol::ALL, StatusCode::OK),
+        backend(
+            "failed",
+            &models,
+            &Protocol::ALL,
+            StatusCode::SERVICE_UNAVAILABLE
+        ),
+    );
+    a.upstream = a.upstream.with_priority(5);
+    b.upstream = b.upstream.with_priority(10);
+    failed.upstream = failed.upstream.with_priority(20);
+    let pool = UpstreamPool::new(vec![a, b, failed])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        });
+    let create =
+        |name: &str, key: &str| ClientAccess::new(name.into(), key, vec!["shared".into()]).unwrap();
+    let preferred = [("shared".into(), [("b".into(), 1)].into())].into();
+    let fallback = [(
+        "shared".into(),
+        [("a".into(), 10), ("b".into(), 1), ("failed".into(), 0)].into(),
+    )]
+    .into();
+    let access = AccessControl::new(vec![
+        create("global", "global-key"),
+        create("preferred", "preferred-key").with_tenant_upstream_priorities(&preferred),
+        create("fallback", "fallback-key").with_tenant_upstream_priorities(&fallback),
+        create("restricted", "restricted-key")
+            .with_tenant_upstream_priorities(&fallback)
+            .with_model_upstreams([("shared".into(), vec!["a".into()])].into())
+            .unwrap(),
+    ])
+    .unwrap();
+    access.validate_upstream_policies(&pool).unwrap();
+    let (logs, mut recorded) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, access, observer);
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        for (key, expected) in [
+            ("global-key", &["a"][..]),
+            ("preferred-key", &["b"][..]),
+            ("fallback-key", &["failed", "b"][..]),
+            ("restricted-key", &["a"][..]),
+        ] {
+            let response = send_as(&gateway, path, "shared", false, key).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(
+                json_body(response).await["instance"].as_str(),
+                expected.last().copied()
+            );
+            let record = recorded.try_recv().unwrap();
+            let attempts: Vec<_> = record["upstream_attempts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|attempt| attempt["upstream"].as_str().unwrap())
+                .collect();
+            assert_eq!(attempts, expected);
+        }
+    }
 }
 
 #[tokio::test]
@@ -694,6 +1076,111 @@ async fn balances_upstreams_by_default_and_model_weights_for_each_protocol() {
                 2
             );
             assert!(selected[..3].iter().any(|instance| instance == minority));
+        }
+    }
+}
+
+#[tokio::test]
+async fn isolates_ejected_routes_by_public_model_and_endpoint_when_enabled() {
+    let models = ["unhealthy", "healthy"];
+    let protocols = [Protocol::ChatCompletions, Protocol::Responses];
+    let router = Router::new()
+        .route(
+            CHAT,
+            post(|Json(request): Json<Value>| async move {
+                let status = if request["model"] == "unhealthy" {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    StatusCode::OK
+                };
+                (status, Json(json!({"instance":"primary"})))
+            }),
+        )
+        .route(
+            RESPONSES,
+            post(|| async { Json(json!({"instance":"primary"})) }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    for isolate in [false, true] {
+        let primary = UpstreamInstance {
+            name: "primary".into(),
+            upstream: Upstream::with_models(
+                format!("http://{address}/v1").parse().unwrap(),
+                None,
+                models.iter().map(|model| (*model).into()).collect(),
+                Duration::from_secs(2),
+                None,
+            )
+            .unwrap()
+            .with_model_failure_isolation(isolate)
+            .with_recovery_probe_model("unhealthy".into())
+            .unwrap(),
+            protocols: protocols.to_vec(),
+        };
+        let mut backup = backend("backup", &models, &protocols, StatusCode::OK).await;
+        backup.upstream = backup.upstream.with_priority(10);
+        let pool = UpstreamPool::new(vec![primary, backup])
+            .unwrap()
+            .with_resilience(ResiliencePolicy {
+                consecutive_failures: NonZeroU32::new(1),
+                cooldown: Duration::from_secs(60),
+                ..Default::default()
+            });
+        let gateway = gateway_with_pool(pool.clone(), &models, Observer::new(None).unwrap());
+        assert_eq!(
+            send(&gateway, CHAT, "unhealthy", false).await.status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            json_body(send(&gateway, CHAT, "unhealthy", false).await).await["instance"],
+            "backup"
+        );
+        assert_eq!(
+            json_body(send(&gateway, CHAT, "healthy", false).await).await["instance"],
+            if isolate { "primary" } else { "backup" }
+        );
+        assert_eq!(
+            json_body(send(&gateway, RESPONSES, "unhealthy", false).await).await["instance"],
+            "primary"
+        );
+
+        let restricted =
+            ClientAccess::new("direct".into(), "gateway-key", vec!["unhealthy".into()])
+                .unwrap()
+                .with_model_upstreams([("unhealthy".into(), vec!["primary".into()])].into())
+                .unwrap();
+        let restricted = routed_app(
+            pool.clone(),
+            AccessControl::new(vec![restricted]).unwrap(),
+            Observer::new(None).unwrap(),
+        );
+        assert_eq!(
+            json_body(send(&restricted, CHAT, "unhealthy", false).await).await["error"]["code"],
+            "upstreams_unavailable"
+        );
+
+        let snapshot = serde_json::to_value(pool.health_snapshot()).unwrap();
+        let primary_chat: Vec<_> = snapshot["endpoints"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["instance"] == "primary" && item["endpoint"] == "chat_completions")
+            .collect();
+        if isolate {
+            assert_eq!(primary_chat.len(), 2);
+            assert_eq!(primary_chat[0]["model"], "healthy");
+            assert_eq!(primary_chat[0]["state"], "available");
+            assert!(primary_chat[0]["recovery_probe_model"].is_null());
+            assert_eq!(primary_chat[1]["model"], "unhealthy");
+            assert_eq!(primary_chat[1]["state"], "cooldown");
+            assert_eq!(primary_chat[1]["recovery_probe_model"], "unhealthy");
+        } else {
+            assert_eq!(primary_chat.len(), 1);
+            assert!(primary_chat[0].get("model").is_none());
+            assert_eq!(primary_chat[0]["state"], "cooldown");
         }
     }
 }

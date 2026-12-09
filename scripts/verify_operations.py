@@ -4,7 +4,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
-from http.client import HTTPConnection
+from http.client import HTTPConnection, HTTPException
 import json
 from pathlib import Path
 import sys
@@ -23,7 +23,7 @@ CASES = [(path, streaming) for path in PROTOCOLS for streaming in (False, True)]
 
 
 def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=None,
-           output_tokens=None, prompt_repetitions=16, require_stream_usage=False):
+           output_tokens=None, prompt_repetitions=16, require_stream_usage=False, omit_message_cache_usage=False):
     payload, terminal = PROTOCOLS[path]
     payload = deepcopy(payload)
     prompt = "Gateway operations verification. " * prompt_repetitions
@@ -35,6 +35,8 @@ def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=No
         payload["max_output_tokens" if path == "/v1/responses" else "max_tokens"] = output_tokens
     if require_stream_usage:
         payload["fixture_require_stream_usage"] = True
+    if omit_message_cache_usage:
+        payload["fixture_omit_message_cache_usage"] = True
     body = json.dumps(dict(payload, model=model, stream=streaming, verification_tag=uuid4().hex,
                            fixture_delay=delay)).encode()
     connection = HTTPConnection("127.0.0.1", port, timeout=12)
@@ -67,7 +69,7 @@ def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=No
         connection.close()
 
 
-def publish(lab, edit):
+def publish(lab, edit, *, wait_for="ab"):
     code, _, active = lab.admin("a")
     assert code == 200, active
     edit(active["config"])
@@ -75,8 +77,9 @@ def publish(lab, edit):
         "expected_revision": active["revision"], "config": active["config"],
     })
     assert code == 200, updated
-    for node in "ab":
+    for node in wait_for:
         lab.wait_node(node, updated["revision"])
+    return updated["revision"]
 
 
 def set_quotas(lab, *rules):
@@ -146,6 +149,14 @@ def sql(lab, query):
                        "-U", "orbigate", "-d", "orbigate", command=query)
 
 
+def request_log(lab, node, request_id):
+    path = "/logs/" + request_id
+    eventually("the request is logged", lambda: lab.admin(node, path)[0] == 200)
+    code, _, record = lab.admin(node, path)
+    assert code == 200, record
+    return record
+
+
 def stored(lab, request_ids):
     ids = ",".join("'" + str(UUID(value)) + "'" for value in request_ids)
     result = sql(lab, """
@@ -196,6 +207,8 @@ def verify_mixed(lab, count, concurrency):
 
 def verify_failures(lab, count):
     set_quotas(lab, {"period": "month", "mode": "enforce", "models": QUOTA_MODELS, "tokens": 1000})
+    code, _, active = lab.admin("a")
+    assert code == 200, active
     route = "/v1/chat/completions"
     streams = []
     for node in "ab":
@@ -225,8 +238,6 @@ def verify_failures(lab, count):
                    lambda: staged(node, [unrestricted[node]["id"], item.request_id]), seconds=35)
     lab.compose("kill", "-s", "SIGKILL", "gateway-a", "gateway-b")
     lab.compose("up", "-d", "--no-build", "--wait", "postgres", "gateway-a", "gateway-b")
-    code, _, active = lab.admin("a")
-    assert code == 200
     for node in "ab":
         lab.wait_node(node, active["revision"])
     ids = [row["id"] for row in unrestricted.values()] + [item.request_id for item in streams]
@@ -296,6 +307,78 @@ def verify_request_limits(lab):
                    for row in burst), burst
     print("Both nodes applied the published payload and output limits, model protocol grants and model rate.",
           flush=True)
+
+
+def verify_enforced_quota_revision(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    route = "/v1/chat/completions"
+    limited, unrestricted = "quota-revision-fixture", "quota-timeout-control"
+
+    def configure(config):
+        upstream = config["upstream"]
+        upstream.update(model=None, models=[*(upstream["models"] or [upstream["model"]]), limited, unrestricted])
+        config["access"]["clients"][0]["models"].extend((limited, unrestricted))
+        config["access"]["clients"][0].pop("tenant", None)
+        config["access"]["tenants"]["verification"]["quotas"] = []
+
+    def enforce(config):
+        config["access"]["clients"][0]["tenant"] = "verification"
+        config["access"]["tenants"]["verification"]["quotas"] = [
+            {"period": "day", "mode": "enforce", "models": [limited], "requests": 4},
+        ]
+
+    def set_limit(config, limit):
+        config["access"]["tenants"]["verification"]["quotas"][0]["requests"] = limit
+
+    previous = publish(lab, configure)
+    lab.only("b")
+    active_revision = publish(lab, enforce, wait_for="")
+    stale = invoke(lab.proxy, route, model=limited, output_tokens=32)
+    assert (stale["node"], stale["status"], stale["error"]) == ("b", 503, "quota_unavailable"), stale
+    record = request_log(lab, "b", stale["id"])
+    assert record["config_revision"] == previous and record["upstream_attempts"] == [], record
+    unaffected = invoke(lab.proxy, route, model=unrestricted, output_tokens=32)
+    assert (unaffected["node"], unaffected["status"]) == ("b", 200), unaffected
+    lab.wait_node("b", active_revision)
+
+    lab.only("a")
+    seeded = invoke(lab.proxy, route, model=limited, output_tokens=32)
+    assert (seeded["node"], seeded["status"]) == ("a", 200), seeded
+    request_log(lab, "a", seeded["id"])
+
+    # Use a newly applied revision to start within the peer's normal sync interval.
+    publish(lab, lambda config: set_limit(config, 3))
+    lab.only("b")
+    updated = publish(lab, lambda config: set_limit(config, 1), wait_for="")
+    stale = invoke(lab.proxy, route, model=limited, output_tokens=32)
+    assert (stale["node"], stale["status"], stale["error"]) == ("b", 503, "quota_unavailable"), stale
+    record = request_log(lab, "b", stale["id"])
+    assert record["config_revision"] == updated - 1 and record["upstream_attempts"] == [], record
+    lab.wait_node("b", updated)
+    blocked = invoke(lab.proxy, route, model=limited, output_tokens=32)
+    assert (blocked["node"], blocked["status"], blocked["error"]) == ("b", 429, "quota_exceeded"), blocked
+
+    lab.compose("pause", "postgres")
+    try:
+        pending = invoke(lab.proxy, route, model=limited, output_tokens=32)
+        assert (pending["node"], pending["status"], pending["error"]) == ("b", 503, "quota_unavailable"), pending
+        assert pending["latency_ms"] < 3500, pending
+        unaffected = invoke(lab.proxy, route, model=unrestricted, output_tokens=32)
+        assert (unaffected["node"], unaffected["status"]) == ("b", 200), unaffected
+    finally:
+        lab.compose("unpause", "postgres")
+    eventually("enforced quota resumes after the database returns",
+               lambda: invoke(lab.proxy, route, model=limited, output_tokens=32)["status"] == 429)
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print(f"Enforced quota: the stale peer held first-time enforcement and tightening, then timed out after "
+          f"{pending['latency_ms']:.0f} ms with the database paused. Unrestricted traffic completed.", flush=True)
 
 
 def verify_hot_reload_limits(lab):
@@ -456,28 +539,239 @@ def verify_cluster_traffic(lab):
           flush=True)
 
 
+def verify_quota_aggregation_axes(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    first, second = "quota-scope-one", "quota-scope-two"
+    route = "/v1/chat/completions"
+
+    def configure(config):
+        upstream = config["upstream"]
+        upstream.update(model=None, models=[*(upstream["models"] or [upstream["model"]]), first, second])
+        access = config["access"]
+        access["clients"][0]["models"].extend((first, second))
+        filters = {"mode": "reserve", "clients": ["verification"], "models": [first, second], "requests": 1}
+        access["tenants"]["verification"]["quotas"] = [
+            dict(filters, period="day", aggregation="per_client"),
+            dict(filters, period="week", aggregation="per_model"),
+        ]
+
+    def balances(node, model):
+        query = urlencode({"tenant": "verification", "client": "verification", "model": model})
+        code, _, result = lab.admin(node, "/quotas?" + query)
+        assert code == 200, result
+        return [(row["requests_used"], row["exceeded"]) for row in result["status"]]
+
+    def reject_on_b(model):
+        result = invoke(lab.proxy, route, model=model, output_tokens=32)
+        assert (result["node"], result["status"], result["error"]) == ("b", 429, "quota_exceeded"), result
+        assert request_log(lab, "b", result["id"])["upstream_attempts"] == []
+
+    publish(lab, configure)
+    lab.only("a")
+    used = invoke(lab.proxy, route, model=first, output_tokens=32)
+    assert (used["node"], used["status"]) == ("a", 200), used
+    request_log(lab, "a", used["id"])
+    lab.only("b")
+    assert balances("b", second) == [(1, True), (0, False)]
+    reject_on_b(second)
+
+    publish(lab, lambda config: config["access"]["tenants"]["verification"]["quotas"][0].update(requests=2))
+    lab.only("b")
+    assert balances("b", first) == [(1, False), (1, True)]
+    reject_on_b(first)
+    used = invoke(lab.proxy, route, model=second, output_tokens=32)
+    assert (used["node"], used["status"]) == ("b", 200), used
+    request_log(lab, "b", used["id"])
+    assert balances("a", second) == [(2, True), (1, True)]
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print("Quota aggregation: both nodes enforced independent weekly model limits and one shared daily client balance.",
+          flush=True)
+
+
+def verify_messages_optional_usage(lab):
+    model = "messages-optional-usage"
+    route = "/v1/messages"
+
+    def configure(config):
+        upstream = config["upstream"]
+        upstream.update(model=None, models=[*(upstream["models"] or [upstream["model"]]), model])
+        access = config["access"]
+        access["clients"][0]["models"].append(model)
+        access["model_prices"][model] = dict(access["model_prices"]["blue"], cached_input_micros_per_million=None)
+        access["tenants"]["verification"]["quotas"].append({
+            "period": "day", "mode": "reserve", "models": [model], "token_category": "input",
+            "tokens": 14, "reserve_input_tokens": 8,
+        })
+
+    publish(lab, configure)
+    for count, (node, streaming) in enumerate((("a", False), ("b", True)), start=1):
+        lab.only(node)
+        result = invoke(lab.proxy, route, streaming, model=model, output_tokens=8, omit_message_cache_usage=True)
+        assert (result["node"], result["status"]) == (node, 200), result
+        record = request_log(lab, node, result["id"])
+        assert record["usage_final"] and record["usage"] == {"input": 6, "input_cache_hit": None, "output": 3}, record
+        peer = "b" if node == "a" else "a"
+        row = usage(lab, peer)[model]
+        fields = ("requests", "input_tokens", "output_tokens", "missing_cache_hit_requests", "priced_requests", "cost_micros")
+        assert tuple(row[field] for field in fields) == (count, 6 * count, 3 * count, count, count, 12 * count), row
+
+    query = urlencode({"tenant": "verification", "client": "verification", "model": model})
+    for node in "ab":
+        code, _, report = lab.admin(node, "/quotas?" + query)
+        assert code == 200, report
+        balance = report["status"][-1]
+        assert (balance["tokens_used"], balance["tokens_reserved"]) == (12, 0), balance
+    code, headers, blocked = request(lab.proxy, route, method="POST", data=dict(PROTOCOLS[route][0], model=model))
+    assert (headers["x-orbigate-node"], code, blocked["error"]["type"]) == ("b", 429, "rate_limit_error"), blocked
+    assert int(headers["retry-after"]) > 0, headers
+    record = request_log(lab, "b", headers["x-request-id"])
+    assert record["outcome"] == "quota_limited" and record["upstream_attempts"] == [], record
+    print("Messages optional usage: both nodes settled input quotas and cost from JSON and SSE with missing cache reporting.",
+          flush=True)
+
+
+def verify_quota_dispatch_expiry(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    model = "quota-dispatch-fixture"
+    route = "/v1/chat/completions"
+
+    def configure(config):
+        upstream = config["upstream"]
+        upstream.update(model=None, models=[*(upstream["models"] or [upstream["model"]]), model], traffic_scope="cluster")
+        access = config["access"]
+        access["clients"][0]["models"].append(model)
+        access["tenants"]["verification"]["quotas"] = [
+            {"period": "quarter", "mode": "reserve", "models": [model], "requests": 1, "tokens": 8,
+             "token_category": "input", "reserve_input_tokens": 8},
+        ]
+
+    publish(lab, configure)
+    lab.only("a")
+    tag = uuid4().hex
+    payload = dict(PROTOCOLS[route][0], model=model, max_tokens=32, stream=False, verification_tag=tag)
+
+    # Hold upstream admission after the quota transaction commits so the killed node cannot dispatch.
+    lock = "hashtextextended('default', 1477612595424279281)"
+    pending = ("SELECT count(*) FROM orbigate_quota_reservations WHERE model = 'quota-dispatch-fixture' "
+               "AND dispatch_by > now()")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        held = pool.submit(sql, lab, f"BEGIN; SELECT pg_advisory_xact_lock({lock}); SELECT pg_sleep(8); COMMIT;")
+        eventually("the fixture holds the upstream admission lock",
+                   lambda: sql(lab, f"SELECT pg_try_advisory_xact_lock({lock})") == "f", seconds=5)
+        abandoned = pool.submit(request, lab.proxy, route, method="POST", data=payload, raw=True)
+        eventually("node a reserved quota before dispatch", lambda: sql(lab, pending) == "1", seconds=2)
+        lab.compose("kill", "-s", "SIGKILL", "gateway-a")
+        try:
+            status, _, _ = abandoned.result()
+        except (OSError, HTTPException):
+            pass
+        else:
+            assert status in (502, 503), status
+        assert sql(lab, pending) == "1"
+        assert request(lab.fixture, "/?tag=" + tag)[2]["calls"] == 0
+        lab.only("b")
+        blocked = invoke(lab.proxy, route, model=model, output_tokens=32)
+        assert (blocked["node"], blocked["status"], blocked["error"]) == ("b", 429, "quota_exceeded"), blocked
+        held.result()
+
+    query = urlencode({"tenant": "verification", "client": "verification", "model": model})
+
+    def released():
+        code, _, report = lab.admin("b", "/quotas?" + query)
+        return code == 200 and report["status"][0]["requests_reserved"] == 0
+
+    eventually("the abandoned pre-dispatch reservation expires on the peer", released, seconds=35)
+    admitted = invoke(lab.proxy, route, model=model, output_tokens=32)
+    assert (admitted["node"], admitted["status"]) == ("b", 200), admitted
+    assert len(request_log(lab, "b", admitted["id"])["upstream_attempts"]) == 1
+    lab.compose("up", "-d", "--no-build", "--wait", "gateway-a")
+    lab.wait_node("a", active["revision"] + 1)
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print("Quota dispatch: a node killed before forwarding made zero upstream calls, and its peer reclaimed the budget.",
+          flush=True)
+
+
+def verify_final_usage_on_truncation(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    model = "quota-final-usage-fixture"
+
+    def configure(config):
+        upstream = config["upstream"]
+        upstream.update(model=None, models=[*(upstream["models"] or [upstream["model"]]), model])
+        access = config["access"]
+        access["clients"][0]["models"].append(model)
+        access["model_prices"][model] = access["model_prices"]["blue"]
+        access["tenants"]["verification"]["quotas"] = [
+            {"period": "day", "mode": "reserve", "models": [model], "tokens": 25,
+             "currency": "CNY", "cost_micros": 35, "reserve_input_tokens": 8},
+        ]
+
+    publish(lab, configure)
+    query = urlencode({"tenant": "verification", "client": "verification", "model": model})
+    for count, (node, route) in enumerate(zip("ab", ("/v1/chat/completions", "/v1/messages")), start=1):
+        lab.only(node)
+        streamed = Stream(lab.proxy, route, node, model, delay=0.1, output_tokens=5, truncate_after_usage=True)
+        streamed.finish(False)
+        peer = "b" if node == "a" else "a"
+        record = request_log(lab, peer, streamed.request_id)
+        assert record["outcome"] == "stream_truncated" and record["usage_final"], record
+        assert record["usage"] == {"input": 8, "input_cache_hit": 2, "output": 3}, record
+        code, _, report = lab.admin(peer, "/quotas?" + query)
+        assert code == 200, report
+        balance = report["status"][0]
+        assert (balance["tokens_used"], balance["tokens_reserved"]) == (11 * count, 0), balance
+        assert (balance["cost_micros_used"], balance["cost_micros_reserved"]) == (13 * count, 0), balance
+        assert usage(lab, peer)[model]["interrupted_stream_requests"] == count
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print("Final SSE usage: both truncated streams settled tokens and cost from verified usage frames.", flush=True)
+
+
 def verify_quota_reservations(lab):
     model = "violet"
     route = "/v1/chat/completions"
     rule = {"period": "week", "mode": "reserve", "reserve_input_tokens": 8,
             "models": [model], "tokens": 32, "cost_micros": 30, "currency": "CNY"}
 
-    def configure(config, rules):
+    def configure(config, rules, selected_model=model):
         source = config["upstream"]
         models = source["models"] or [source["model"]]
-        source.update(model=None, models=list(dict.fromkeys([*models, *QUOTA_MODELS, "amber", model])))
+        source.update(model=None, models=list(dict.fromkeys([*models, *QUOTA_MODELS, "amber", selected_model])))
         access = config["access"]
         client = access["clients"][0]
         client["models"] = config["upstream"]["models"]
         client.pop("traffic_scope", None)
-        access["model_prices"][model] = access["model_prices"]["blue"]
+        access["model_prices"][selected_model] = access["model_prices"]["blue"]
         access["tenants"]["verification"]["quotas"] = rules
 
-    def status(node, rule_index=0):
-        query = urlencode({"tenant": "verification", "client": "verification", "model": model})
+    def balances(node, selected_model=model):
+        query = urlencode({"tenant": "verification", "client": "verification", "model": selected_model})
         code, _, report = lab.admin(node, "/quotas?" + query)
         assert code == 200, report
-        return report["status"][rule_index]
+        return report["status"]
+
+    def status(node):
+        return balances(node)[0]
 
     publish(lab, lambda config: configure(config, [rule]))
     lab.only("a")
@@ -519,12 +813,45 @@ def verify_quota_reservations(lab):
     pending = status("a")
     assert (pending["tokens_used"], pending["tokens_reserved"]) == (22, 16), pending
 
+    categorized_model = "cobalt"
+    categories = [
+        {"token_category": "input", "tokens": 16, "reserve_input_tokens": 8},
+        {"token_category": "cached_input", "tokens": 8, "reserve_input_tokens": 8},
+        {"token_category": "output", "tokens": 12},
+    ]
+    publish(lab, lambda config: configure(config, [
+        dict(category, period="day", mode="reserve", models=[categorized_model]) for category in categories
+    ], categorized_model))
+
+    def category_totals(node):
+        return [(rule["tokens_used"], rule["tokens_reserved"]) for rule in balances(node, categorized_model)]
+
+    lab.only("a")
+    categorized = Stream(lab.proxy, route, "a", categorized_model, delay=5, output_tokens=4)
+    try:
+        lab.only("b")
+        assert category_totals("b") == [(0, 8), (0, 8), (0, 4)]
+        blocked = invoke(lab.proxy, route, model=categorized_model, output_tokens=4)
+        assert (blocked["node"], blocked["status"], blocked["error"], blocked["retry_after"]) == (
+            "b", 429, "quota_exceeded", "1",
+        ), blocked
+        assert request_log(lab, "b", blocked["id"])["upstream_attempts"] == []
+        categorized.finish(True)
+    finally:
+        categorized.connection.close()
+    eventually("each category settles on both nodes",
+               lambda: all(category_totals(node) == [(8, 0), (2, 0), (3, 0)] for node in "ab"))
+    print("Categorized quotas: both nodes tracked separate input, cached input, and output reservations; "
+          "the peer rejected a request while the cached-input balance was held.", flush=True)
+
     publish(lab, lambda config: configure(config, [
         {"period": "quarter", "mode": "reserve", "reserve_input_tokens": 8, "models": [model], "tokens": 52},
     ]))
     lab.only("a")
     lost = Stream(lab.proxy, route, "a", model, delay=8, output_tokens=6)
     try:
+        assert sql(lab, "SELECT dispatch_by IS NULL FROM orbigate_quota_reservations "
+                        f"WHERE request_id = '{UUID(lost.request_id)}'") == "t"
         lab.only("b")
         lab.compose("kill", "-s", "SIGKILL", "gateway-a")
         lost.finish(False)
@@ -639,8 +966,8 @@ def verify_weighted_routing(lab):
         for node in "ab":
             check_share(node, "blue", {"alpha": 2, "beta": 6})
         active_stream.finish(True)
-        code, _, state = request(lab.fixture, "/?tag=" + active_stream.tag)
-        assert code == 200 and state == {"calls": 1, "finished": True}, state
+        eventually("the fixture finished the weighted SSE once", lambda:
+                   request(lab.fixture, "/?tag=" + active_stream.tag)[2] == {"calls": 1, "finished": True})
     finally:
         active_stream.connection.close()
 
@@ -694,13 +1021,6 @@ def verify_upstream_policies(lab):
         }
         access["clients"][0]["model_upstreams"] = {"green": ["tenant-isolated"]}
 
-    def log_for(node, request_id):
-        path = "/logs/" + request_id
-        eventually("the route policy decision is logged", lambda: lab.admin(node, path)[0] == 200)
-        code, _, record = lab.admin(node, path)
-        assert code == 200, record
-        return record
-
     publish(lab, configure)
     lab.only("a")
     old = Stream(lab.proxy, route, "a", "blue", delay=10, output_tokens=32)
@@ -713,15 +1033,15 @@ def verify_upstream_policies(lab):
             for model in QUOTA_MODELS:
                 row = invoke(lab.proxy, route, model=model, delay=0, output_tokens=32)
                 assert row["node"] == node and row["status"] == 200, row
-                assert log_for(node, row["id"])["upstream"] == "tenant-isolated"
+                assert request_log(lab, node, row["id"])["upstream"] == "tenant-isolated"
             for path in ("/v1/responses", "/v1/responses/input_tokens"):
                 code, headers, denied = request(lab.proxy, path, method="POST", data={"model": "blue", "input": "Hello"})
                 assert code == 403 and denied["error"]["code"] == "upstream_policy_denied", denied
-                assert log_for(node, headers["x-request-id"])["upstream_attempts"] == []
+                assert request_log(lab, node, headers["x-request-id"])["upstream_attempts"] == []
         old.finish(True)
-        assert log_for("b", old.request_id)["upstream"] == "shared-primary"
-        code, _, state = request(lab.fixture, "/?tag=" + old.tag)
-        assert code == 200 and state == {"calls": 1, "finished": True}, state
+        assert request_log(lab, "b", old.request_id)["upstream"] == "shared-primary"
+        eventually("the fixture finished the original route SSE once", lambda:
+                   request(lab.fixture, "/?tag=" + old.tag)[2] == {"calls": 1, "finished": True})
     finally:
         old.connection.close()
 
@@ -742,11 +1062,11 @@ def verify_upstream_policies(lab):
         lab.only(node)
         failed = invoke(lab.proxy, route, model="blue", output_tokens=32, delay=0)
         assert failed["node"] == node and failed["status"] == 502, failed
-        attempts = log_for(node, failed["id"])["upstream_attempts"]
+        attempts = request_log(lab, node, failed["id"])["upstream_attempts"]
         assert [attempt["upstream"] for attempt in attempts] == ["tenant-isolated"], attempts
         unavailable = invoke(lab.proxy, route, model="blue", output_tokens=32, delay=0)
         assert unavailable["status"] == 503, unavailable
-        assert log_for(node, unavailable["id"])["upstream_attempts"] == []
+        assert request_log(lab, node, unavailable["id"])["upstream_attempts"] == []
 
     def restore(config):
         config.clear()
@@ -755,6 +1075,164 @@ def verify_upstream_policies(lab):
     publish(lab, restore)
     print("Upstream policies: both nodes enforced inherited and client-specific routes, rejected an out-of-scope publish, "
           "preserved an in-flight SSE, and blocked fallback outside the policy.", flush=True)
+
+
+def verify_terminal_releases_shared_capacity(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    route = "/v1/chat/completions"
+
+    def configure(config):
+        config["upstream"].update(traffic_scope="cluster", max_concurrent_requests=1)
+        config["access"]["clients"][0].update(traffic_scope="cluster", max_concurrent_requests=1)
+        config["access"]["tenants"]["verification"]["quotas"] = []
+
+    def upstream_active():
+        code, _, report = lab.admin("b", "/upstreams/health")
+        assert code == 200, report
+        return report["shared_active_requests"].get("default", 0)
+
+    publish(lab, configure)
+    lab.only("a")
+    streamed = Stream(lab.proxy, route, "a", "blue", delay=1.5, output_tokens=32, linger_after_terminal=True)
+    try:
+        assert upstream_active() == 1
+        streamed.finish(True)
+        assert request(lab.fixture, "/?tag=" + streamed.tag)[2] == {"calls": 1, "finished": False}
+        eventually("the terminal event releases the shared upstream slot", lambda: upstream_active() == 0, seconds=2)
+        lab.only("b")
+        admitted = invoke(lab.proxy, route, model="blue", output_tokens=32)
+        assert (admitted["node"], admitted["status"]) == ("b", 200), admitted
+        assert request(lab.fixture, "/?tag=" + streamed.tag)[2] == {"calls": 1, "finished": False}
+        assert request_log(lab, "b", streamed.request_id)["outcome"] == "success"
+    finally:
+        streamed.connection.close()
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print("SSE completion: both shared slots were reusable while the first upstream connection lingered.", flush=True)
+
+
+def verify_shared_upstream_capacity(lab):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    original = active["config"]
+    route = "/v1/chat/completions"
+
+    def configure(config):
+        source = config.pop("upstream")
+        models = list(dict.fromkeys([*(source["models"] or [source["model"]]), *QUOTA_MODELS]))
+        source.update(model=None, models=models)
+        config["upstreams"] = [
+            dict(source, name="shared-primary", priority=0, traffic_scope="cluster", max_concurrent_requests=1),
+            dict(source, name="backup", priority=10),
+        ]
+        client = config["access"]["clients"][0]
+        client["models"] = list(dict.fromkeys([*client["models"], *QUOTA_MODELS]))
+        client["model_upstreams"] = {"green": ["shared-primary"]}
+        config["access"]["tenants"]["verification"]["quotas"] = []
+
+    def occupancy(node):
+        code, _, report = lab.admin(node, "/upstreams/health")
+        assert code == 200 and "shared_active_requests" in report, report
+        return report["shared_active_requests"].get("shared-primary", 0)
+
+    publish(lab, configure)
+    lab.only("a")
+    stream = Stream(lab.proxy, route, "a", "blue", delay=6, output_tokens=32)
+    try:
+        lab.only("b")
+        assert occupancy("b") == 1
+        rejected = invoke(lab.proxy, route, model="green", output_tokens=32)
+        assert (rejected["node"], rejected["status"], rejected["error"], rejected["retry_after"]) == (
+            "b", 503, "upstreams_busy", "1",
+        ), rejected
+        assert request_log(lab, "b", rejected["id"])["upstream_attempts"] == []
+        fallback = invoke(lab.proxy, route, model="blue", output_tokens=32)
+        assert (fallback["node"], fallback["status"]) == ("b", 200), fallback
+        assert request_log(lab, "b", fallback["id"])["upstream"] == "backup"
+        publish(lab, lambda config: config["resilience"].update(max_attempts=2))
+        assert occupancy("b") == 1
+        stream.finish(True)
+    finally:
+        stream.connection.close()
+    eventually("normal SSE releases its shared upstream slot", lambda: occupancy("b") == 0)
+
+    lab.only("b")
+    revoked = Stream(lab.proxy, route, "b", "green", delay=20, output_tokens=32)
+    try:
+        assert occupancy("a") == 1
+        expired = sql(lab, "UPDATE orbigate_upstream_leases SET expires_at = now() - interval '1 second' "
+                            "WHERE upstream = 'shared-primary' AND expires_at > now()")
+        assert expired == "UPDATE 1", expired
+        revoked.finish(False)
+        assert request_log(lab, "a", revoked.request_id)["outcome"] == "traffic_state_unavailable"
+    finally:
+        revoked.connection.close()
+    lab.only("a")
+    recovered = invoke(lab.proxy, route, model="green", output_tokens=32)
+    assert (recovered["node"], recovered["status"]) == ("a", 200), recovered
+    assert request_log(lab, "a", recovered["id"])["upstream"] == "shared-primary"
+
+    def configure_rate(config):
+        config["upstreams"][0].update(max_concurrent_requests=None, requests_per_second=1)
+
+    publish(lab, configure_rate)
+    lab.only("a")
+    # Start early in the database's window so both nodes compete for the same slot.
+    sql(lab, "SELECT pg_sleep(1.05 - mod(extract(epoch FROM clock_timestamp()), 1)::double precision)")
+    admitted = invoke(lab.proxy, route, model="green", output_tokens=32)
+    assert (admitted["node"], admitted["status"]) == ("a", 200), admitted
+    lab.only("b")
+    rate_limited = invoke(lab.proxy, "/v1/responses", model="green", output_tokens=32)
+    assert (rate_limited["node"], rate_limited["status"], rate_limited["error"], rate_limited["retry_after"]) == (
+        "b", 429, "upstreams_rate_limited", "1",
+    ), rate_limited
+    assert request_log(lab, "b", rate_limited["id"])["upstream_attempts"] == []
+    eventually("the peer can use the upstream after the request window resets",
+               lambda: invoke(lab.proxy, route, model="green", output_tokens=32)["status"] == 200)
+
+    def configure_cooldown(config):
+        config["upstreams"][0].update(requests_per_second=None, retry_after_max_secs=6)
+
+    publish(lab, configure_cooldown)
+    lab.only("b")
+    stream = Stream(lab.proxy, route, "b", "green", delay=4, output_tokens=32)
+    try:
+        lab.only("a")
+        code, headers, body = request(lab.proxy, route, method="POST", data=dict(
+            PROTOCOLS[route][0], model="green", stream=False, max_tokens=32, verification_tag=uuid4().hex,
+            fixture_rate_limited=True,
+        ))
+        assert (code, headers.get("x-orbigate-node"), headers.get("retry-after")) == (429, "a", "17"), body
+        lab.only("b")
+        code, _, health = lab.admin("b", "/upstreams/health")
+        assert code == 200 and 1 <= health["shared_retry_after_seconds"]["shared-primary"] <= 6, health
+        cooling = invoke(lab.proxy, route, model="green", output_tokens=32)
+        assert (cooling["node"], cooling["status"], cooling["error"]) == ("b", 429, "upstreams_rate_limited"), cooling
+        assert 1 <= int(cooling["retry_after"]) <= 6, cooling
+        assert request_log(lab, "b", cooling["id"])["upstream_attempts"] == []
+        fallback = invoke(lab.proxy, route, model="blue", output_tokens=32)
+        assert (fallback["node"], fallback["status"]) == ("b", 200), fallback
+        assert request_log(lab, "b", fallback["id"])["upstream"] == "backup"
+        stream.finish(True)
+    finally:
+        stream.connection.close()
+    eventually("the peer can use the upstream after the shared Retry-After expires",
+               lambda: invoke(lab.proxy, route, model="green", output_tokens=32)["status"] == 200)
+
+    def restore(config):
+        config.clear()
+        config.update(original)
+
+    publish(lab, restore)
+    print("Shared upstream limits: peer occupancy, fallback and policy rejection, live SSE across publication, "
+          "stream cancellation on lease loss, a shared rate window, and shared Retry-After with live SSE all passed.",
+          flush=True)
 
 
 def main():
@@ -772,12 +1250,19 @@ def main():
             verify_quotas(lab)
             verify_mixed(lab, args.requests, args.concurrency)
             verify_failures(lab, args.requests)
+            verify_enforced_quota_revision(lab)
             verify_request_limits(lab)
             verify_hot_reload_limits(lab)
             verify_cluster_traffic(lab)
             verify_token_endpoints(lab)
             verify_weighted_routing(lab)
             verify_upstream_policies(lab)
+            verify_shared_upstream_capacity(lab)
+            verify_terminal_releases_shared_capacity(lab)
+            verify_quota_aggregation_axes(lab)
+            verify_messages_optional_usage(lab)
+            verify_quota_dispatch_expiry(lab)
+            verify_final_usage_on_truncation(lab)
             verify_quota_reservations(lab)
         except Exception:
             print(lab.compose("logs", "--tail", "12"), file=sys.stderr)

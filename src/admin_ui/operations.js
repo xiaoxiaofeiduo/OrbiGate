@@ -17,12 +17,17 @@ const outcomes = {
   success: "success", upstream_timeout: "upstreamTimeout",
   client_cancelled: "clientCancelled", stream_truncated: "incompleteStream",
   unauthenticated: "unauthenticated", forbidden: "forbidden", upstream_4xx: "upstream4xx",
+  client_credential_expired: "clientCredentialExpired",
   upstream_5xx: "upstream5xx", client_error: "clientError", gateway_error: "gatewayError",
   stream_timeout: "streamTimeout", upstream_stream_error: "upstreamStreamError",
   stream_duration_exceeded: "streamDurationExceeded",
+  stream_first_output_timeout: "streamFirstOutputTimeout",
   upstream_incomplete: "upstreamIncomplete", quota_limited: "quotaLimited", rate_limited: "rateLimited",
   concurrency_limited: "concurrencyLimited", upstreams_unavailable: "serviceUnavailableOutcome",
   upstreams_busy: "upstreamCapacityReached",
+  upstreams_paused: "upstreamsPaused",
+  upstream_rate_limited: "upstreamRateLimit",
+  upstreams_rate_limited: "upstreamsRateLimited",
   quota_unavailable: "quotaUnavailable", upstream_invalid_response: "invalidUpstreamResponse",
   upstream_connect_error: "upstreamConnectError", upstream_transport_error: "upstreamTransportError",
   request_body_limit_exceeded: "requestBodyLimitExceeded",
@@ -36,20 +41,28 @@ const outcomes = {
   model_concurrency_limited: "modelConcurrencyLimited",
   tenant_rate_limited: "tenantRateLimited",
   tenant_concurrency_limited: "tenantConcurrencyLimited",
+  tenant_model_rate_limited: "tenantModelRateLimited",
+  tenant_model_concurrency_limited: "tenantModelConcurrencyLimited",
   traffic_state_unavailable: "trafficStateUnavailable",
   token_count_unavailable: "tokenCountUnavailable",
 };
 const outcomeName = (name) => Object.hasOwn(outcomes, name) ? t(outcomes[name]) : name;
-const limitOutcomes = ["client_suspended", "tenant_suspended", "stream_duration_exceeded", "request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
+const limitOutcomes = ["client_suspended", "tenant_suspended", "client_credential_expired", "stream_duration_exceeded", "stream_first_output_timeout", "request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
   "output_token_limit_exceeded", "rate_limited", "concurrency_limited", "quota_limited", "model_protocol_denied",
-  "model_rate_limited", "model_concurrency_limited", "tenant_rate_limited", "tenant_concurrency_limited", "upstreams_busy",
-  "traffic_state_unavailable", "token_count_unavailable", "upstream_policy_denied"];
+  "model_rate_limited", "model_concurrency_limited", "tenant_rate_limited", "tenant_concurrency_limited", "upstreams_busy", "upstreams_paused",
+  "tenant_model_rate_limited", "tenant_model_concurrency_limited",
+  "traffic_state_unavailable", "token_count_unavailable", "upstream_policy_denied", "upstream_rate_limited", "upstreams_rate_limited"];
 const total = (usage) => usage?.input == null || usage.output == null ? null : BigInt(usage.input) + BigInt(usage.output);
 const archiveState = (state) => Object.hasOwn(states, state) ? t(states[state]) : state || "—";
 const requestPath = (id) => "/logs/" + encodeURIComponent(id);
 const credentialSlot = (record) => record.client_credential_slot === "primary" ? t("primaryCredential")
   : record.client_credential_slot === "rotation" ? t("rotationCredential") : null;
-const emptyRequestFilters = () => ({client: "", credential_ref: "", tenant: "", model: "", outcome: "", from: "", to: ""});
+const emptyRequestFilters = () => ({
+  client: "", credential_ref: "", tenant: "", model: "", outcome: "",
+  node_id: "", config_revision: "", attempted_upstream: "", endpoint: "", from: "", to: "",
+});
+const endpoints = ["chat_completions", "responses", "messages", "responses_input_tokens", "messages_count_tokens", "models"];
+const endpointLabel = (endpoint) => endpoint === "models" ? t("modelListEndpoint") : protocolName(endpoint);
 
 function queryString(values) {
   return "?" + new URLSearchParams(Object.entries(values).filter(([, value]) => value != null && value !== ""));
@@ -98,17 +111,21 @@ function tokenDistribution(usage) {
   return card(t("tokenDistribution"), chart, legend);
 }
 
-function summaryRows(rows) {
+function summaryRows(rows, showRouting) {
   return rows.map((record) => [
     time(record.started_unix_ms), link(record.request_id, "requests/" + record.request_id), record.model,
     box("stack", el("span", record.client), credentialSlot(record) ? el("small", credentialSlot(record)) : null), record.tenant,
+    ...(showRouting ? [box("stack", el("span", endpointLabel(record.endpoint)),
+      el("small", [record.node_id, record.config_revision == null ? null : `r${record.config_revision}`, record.upstream]
+        .filter(Boolean).join(" · ") || "—"))] : []),
     tag(record.status ?? outcomeName(record.outcome), record.outcome === "success" ? "ok" : "bad"),
     num(total(record.usage)), duration(record.sse_first_event_seconds), duration(record.duration_seconds),
   ]);
 }
 
-function requestGrid(rows) {
-  return grid([t("time"), t("requestId"), t("model"), t("client"), t("tenant"), t("status"), t("totalTokens"), t("sseFirstEvent"), t("duration")], summaryRows(rows));
+function requestGrid(rows, showRouting = false) {
+  return grid([t("time"), t("requestId"), t("model"), t("client"), t("tenant"), ...(showRouting ? [t("requestRouting")] : []),
+    t("status"), t("totalTokens"), t("sseFirstEvent"), t("duration")], summaryRows(rows, showRouting));
 }
 
 export function operationPages(ctx) {
@@ -147,6 +164,12 @@ export function operationPages(ctx) {
     const filters = [
       ...[["client", t("client")], ["tenant", t("tenant")], ["model", t("model")]].map(([name, label]) => field(name, label, {value: requestFilters[name]})),
       field("credential_ref", t("credentialReference"), {value: requestFilters.credential_ref, placeholder: "env:ORBIGATE_CLIENT_KEY"}),
+      field("node_id", t("node"), {value: requestFilters.node_id}),
+      field("config_revision", t("requestConfigRevision"), {value: requestFilters.config_revision, pattern: "[1-9][0-9]*"}),
+      field("endpoint", t("endpoint"), {value: requestFilters.endpoint, choices: [
+        ["", t("all")], ...endpoints.map((endpoint) => [endpoint, endpointLabel(endpoint)]),
+      ]}),
+      field("attempted_upstream", t("attemptedUpstream"), {value: requestFilters.attempted_upstream}),
       field("outcome", t("outcome"), {value: requestFilters.outcome, choices: [
         ["", t("all")], ["success", t("success")], ["failed", t("failedRequests")],
         ...limitOutcomes.map((outcome) => [outcome, outcomeName(outcome)]),
@@ -180,7 +203,7 @@ export function operationPages(ctx) {
         const result = await ctx.api("/logs" + queryString({...selected, ...bounds, cursor, limit: 25}));
         if (!view.current()) return;
         records = records.concat(result.logs);
-        requestTable.replaceChildren(requestGrid(records));
+        requestTable.replaceChildren(requestGrid(records, true));
         if (result.next_cursor) {
           const next = button(t("loadMore"), async () => {
             next.disabled = true;
@@ -212,7 +235,8 @@ export function operationPages(ctx) {
     const countOnly = isTokenCountEndpoint(record.endpoint);
     view.main.append(card(null, box("actions request-id", tag(outcomeName(record.outcome), record.outcome === "success" ? "ok" : "bad"),
       el("code", record.request_id, "mono"), tag(record.stream ? "SSE" : "JSON")),
-    metrics([[t("model"), record.model], [t("client"), record.client], [t("tenant"), record.tenant], [t("endpoint"), protocolName(record.endpoint)],
+    metrics([[t("model"), record.model], [t("client"), record.client], [t("tenant"), record.tenant], [t("endpoint"), endpointLabel(record.endpoint)],
+      [t("node"), record.node_id], [t("requestConfigRevision"), record.config_revision == null ? null : `r${record.config_revision}`],
       [t("clientCredential"), [credentialSlot(record), record.client_credential_ref].filter(Boolean).join(" · ") || "—"],
       [t("requestTime"), time(record.started_unix_ms)], [t("httpStatus"), record.status], [t("totalDuration"), duration(record.duration_seconds)],
       [t("sseFirstEvent"), duration(record.sse_first_event_seconds)]], "facts")),
@@ -221,9 +245,9 @@ export function operationPages(ctx) {
       [t("inputCacheHit"), num(usage.input_cache_hit)], [t("output"), num(usage.output)]]),
     el("p", (record.usage_final ? t("finalUsage") : t("missingFinalUsage")) +
       (record.usage_event_limit ? " " + t("usageEventLimit") : ""), "muted")),
-    countOnly ? null : tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("providerModelId"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
+    countOnly ? null : tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("providerModelId"), t("upstreamRequestId"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
       (record.upstream_attempts || []).map((item, index) =>
-        [index + 1, item.upstream, item.upstream_model, item.status, duration(item.header_seconds), outcomeName(item.outcome)]))));
+        [index + 1, item.upstream, item.upstream_model, item.upstream_request_id, item.status, duration(item.header_seconds), outcomeName(item.outcome)]))));
     if (!manifest) {
       view.main.append(card(t("httpArchive"), el("p", t("archiveStatus", {state: archiveState(record.archive_state)}), "muted")));
       return;

@@ -35,7 +35,7 @@ export function cardHead(title, ...actions) {
 }
 
 export function field(name, label, options = {}) {
-  const {value, type = "text", required, choices, suggestions, multiple, min, max, pattern, placeholder, help} = options;
+  const {value, type = "text", required, choices, suggestions, multiple, min, max, step, pattern, placeholder, help} = options;
   const input = el(choices ? "select" : "input");
   input.name = name;
   if (choices) {
@@ -51,6 +51,7 @@ export function field(name, label, options = {}) {
     input.value = value ?? "";
     if (min != null) input.min = min;
     if (max != null) input.max = max;
+    if (step != null) input.step = step;
     if (pattern) input.pattern = pattern;
     if (placeholder) input.placeholder = placeholder;
     if (type === "password") input.autocomplete = "new-password";
@@ -163,4 +164,5 @@ export function encode(value, spacing) {
 }
 
 export const time = (ms) => ms == null ? "—" : new Date(Number(ms)).toLocaleString(locale);
+export const utcDateTime = (seconds) => new Date(Number(seconds) * 1000).toISOString().slice(0, 19);
 export const duration = (s) => s == null ? "—" : `${formatNumber(Number(s) * 1000, {minimumFractionDigits: 1, maximumFractionDigits: 1})} ms`;

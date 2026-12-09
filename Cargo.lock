@@ -1151,6 +1151,7 @@ dependencies = [
  "hex",
  "http-body",
  "http-body-util",
+ "httpdate",
  "prometheus",
  "reqwest",
  "serde",

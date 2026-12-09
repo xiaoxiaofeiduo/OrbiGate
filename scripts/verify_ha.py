@@ -77,9 +77,21 @@ class Fixture(BaseHTTPRequestHandler):
             return
         tag = request["verification_tag"]
         self.server.calls[tag] = self.server.calls.get(tag, 0) + 1
+        if request.get("fixture_rate_limited"):
+            body = b'{"error":{"message":"Fixture rate limit"}}'
+            self.send_response(429)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Retry-After", "17")
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        usage = USAGE[self.path]
+        if self.path == "/v1/messages" and request.get("fixture_omit_message_cache_usage"):
+            usage = {"input_tokens": usage["input_tokens"], "output_tokens": usage["output_tokens"]}
         if not request["stream"]:
             sleep(request.get("fixture_delay", 0))
-            body = json.dumps(dict(REPLIES[self.path], usage=USAGE[self.path])).encode()
+            body = json.dumps(dict(REPLIES[self.path], usage=usage)).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -105,19 +117,26 @@ class Fixture(BaseHTTPRequestHandler):
                 sleep(remaining)
                 if request.get("fixture_truncate"):
                     return
-                usage = USAGE[self.path]
                 if self.path == "/v1/chat/completions":
                     self.wfile.write(event(None, {"choices": [], "usage": usage}))
                 elif self.path == "/v1/responses":
                     terminal = event("response.completed", {"response": {"status": "completed", "usage": usage}})
                 else:
                     self.wfile.write(event("message_start", {"type": "message_start", "message": {"usage": usage}}))
-                    self.wfile.write(event("message_delta", {"type": "message_delta", "usage": {"output_tokens": 3}}))
+                    self.wfile.write(event("message_delta", {"type": "message_delta", "delta": {"stop_reason": "end_turn"},
+                                                            "usage": {"output_tokens": 3}}))
+                if request.get("fixture_truncate_after_usage"):
+                    return
             else:
                 for _ in range(28):
                     sleep(0.25)
                     self.wfile.write(b": waiting\n\n")
-            self.wfile.write(terminal)
+            if request.get("fixture_linger_after_terminal"):
+                self.wfile.write(terminal + b": trailing heartbeat\n\n")
+                self.wfile.flush()
+                sleep(5)
+            else:
+                self.wfile.write(terminal)
         except (BrokenPipeError, ConnectionResetError):
             pass
         finally:
@@ -155,7 +174,8 @@ def request(port, path, *, key=CLIENT_KEY, method="GET", data=None, raw=False):
 
 
 class Stream:
-    def __init__(self, port, path, node, model, delay=None, output_tokens=None, truncate=False):
+    def __init__(self, port, path, node, model, delay=None, output_tokens=None, truncate=False, *,
+                 truncate_after_usage=False, linger_after_terminal=False):
         payload, self.terminal = PROTOCOLS[path]
         self.path = path
         self.tag = uuid4().hex
@@ -167,6 +187,10 @@ class Stream:
                 data["fixture_delay"] = delay
             if truncate:
                 data["fixture_truncate"] = True
+            if truncate_after_usage:
+                data["fixture_truncate_after_usage"] = True
+            if linger_after_terminal:
+                data["fixture_linger_after_terminal"] = True
             if output_tokens is not None:
                 data["max_output_tokens" if path == "/v1/responses" else "max_tokens"] = output_tokens
             self.connection.request("POST", path, json.dumps(data),

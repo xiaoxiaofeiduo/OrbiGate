@@ -18,7 +18,7 @@ use crate::config::RoutingConfig;
 static MIGRATIONS: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 const RETENTION_BATCH: i64 = 500;
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct LogQuery {
     pub(crate) client: Option<String>,
@@ -26,6 +26,10 @@ pub(crate) struct LogQuery {
     pub(crate) tenant: Option<String>,
     pub(crate) model: Option<String>,
     pub(crate) outcome: Option<String>,
+    pub(crate) node_id: Option<String>,
+    pub(crate) endpoint: Option<String>,
+    pub(crate) attempted_upstream: Option<String>,
+    pub(crate) config_revision: Option<i64>,
     pub(crate) from_ms: Option<i64>,
     pub(crate) to_ms: Option<i64>,
     pub(crate) limit: Option<u16>,
@@ -280,6 +284,11 @@ impl Store {
                AND ($9::text IS NULL OR CASE WHEN $9 = 'failed'
                     THEN record->>'outcome' <> 'success' ELSE record->>'outcome' = $9 END)
                AND ($10::text IS NULL OR record->>'client_credential_ref' = $10)
+               AND ($11::text IS NULL OR record->>'node_id' = $11)
+               AND ($12::text IS NULL OR record->>'endpoint' = $12)
+               AND ($13::text IS NULL OR record->'upstream_attempts'
+                    @> jsonb_build_array(jsonb_build_object('upstream', $13)))
+               AND ($14::bigint IS NULL OR record->'config_revision' = to_jsonb($14))
              ORDER BY recorded_at DESC, request_id DESC LIMIT $6",
         )
         .bind(query.client)
@@ -292,6 +301,10 @@ impl Store {
         .bind(query.model)
         .bind(query.outcome)
         .bind(query.credential_ref)
+        .bind(query.node_id)
+        .bind(query.endpoint)
+        .bind(query.attempted_upstream)
+        .bind(query.config_revision)
         .fetch_all(&self.0)
         .await?;
         let next_cursor = if rows.len() > usize::from(limit) {
@@ -889,7 +902,10 @@ pub(crate) mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5, 6, 7, 8, 9]);
+            assert_eq!(
+                versions,
+                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+            );
             let legacy_admission: Option<String> = sqlx::query_scalar(
                 "SELECT orbigate_admit_traffic(
                     '00000000-0000-0000-0000-000000000001'::uuid,
@@ -935,14 +951,9 @@ pub(crate) mod tests {
             }
             let filter = || LogQuery {
                 client: Some("team".into()),
-                credential_ref: None,
-                tenant: None,
-                model: None,
-                outcome: None,
                 from_ms: Some(timestamp),
                 to_ms: Some(timestamp + 2),
-                limit: None,
-                cursor: None,
+                ..Default::default()
             };
             let page = store.logs(filter(), 1, None).await.unwrap();
             assert_eq!(page.logs, [json!({"request_id":"b", "client":"team"})]);
@@ -1016,6 +1027,49 @@ pub(crate) mod tests {
             assert!(store.exchange("b").await.unwrap().is_some());
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_filters_request_routing_by_any_attempt_and_preserves_pagination() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let timestamp: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM date_trunc('second', now())) * 1000000)::bigint")
+                .fetch_one(&store.0).await.unwrap();
+            for (id, node, revision, endpoint, primary) in [
+                ("a", "edge-a", 1, "responses", "primary"),
+                ("b", "edge-a", 1, "responses", "primary"),
+                ("c", "edge-b", 1, "responses", "primary"),
+                ("d", "edge-a", 2, "responses", "primary"),
+                ("e", "edge-a", 1, "chat_completions", "primary"),
+                ("f", "edge-a", 1, "responses", "different"),
+            ] {
+                sqlx::query("INSERT INTO orbigate_request_logs (request_id, recorded_at, record)
+                             VALUES ($1, TIMESTAMPTZ 'epoch' + $2, $3)")
+                    .bind(id).bind(epoch_interval(timestamp))
+                    .bind(json!({"request_id":id, "node_id":node, "config_revision":revision,
+                        "endpoint":endpoint, "outcome":"success", "upstream":"backup",
+                        "upstream_attempts":[{"upstream":primary, "status":503}, {"upstream":"backup", "status":200}]}))
+                    .execute(&store.0).await.unwrap();
+            }
+            store.persist_log("legacy", &json!({"request_id":"legacy","upstream":"primary"})).await.unwrap();
+            let query = || LogQuery {
+                node_id: Some("edge-a".into()), config_revision: Some(1), endpoint: Some("responses".into()),
+                attempted_upstream: Some("primary".into()), outcome: Some("success".into()),
+                ..Default::default()
+            };
+            let first = store.logs(query(), 1, None).await.unwrap();
+            assert_eq!(first.logs[0]["request_id"], "b");
+            assert_eq!(first.next_cursor, Some(format!("{timestamp}:b")));
+            let second = store.logs(query(), 1, Some((timestamp, "b".into()))).await.unwrap();
+            assert_eq!(second.logs[0]["request_id"], "a");
+            assert!(second.next_cursor.is_none());
+
+            let attempted = store.logs(LogQuery { attempted_upstream: Some("primary".into()), ..Default::default() }, 20, None)
+                .await.unwrap();
+            assert_eq!(attempted.logs.len(), 5);
+            assert!(store.log("legacy").await.unwrap().is_some());
+        }).await;
     }
 
     #[tokio::test]

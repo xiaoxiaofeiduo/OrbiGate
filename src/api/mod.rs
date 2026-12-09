@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use axum::{
     extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
@@ -16,10 +16,12 @@ use serde_json::{json, Value};
 use crate::{
     observe::{self, Observation},
     sse,
-    traffic::{self, Permits, TrafficDenied, TRAFFIC_STATE_UNAVAILABLE},
+    traffic::{self, Permits, TrafficDenied, UpstreamAdmission, TRAFFIC_STATE_UNAVAILABLE},
     upstream::{service_unavailable, Endpoint, Protocol, UpstreamError, UpstreamResponse},
     AccessControl, ClientAccess, ClientSuspension, QuotaReservation, UpstreamPool,
 };
+
+const QUOTA_TIMEOUT: Duration = Duration::from_secs(2);
 
 pub fn router() -> Router {
     Router::new().route("/healthz", get(health))
@@ -75,17 +77,17 @@ async fn authenticate(
         None => None,
     };
 
-    let Some((client, slot)) = key.and_then(|key| access.authenticate(key)) else {
-        let response = api_error(
-            protocol,
-            StatusCode::UNAUTHORIZED,
-            "invalid_api_key",
-            "A valid gateway API key is required",
-        );
-        return ([(WWW_AUTHENTICATE, "Bearer")], response).into_response();
+    let Some((client, slot)) = key.and_then(|key| access.match_credential(key)) else {
+        return invalid_gateway_key(protocol);
     };
-    tracing::debug!(client = %client.name(), "Gateway client authenticated");
     let observation = request.extensions().get::<Observation>().cloned();
+    if client.credential_expired(slot) {
+        if let Some(observation) = observation.as_ref() {
+            observe::expired_credential(observation, &client, slot);
+        }
+        return invalid_gateway_key(protocol);
+    }
+    tracing::debug!(client = %client.name(), "Gateway client authenticated");
     if let Some(observation) = observation.as_ref() {
         request = observe::authenticated(observation, request, &client, slot);
     }
@@ -110,6 +112,16 @@ async fn authenticate(
     }
     request.extensions_mut().insert(client);
     next.run(request).await
+}
+
+fn invalid_gateway_key(protocol: Protocol) -> Response {
+    let response = api_error(
+        protocol,
+        StatusCode::UNAUTHORIZED,
+        "invalid_api_key",
+        "A valid gateway API key is required",
+    );
+    ([(WWW_AUTHENTICATE, "Bearer")], response).into_response()
 }
 
 async fn health() -> Json<Value> {
@@ -392,14 +404,19 @@ async fn forward(
     let tenant = access
         .filter(|_| !counts_tokens)
         .and_then(|access| access.tenant().map(|tenant| (access, tenant)));
+    let quota_enforced =
+        tenant.is_some_and(|(access, tenant)| tenant.enforces(access.name(), model));
     let reserve_input =
         tenant.and_then(|(access, tenant)| tenant.reservation_input(access.name(), model));
-    let reserve = reserve_input.is_some()
+    let reserve_output =
+        tenant.is_some_and(|(access, tenant)| tenant.reserves_output(access.name(), model));
+    let reserve_tokens = reserve_input.is_some() || reserve_output;
+    let reserve = reserve_tokens
         || tenant.is_some_and(|(access, tenant)| tenant.reserves_requests(access.name(), model));
     let output_limit = access
         .filter(|_| !counts_tokens)
         .and_then(|access| access.output_limit(model));
-    let output = if output_limit.is_some() || reserve_input.is_some() {
+    let output = if output_limit.is_some() || reserve_output {
         match declared_output_tokens(protocol, &request) {
             Ok(tokens) if output_limit.is_none_or(|limit| tokens <= u128::from(limit.get())) => {
                 Some(tokens)
@@ -418,6 +435,11 @@ async fn forward(
     } else {
         None
     };
+    if let Some(access) = access.filter(|_| !counts_tokens && !quota_enforced) {
+        if access.quota_needs_newer_policy(model).await {
+            return quota_unavailable(protocol, observation.as_ref());
+        }
+    }
     let admission = match &client {
         Some(Extension(client)) => client.admit(model).await.map(Some),
         None => Ok(None),
@@ -456,7 +478,17 @@ async fn forward(
                     "tenant_concurrency_limit_exceeded",
                     "This tenant has reached its shared concurrent request limit",
                 ),
-                TrafficDenied::Unavailable => {
+                TrafficDenied::TenantModelRate => (
+                    "tenant_model_rate_limited",
+                    "tenant_model_rate_limit_exceeded",
+                    "This tenant has reached its shared request rate limit for this model",
+                ),
+                TrafficDenied::TenantModelConcurrency => (
+                    "tenant_model_concurrency_limited",
+                    "tenant_model_concurrency_limit_exceeded",
+                    "This tenant has reached its shared concurrent request limit for this model",
+                ),
+                TrafficDenied::Unavailable | TrafficDenied::UpstreamCooldown(_) => {
                     return traffic_unavailable(protocol, observation.as_ref());
                 }
             };
@@ -466,7 +498,10 @@ async fn forward(
             let response = api_error(protocol, StatusCode::TOO_MANY_REQUESTS, code, message);
             return if matches!(
                 denied,
-                TrafficDenied::Rate | TrafficDenied::ModelRate | TrafficDenied::TenantRate
+                TrafficDenied::Rate
+                    | TrafficDenied::ModelRate
+                    | TrafficDenied::TenantRate
+                    | TrafficDenied::TenantModelRate
             ) {
                 ([(RETRY_AFTER, "1")], response).into_response()
             } else {
@@ -474,36 +509,41 @@ async fn forward(
             };
         }
     };
-    if let Some((client, tenant)) = tenant {
-        let price = tenant.prices.get(model);
-        if let Some(observation) = &observation {
-            observation.model_price(price);
-        }
-        let quota = if reserve {
-            if let Some(observation) = &observation {
+    let mut pending_dispatch = None;
+    let price = tenant.and_then(|(_, tenant)| tenant.prices.get(model));
+    if let Some(observation) = &observation {
+        observation.model_price(price);
+    }
+    if let Some((client, tenant)) = tenant.filter(|_| quota_enforced) {
+        let quota = tokio::time::timeout(QUOTA_TIMEOUT, async {
+            if reserve {
+                let observation = observation.as_ref().ok_or(())?;
+                let id = observation.attempting_quota_reservation();
+                pending_dispatch = Some((id, tenant));
                 let reservation = QuotaReservation {
-                    id: observation.attempting_quota_reservation(),
+                    id,
                     revision: client.revision(),
                     tenant: &tenant.name,
                     client: client.name(),
                     model,
                     rules: &tenant.rules,
                     input: reserve_input,
-                    output: reserve_input.and(output).unwrap_or(0),
+                    output: if reserve_output {
+                        output.unwrap_or(0)
+                    } else {
+                        0
+                    },
                     price,
                 };
-                tokio::time::timeout(
-                    std::time::Duration::from_secs(2),
-                    tenant.usage.reserve(reservation),
-                )
-                .await
-                .unwrap_or(Err(()))
+                tenant.usage.reserve(reservation).await
             } else {
-                Err(())
+                tenant
+                    .retry_after(client.name(), model, client.revision())
+                    .await
             }
-        } else {
-            tenant.retry_after(client.name(), model).await
-        };
+        })
+        .await
+        .unwrap_or(Err(()));
         match quota {
             Ok(Some(seconds)) => {
                 if let Some(observation) = &observation {
@@ -521,15 +561,7 @@ async fn forward(
                     .into_response();
             }
             Err(()) => {
-                if let Some(observation) = &observation {
-                    observation.outcome("quota_unavailable");
-                }
-                return api_error(
-                    protocol,
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "quota_unavailable",
-                    "The tenant usage quota is temporarily unavailable",
-                );
+                return quota_unavailable(protocol, observation.as_ref());
             }
             Ok(None) => {}
         }
@@ -537,27 +569,75 @@ async fn forward(
 
     let mut last_response = None;
     let mut saturated = false;
-    let stream_deadline = access
-        .filter(|_| stream)
-        .and_then(|access| access.stream_duration_limit(model))
-        .map(|duration| tokio::time::Instant::now() + duration);
-    for (instance, attempt, upstream_permit) in route
-        .candidates(endpoint, &pool)
-        .filter_map(|instance| {
-            let attempt = instance.admit(endpoint, pool.policy)?;
-            let Some(upstream_permit) = pool.upstream_permit(instance) else {
+    let mut all_suspended = true;
+    let mut shared_unavailable = false;
+    let mut rate_limit_wait: Option<u64> = None;
+    let deadlines =
+        access
+            .filter(|_| stream)
+            .map_or_else(sse::StreamDeadlines::default, |access| {
+                let started = tokio::time::Instant::now();
+                sse::StreamDeadlines {
+                    duration: access
+                        .stream_duration_limit(model)
+                        .map(|limit| started + limit),
+                    first_output: access
+                        .stream_first_output_limit(model)
+                        .map(|limit| started + limit),
+                }
+            });
+    // A Token or cost reservation covers one generation attempt.
+    let max_attempts = if reserve_tokens {
+        1
+    } else {
+        pool.policy.max_attempts.get()
+    };
+    let mut attempts = 0;
+    for target in route.candidates(&pool) {
+        let instance = target.instance.as_ref();
+        let Some(attempt) = target.admit(pool.policy) else {
+            all_suspended &= pool.upstream_suspended(instance);
+            continue;
+        };
+        let admission = tokio::select! {
+            biased;
+            _ = Permits::expired(&mut permit) => return traffic_unavailable(protocol, observation.as_ref()),
+            limit = deadlines.wait(true) => return stream_limit_response(protocol, limit, observation.as_ref()),
+            result = pool.upstream_permit(instance) => result,
+        };
+        let mut upstream_permit = match admission {
+            Ok(permit) => Some(permit),
+            Err(UpstreamAdmission::Suspended) => continue,
+            Err(UpstreamAdmission::Busy) => {
+                all_suspended = false;
                 saturated = true;
-                return None;
+                continue;
+            }
+            Err(UpstreamAdmission::RateLimited(seconds)) => {
+                all_suspended = false;
+                rate_limit_wait = Some(rate_limit_wait.map_or(seconds, |wait| wait.min(seconds)));
+                continue;
+            }
+            Err(UpstreamAdmission::Unavailable) => {
+                all_suspended = false;
+                shared_unavailable = true;
+                continue;
+            }
+        };
+        if let Some((id, tenant)) = pending_dispatch.take() {
+            let confirmation = tokio::select! {
+                biased;
+                _ = Permits::expired(&mut permit) => return traffic_unavailable(protocol, observation.as_ref()),
+                _ = Permits::expired(&mut upstream_permit) => return traffic_unavailable(protocol, observation.as_ref()),
+                limit = deadlines.wait(true) => return stream_limit_response(protocol, limit, observation.as_ref()),
+                result = tokio::time::timeout(QUOTA_TIMEOUT, tenant.usage.confirm_dispatch(id, &tenant.name)) => result,
             };
-            Some((instance, attempt, upstream_permit))
-        })
-        // A Token or cost reservation covers one generation attempt. A request-only reservation counts the entire gateway request.
-        .take(if reserve_input.is_some() {
-            1
-        } else {
-            pool.policy.max_attempts.get()
-        })
-    {
+            if !matches!(confirmation, Ok(Ok(()))) {
+                return quota_unavailable(protocol, observation.as_ref());
+            }
+        }
+        all_suspended = false;
+        attempts += 1;
         if let Some(observation) = &observation {
             observation.select_upstream(&instance.config.name);
         }
@@ -567,58 +647,80 @@ async fn forward(
             headers,
             stream,
             observation.as_deref(),
+            pool.retry_after_recorder(instance),
         );
         let result = tokio::select! {
             biased;
             _ = Permits::expired(&mut permit) => {
                 return traffic_unavailable(protocol, observation.as_ref());
             }
-            _ = sse::wait_for_deadline(stream_deadline) => {
-                if let Some(observation) = &observation {
-                    observation.outcome(sse::STREAM_DURATION_EXCEEDED);
-                }
-                return api_error(
-                    protocol,
-                    StatusCode::GATEWAY_TIMEOUT,
-                    sse::STREAM_DURATION_EXCEEDED,
-                    sse::STREAM_DURATION_MESSAGE,
-                );
-            }
+            _ = Permits::expired(&mut upstream_permit) => return traffic_unavailable(protocol, observation.as_ref()),
+            limit = deadlines.wait(true) => return stream_limit_response(protocol, limit, observation.as_ref()),
             result = forward => result,
         };
         let (response, outcome, healthy, fallback) = match result {
             Ok(UpstreamResponse::Events {
                 response,
+                headers,
                 content_type,
                 read_timeout,
             }) => {
                 let response = (
                     response.status(),
+                    headers,
                     [(CONTENT_TYPE, content_type)],
                     sse::body(
                         response,
                         protocol,
                         read_timeout,
-                        stream_deadline,
+                        deadlines,
                         observation.clone(),
                         attempt,
+                        request
+                            .get("n")
+                            .is_none_or(|value| value.is_null() || value.as_u64() == Some(1)),
                     ),
                 )
                     .into_response();
-                let response = traffic::hold(response, Some(upstream_permit), None);
+                let response = traffic::hold(response, upstream_permit, observation.clone());
                 return traffic::hold(response, permit, observation);
             }
-            Ok(UpstreamResponse::Json(status, body)) => {
+            Ok(UpstreamResponse::Json {
+                status,
+                body,
+                headers,
+            }) => {
                 let outcome = match status.as_u16() {
                     400..=499 => "upstream_4xx",
                     500..=599 => "upstream_5xx",
                     _ => "success",
                 };
                 (
-                    (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
+                    (status, headers, [(CONTENT_TYPE, "application/json")], body).into_response(),
                     outcome,
                     !status.is_server_error(),
                     service_unavailable(status),
+                )
+            }
+            Ok(UpstreamResponse::RateLimited { body, headers }) => {
+                let status = StatusCode::TOO_MANY_REQUESTS;
+                let mut response = match body {
+                    Some(body) => {
+                        (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+                    }
+                    None => api_error(
+                        protocol,
+                        status,
+                        "upstream_rate_limited",
+                        "The upstream rate limit was reached",
+                    ),
+                };
+                response.headers_mut().extend(headers);
+                (
+                    response,
+                    "upstream_rate_limited",
+                    true,
+                    instance.config.upstream.fallback_on_rate_limit,
                 )
             }
             Err(error) => {
@@ -655,8 +757,22 @@ async fn forward(
             return traffic::hold(response, permit, observation);
         }
         last_response = Some(response);
+        if attempts == max_attempts {
+            break;
+        }
     }
     let response = last_response.unwrap_or_else(|| {
+        if all_suspended {
+            if let Some(observation) = &observation {
+                observation.outcome("upstreams_paused");
+            }
+            return api_error(
+                protocol,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "upstreams_paused",
+                "All eligible upstreams for this model and protocol are paused",
+            );
+        }
         if saturated {
             if let Some(observation) = &observation {
                 observation.outcome("upstreams_busy");
@@ -668,6 +784,24 @@ async fn forward(
                     StatusCode::SERVICE_UNAVAILABLE,
                     "upstreams_busy",
                     "All eligible upstreams for this model and protocol are busy",
+                ),
+            )
+                .into_response();
+        }
+        if shared_unavailable {
+            return traffic_unavailable(protocol, observation.as_ref());
+        }
+        if let Some(seconds) = rate_limit_wait {
+            if let Some(observation) = &observation {
+                observation.outcome("upstreams_rate_limited");
+            }
+            return (
+                [(RETRY_AFTER, seconds.to_string())],
+                api_error(
+                    protocol,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "upstreams_rate_limited",
+                    "The upstream rate limit has not reset",
                 ),
             )
                 .into_response();
@@ -685,6 +819,22 @@ async fn forward(
     traffic::hold(response, permit, observation)
 }
 
+fn stream_limit_response(
+    protocol: Protocol,
+    limit: sse::StreamLimit,
+    observation: Option<&Observation>,
+) -> Response {
+    if let Some(observation) = observation {
+        observation.outcome(limit.code());
+    }
+    api_error(
+        protocol,
+        StatusCode::GATEWAY_TIMEOUT,
+        limit.code(),
+        limit.message(),
+    )
+}
+
 fn traffic_unavailable(protocol: Protocol, observation: Option<&Observation>) -> Response {
     if let Some(observation) = observation {
         observation.outcome(TRAFFIC_STATE_UNAVAILABLE);
@@ -694,6 +844,18 @@ fn traffic_unavailable(protocol: Protocol, observation: Option<&Observation>) ->
         StatusCode::SERVICE_UNAVAILABLE,
         TRAFFIC_STATE_UNAVAILABLE,
         "The gateway cannot verify this client's shared traffic limit",
+    )
+}
+
+fn quota_unavailable(protocol: Protocol, observation: Option<&Observation>) -> Response {
+    if let Some(observation) = observation {
+        observation.outcome("quota_unavailable");
+    }
+    api_error(
+        protocol,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "quota_unavailable",
+        "The tenant usage quota is temporarily unavailable",
     )
 }
 

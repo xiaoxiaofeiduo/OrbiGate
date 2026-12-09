@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     env,
     error::Error,
     fs,
@@ -13,8 +13,8 @@ use std::{
 use orbigate::{
     AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ClientSuspension,
     ClusterTrafficStore, ModelPrice, ModelTrafficPolicy, Protocol, QuotaAggregation, QuotaMode,
-    QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess, Upstream, UpstreamInstance,
-    UpstreamPool,
+    QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess, TenantRequestLimits, Upstream,
+    UpstreamInstance, UpstreamPool,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -260,15 +260,25 @@ pub(crate) struct AccessConfig {
 #[serde(default, deny_unknown_fields)]
 struct TenantConfig {
     quotas: Vec<QuotaRule>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_prices: BTreeMap<String, ModelPrice>,
     #[serde(skip_serializing_if = "ClientLimits::is_empty")]
     traffic_limits: ClientLimits,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_traffic_limits: BTreeMap<String, ClientLimits>,
+    #[serde(skip_serializing_if = "TenantRequestLimits::is_empty")]
+    request_limits: TenantRequestLimits,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     suspended: bool,
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_protocols: BTreeMap<String, Vec<Protocol>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     model_upstreams: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_upstream_priorities: BTreeMap<String, BTreeMap<String, u16>>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[derive(Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum TrafficScope {
     #[default]
@@ -295,6 +305,10 @@ struct ClientConfig {
     rotation_api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rotation_credential_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    primary_key_expires_at: Option<NonZeroU64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rotation_key_expires_at: Option<NonZeroU64>,
     models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
@@ -312,6 +326,10 @@ struct ClientConfig {
     max_stream_duration_secs: Option<NonZeroU32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_stream_duration_limits: BTreeMap<String, NonZeroU32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_stream_first_output_secs: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_stream_first_output_limits: BTreeMap<String, NonZeroU32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     model_traffic: BTreeMap<String, ModelTrafficPolicy>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -372,7 +390,7 @@ impl AccessConfig {
         quota_usage: Option<Arc<dyn QuotaUsage>>,
         cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
     ) -> Result<AccessControl, Box<dyn Error>> {
-        let tenants = self.load_tenants(pool, quota_usage)?;
+        let tenants = self.load_tenants(pool, quota_usage.clone())?;
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
             let (key, primary_ref) = client.load_key(
@@ -397,6 +415,13 @@ impl AccessConfig {
                         client.model_stream_duration_limits.clone(),
                     )
                 })
+                .and_then(|access| {
+                    access.with_stream_first_output_limits(
+                        client.max_stream_first_output_secs,
+                        client.model_stream_first_output_limits.clone(),
+                    )
+                })
+                .and_then(|access| access.with_model_traffic(client.model_traffic.clone()))
                 .map_err(|error| format!("gateway client {}: {error}", client.name))?;
             let rotation_ref = if client.rotation_api_key_env.is_some()
                 || client.rotation_credential_id.is_some()
@@ -412,7 +437,16 @@ impl AccessConfig {
             } else {
                 None
             };
-            access = access.with_credential_refs(primary_ref, rotation_ref);
+            access = access
+                .with_credential_expirations(
+                    client.primary_key_expires_at,
+                    client.rotation_key_expires_at,
+                )
+                .map_err(|error| format!("gateway client {}: {error}", client.name))?
+                .with_credential_refs(primary_ref, rotation_ref);
+            if let Some(usage) = &quota_usage {
+                access = access.with_quota_usage(usage.clone());
+            }
             if matches!(client.traffic_scope, TrafficScope::Cluster) {
                 access = access.with_cluster_traffic(
                     cluster_traffic
@@ -444,14 +478,17 @@ impl AccessConfig {
                     }
                 }
                 access = access
+                    .with_tenant_model_protocols(&tenant_config.model_protocols, pool)
+                    .map_err(|error| format!("gateway client {}: {error}", client.name))?
+                    .with_tenant_request_limits(&tenant_config.request_limits)
+                    .with_tenant_upstream_priorities(&tenant_config.model_upstream_priorities)
                     .with_tenant(tenant.clone())
                     .with_tenant_traffic_limits(tenant_config.traffic_limits.clone());
             }
             clients.push(
                 access
                     .with_suspension(suspension)
-                    .with_model_traffic(client.model_traffic.clone())
-                    .and_then(|access| access.with_model_upstreams(upstreams))
+                    .with_model_upstreams(upstreams)
                     .map_err(|error| format!("gateway client {}: {error}", client.name))?,
             );
         }
@@ -483,10 +520,32 @@ impl AccessConfig {
                 );
             }
             config
+                .request_limits
+                .validate(pool)
+                .map_err(|error| format!("tenant {name}: {error}"))?;
+            let mut tenant_prices = prices.clone();
+            for (model, price) in &config.model_prices {
+                if !models.contains(model.as_str()) || !valid_currency(&price.currency) {
+                    return Err(format!(
+                        "tenant {name} has an invalid model or currency in pricing for {model}"
+                    )
+                    .into());
+                }
+                Arc::make_mut(&mut tenant_prices).insert(model.clone(), price.clone());
+            }
+            config
                 .traffic_limits
                 .validate()
                 .map_err(|error| format!("tenant {name}: {error}"))?;
-            if !config.traffic_limits.is_empty() {
+            for (model, limits) in &config.model_traffic_limits {
+                if !models.contains(model.as_str()) || limits.is_empty() {
+                    return Err(format!("tenant {name} model_traffic_limits for {model:?} requires a configured model and at least one limit").into());
+                }
+                limits.validate().map_err(|error| {
+                    format!("tenant {name} model_traffic_limits for {model:?}: {error}")
+                })?;
+            }
+            if !config.traffic_limits.is_empty() || !config.model_traffic_limits.is_empty() {
                 if let Some(member) = self.clients.iter().find(|client| {
                     client.tenant.as_ref() == Some(name) && client.traffic_scope.is_node()
                 }) {
@@ -496,9 +555,39 @@ impl AccessConfig {
                     ).into());
                 }
             }
-            for (model, upstreams) in &config.model_upstreams {
-                pool.validate_model_upstreams(model, upstreams, &Protocol::ALL)
+            for (model, protocols) in &config.model_protocols {
+                if protocols.is_empty()
+                    || protocols.iter().collect::<HashSet<_>>().len() != protocols.len()
+                {
+                    return Err(format!(
+                        "tenant {name} model_protocols for {model:?} must be nonempty and unique"
+                    )
+                    .into());
+                }
+                pool.validate_model_protocols(model, protocols)
                     .map_err(|error| format!("tenant {name}: {error}"))?;
+            }
+            for (model, upstreams) in &config.model_upstreams {
+                let protocols = config
+                    .model_protocols
+                    .get(model)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&Protocol::ALL);
+                pool.validate_model_upstreams(model, upstreams, protocols)
+                    .map_err(|error| format!("tenant {name}: {error}"))?;
+            }
+            for (model, priorities) in &config.model_upstream_priorities {
+                let upstreams: Vec<_> = priorities.keys().cloned().collect();
+                pool.validate_model_upstreams(model, &upstreams, &Protocol::ALL)
+                    .map_err(|error| format!("tenant {name} model_upstream_priorities: {error}"))?;
+                if let Some(allowed) = config.model_upstreams.get(model) {
+                    if let Some(upstream) = upstreams
+                        .iter()
+                        .find(|upstream| !allowed.contains(upstream))
+                    {
+                        return Err(format!("tenant {name} cannot set priority for upstream {upstream:?} outside its allowed list for model {model:?}").into());
+                    }
+                }
             }
             let clients: BTreeMap<_, _> = self
                 .clients
@@ -507,10 +596,13 @@ impl AccessConfig {
                 .map(|client| (client.name.as_str(), &client.models))
                 .collect();
             for rule in &config.quotas {
-                let reserves_tokens_or_cost = matches!(rule.mode, QuotaMode::Reserve)
-                    && (rule.tokens.is_some() || rule.cost_micros.is_some());
-                if reserves_tokens_or_cost != rule.reserve_input_tokens.is_some() {
-                    return Err(format!("tenant {name} requires reserve_input_tokens only for Token or cost rules in reserve mode").into());
+                if rule.needs_reserve_input() != rule.reserve_input_tokens.is_some() {
+                    return Err(format!("tenant {name} requires reserve_input_tokens only for reserve rules that budget input Tokens or cost").into());
+                }
+                if !rule.token_category.is_total() && rule.tokens.is_none() {
+                    return Err(
+                        format!("tenant {name} token_category requires a Token limit").into(),
+                    );
                 }
                 if rule.tokens.is_none() && rule.cost_micros.is_none() && rule.requests.is_none() {
                     return Err(format!(
@@ -558,7 +650,7 @@ impl AccessConfig {
                         for model in allowed_models.iter().filter(|model| {
                             models.contains(model.as_str()) && rule.applies(client, model)
                         }) {
-                            if prices
+                            if tenant_prices
                                 .get(model)
                                 .is_none_or(|price| price.currency != currency)
                             {
@@ -573,7 +665,7 @@ impl AccessConfig {
                 Arc::new(TenantAccess {
                     name: name.clone(),
                     rules: config.quotas.clone(),
-                    prices: prices.clone(),
+                    prices: tenant_prices,
                     usage: usage.clone(),
                 }),
             );
@@ -681,8 +773,14 @@ pub(crate) struct UpstreamConfig {
     model_aliases: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     priority: Option<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_priorities: BTreeMap<String, u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests_per_second: Option<NonZeroU32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_concurrent_requests: Option<NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    suspended: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     weight: Option<NonZeroU16>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -694,6 +792,16 @@ pub(crate) struct UpstreamConfig {
     request_chat_stream_usage: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     recovery_probe_model: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    isolate_model_failures: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    fallback_on_rate_limit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_max_secs: Option<NonZeroU32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    forward_rate_limit_headers: bool,
+    #[serde(default, skip_serializing_if = "TrafficScope::is_node")]
+    traffic_scope: TrafficScope,
     timeout_secs: NonZeroU64,
     api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -793,7 +901,15 @@ impl UpstreamConfig {
         .with_weights(self.weight.unwrap_or(NonZeroU16::MIN), self.model_weights)?
         .with_token_counting(&self.token_count_protocols)?
         .with_chat_stream_usage(self.request_chat_stream_usage)
-        .with_priority(self.priority.unwrap_or_default());
+        .with_suspension(self.suspended)
+        .with_model_failure_isolation(self.isolate_model_failures)
+        .with_rate_limit_fallback(self.fallback_on_rate_limit)
+        .with_retry_after_limit(self.retry_after_max_secs)
+        .with_rate_limit_headers(self.forward_rate_limit_headers)
+        .with_shared_concurrency(!self.traffic_scope.is_node())
+        .with_requests_per_second(self.requests_per_second)
+        .with_priority(self.priority.unwrap_or_default())
+        .with_model_priorities(self.model_priorities)?;
         let upstream = match self.max_concurrent_requests {
             Some(limit) => upstream.with_max_concurrent_requests(limit),
             None => upstream,
@@ -972,11 +1088,13 @@ impl RoutingConfig {
             instances.push(instance);
             keys.extend(key);
         }
-        let pool = UpstreamPool::new(instances)?.with_resilience(ResiliencePolicy {
-            max_attempts: self.resilience.max_attempts,
-            consecutive_failures: self.resilience.consecutive_failures,
-            cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
-        });
+        let pool = UpstreamPool::new(instances)?
+            .with_cluster_traffic(cluster_traffic.clone())?
+            .with_resilience(ResiliencePolicy {
+                max_attempts: self.resilience.max_attempts,
+                consecutive_failures: self.resilience.consecutive_failures,
+                cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
+            });
         let access = self
             .access
             .load(&keys, scope, &pool, quota_usage, cluster_traffic)?;
@@ -999,6 +1117,28 @@ impl RoutingConfig {
 
     pub(crate) fn quotas_for_tenant(&self, tenant: &str) -> Option<&[QuotaRule]> {
         Some(&self.access.tenants.get(tenant)?.quotas)
+    }
+
+    pub(crate) fn tenant_quota_grants(&self, tenant: &str) -> BTreeMap<&String, BTreeSet<&String>> {
+        let configured: HashSet<&str> = self
+            .upstream
+            .iter()
+            .chain(&self.upstreams)
+            .flat_map(|upstream| upstream.model.iter().chain(&upstream.models))
+            .map(String::as_str)
+            .collect();
+        self.access
+            .clients
+            .iter()
+            .filter(|client| client.tenant.as_deref() == Some(tenant))
+            .map(|client| {
+                let models = client
+                    .models
+                    .iter()
+                    .filter(|model| configured.contains(model.as_str()));
+                (&client.name, models.collect())
+            })
+            .collect()
     }
 }
 
@@ -1191,6 +1331,33 @@ mod tests {
     }
 
     #[test]
+    fn upstream_model_priorities_round_trip_and_require_advertised_models() {
+        let valid = format!("{NAMED_UPSTREAM}priority = 10\nmodel_priorities = {{ shared = 0 }}\n");
+        let mut config = Config::parse(&valid, None, None).unwrap();
+        let routing = serde_json::to_value(config.take_routing()).unwrap();
+        assert_eq!(routing["upstreams"][0]["model_priorities"]["shared"], 0);
+        let restored: RoutingConfig = serde_json::from_value(routing).unwrap();
+        let upstream = restored.upstreams.into_iter().next().unwrap();
+        assert_eq!(upstream.model_priorities["shared"], 0);
+        assert_eq!(upstream.priority, Some(10));
+        upstream.build(None).unwrap();
+
+        for priority in [-1, 65_536] {
+            let outside_range =
+                format!("{NAMED_UPSTREAM}model_priorities = {{ shared = {priority} }}\n");
+            assert!(Config::parse(&outside_range, None, None).is_err());
+        }
+        let unknown = format!("{NAMED_UPSTREAM}model_priorities = {{ unknown = 0 }}\n");
+        let mut config = Config::parse(&unknown, None, None).unwrap();
+        assert!(config
+            .take_routes()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("model_priorities"));
+    }
+
+    #[test]
     fn upstream_weights_round_trip_and_require_positive_values_and_advertised_models() {
         let input = format!("{NAMED_UPSTREAM}weight = 5\nmodel_weights = {{ shared = 2 }}\n");
         let mut config = Config::parse(&input, None, None).unwrap();
@@ -1222,6 +1389,93 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_validates_cost_quotas_against_effective_tenant_prices() {
+        crate::store::tests::with_test_schema(|url| async move {
+            let input = format!(
+                "{NAMED_UPSTREAM}
+[[access.clients]]
+name = 'service'
+credential_id = 'client-key'
+models = ['shared', 'first-only']
+tenant = 'team'
+
+[access.model_prices.shared]
+currency = 'CNY'
+input_micros_per_million = 1000000
+output_micros_per_million = 2000000
+
+[access.model_prices.first-only]
+currency = 'CNY'
+input_micros_per_million = 1000000
+output_micros_per_million = 2000000
+
+[access.tenants.other]
+
+[access.tenants.team.model_prices.shared]
+currency = 'USD'
+input_micros_per_million = 4000000
+cached_input_micros_per_million = 2000000
+output_micros_per_million = 7000000
+
+[[access.tenants.team.quotas]]
+period = 'day'
+mode = 'reserve'
+models = ['shared']
+cost_micros = 100
+currency = 'USD'
+reserve_input_tokens = 8
+"
+            );
+            let routing = Config::parse(&input, None, None).unwrap().take_routing();
+            let mut scope = ManagementConfig::default()
+                .credential_scope(&routing, "owner-key")
+                .unwrap();
+            scope.managed.insert(
+                "client-key".into(),
+                (crate::credentials::Kind::Client, "client-value".into()),
+            );
+            let store =
+                std::sync::Arc::new(crate::store::Store::connect(url.as_str()).await.unwrap());
+            let build =
+                |config: RoutingConfig| config.build(Some(&scope), Some(store.clone()), None);
+            let (pool, _) = build(routing.clone()).unwrap().unwrap();
+            let tenants = routing
+                .access
+                .load_tenants(&pool, Some(store.clone()))
+                .unwrap();
+            assert_eq!(tenants["team"].prices["shared"].currency, "USD");
+            assert_eq!(tenants["team"].prices["first-only"].currency, "CNY");
+            assert_eq!(tenants["other"].prices["shared"].currency, "CNY");
+
+            let mut missing_override = routing.clone();
+            missing_override
+                .access
+                .tenants
+                .get_mut("team")
+                .unwrap()
+                .model_prices
+                .clear();
+            assert!(build(missing_override)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("enforced cost quota requires USD pricing for shared"));
+
+            let mut invalid = routing;
+            let prices = &mut invalid.access.tenants.get_mut("team").unwrap().model_prices;
+            let price = prices.remove("shared").unwrap();
+            prices.insert("unknown".into(), price);
+            assert!(build(invalid)
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("invalid model or currency in pricing for unknown"));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
     async fn postgres_validates_tenant_upstream_grants_against_client_protocols() {
         crate::store::tests::with_test_schema(|url| async move {
             let input = format!("{NAMED_UPSTREAM}[[upstreams]]\nname = 'other'\nbase_url = 'http://127.0.0.1:8002'\nmodel = 'shared'\ntimeout_secs = 5\n\
@@ -1238,6 +1492,16 @@ mod tests {
             widened.access.clients[0].model_upstreams.insert("shared".into(), vec!["other".into()]);
             assert!(build(widened).err().unwrap().to_string().contains("outside tenant"));
 
+            let with_priority = |name: &str| {
+                let mut candidate = routing.clone();
+                candidate.access.tenants.get_mut("team").unwrap().model_upstream_priorities
+                    .insert("shared".into(), [(name.into(), 0)].into());
+                candidate
+            };
+            assert!(build(with_priority("first")).unwrap().is_some());
+            assert!(build(with_priority("other")).err().unwrap().to_string().contains("outside its allowed list"));
+            assert!(build(with_priority("missing")).err().unwrap().to_string().contains("does not serve model"));
+
             let mut incompatible = routing.clone();
             incompatible.access.clients[0].model_traffic.entry("shared".into()).or_default()
                 .protocols = Some(vec![Protocol::Responses]);
@@ -1247,6 +1511,23 @@ mod tests {
             invalid.access.tenants.get_mut("team").unwrap().model_upstreams
                 .insert("shared".into(), vec!["mistyped".into()]);
             assert!(build(invalid).err().unwrap().to_string().contains("does not serve model"));
+
+            let with_protocols = |protocols| {
+                let mut config = routing.clone();
+                config.access.tenants.get_mut("team").unwrap().model_protocols
+                    .insert("shared".into(), protocols);
+                config
+            };
+            assert!(build(with_protocols(vec![Protocol::ChatCompletions])).unwrap().is_some());
+            let outside_upstream = with_protocols(vec![Protocol::Responses]);
+            assert!(build(outside_upstream).err().unwrap().to_string().contains("no permitted generation protocol"));
+            for protocols in [vec![], vec![Protocol::Responses, Protocol::Responses]] {
+                assert!(build(with_protocols(protocols)).err().unwrap().to_string().contains("nonempty and unique"));
+            }
+            let mut incompatible = with_protocols(vec![Protocol::ChatCompletions]);
+            incompatible.access.clients[0].model_traffic.entry("shared".into()).or_default()
+                .protocols = Some(vec![Protocol::Responses]);
+            assert!(build(incompatible).err().unwrap().to_string().contains("conflicts with the client's allowed protocols"));
         }).await;
     }
 
