@@ -13,8 +13,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let listen = env::var("ORBIGATE_LISTEN")
-        .unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
+    let listen = env::var("ORBIGATE_LISTEN").unwrap_or_else(|_| "127.0.0.1:8080".to_owned());
     let addr: SocketAddr = listen.parse()?;
     let listener = tokio::net::TcpListener::bind(addr).await?;
 
