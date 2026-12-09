@@ -1,28 +1,29 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-labelledby="title desc">
   <title id="title">OrbiGate</title>
-  <desc id="desc">A gateway hub surrounded by connected orbital nodes.</desc>
+  <desc id="desc">A clean gateway portal inside a hexagonal hub, connected by three orbital routes.</desc>
   <defs>
-    <linearGradient id="navy" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#142B4A"/>
+    <linearGradient id="hub" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#193B68"/>
       <stop offset="1" stop-color="#0B1D35"/>
     </linearGradient>
-    <linearGradient id="cyan" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#16B8D4"/>
+    <linearGradient id="door" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#20C5E8"/>
       <stop offset="1" stop-color="#1677FF"/>
     </linearGradient>
   </defs>
-  <g fill="none" stroke-linecap="round" stroke-width="18">
-    <path d="M94 175A190 190 0 0 1 390 82" stroke="#1677FF"/>
-    <path d="M420 125A190 190 0 0 1 423 347" stroke="#142B4A"/>
-    <path d="M384 424A190 190 0 0 1 92 337" stroke="#16B8D4"/>
+  <g fill="none" stroke-linecap="round" stroke-width="15">
+    <path d="M105 164 C151 65 322 36 397 104" stroke="#1677FF"/>
+    <path d="M426 151 C475 236 438 345 374 394" stroke="#193B68"/>
+    <path d="M350 431 C244 482 105 421 78 319" stroke="#16B8D4"/>
   </g>
-  <g fill="url(#cyan)">
-    <circle cx="390" cy="82" r="24"/>
-    <circle cx="92" cy="337" r="24"/>
+  <g fill="#FFFFFF" stroke-width="13">
+    <circle cx="397" cy="104" r="23" stroke="#1677FF"/>
+    <circle cx="78" cy="319" r="23" stroke="#16B8D4"/>
+    <circle cx="374" cy="394" r="23" stroke="#193B68"/>
   </g>
-  <circle cx="423" cy="347" r="24" fill="#142B4A"/>
-  <path d="M256 83 398 165V329L256 411 114 329V165Z" fill="url(#navy)"/>
-  <path d="M174 190 226 160V352L174 322Z" fill="#FFFFFF"/>
-  <path d="M286 160 338 190V322L286 352Z" fill="#FFFFFF"/>
-  <path d="M238 152 274 132 310 152V360L274 380 238 360Z" fill="url(#cyan)"/>
+  <path d="M256 82 395 162V322L256 402 117 322V162Z" fill="url(#hub)"/>
+  <path d="M174 321V211Q174 195 188 187L256 148 324 187Q338 195 338 211V321H294V219L256 197 218 219V321Z" fill="#FFFFFF"/>
+  <path d="M218 321V224L256 202 294 224V321Z" fill="#102A4B"/>
+  <path d="M232 321V235L256 221 280 235V321Z" fill="url(#door)"/>
+  <path d="M232 321H280L322 365H190Z" fill="#20C5E8" opacity=".95"/>
 </svg>
