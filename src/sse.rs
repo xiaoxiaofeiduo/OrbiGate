@@ -8,6 +8,7 @@ use tokio::time::timeout;
 use crate::{
     archive::Leg,
     observe::{Exchange, Observation},
+    resilience::HealthAttempt,
     upstream::Protocol,
     usage::UsageAccumulator,
 };
@@ -19,16 +20,26 @@ pub(crate) fn body(
     protocol: Protocol,
     read_timeout: Duration,
     observation: Option<Observation>,
+    attempt: HealthAttempt,
 ) -> Body {
+    let leg = observation
+        .as_deref()
+        .map_or(Leg::UpstreamResponse(1), Exchange::upstream_response_leg);
     Body::from_stream(stream::try_unfold(
-        (response, EndEvent::default(), observation),
-        move |(mut response, mut end, observation)| async move {
+        (response, EndEvent::default(), observation, Some(attempt)),
+        move |(mut response, mut end, observation, mut attempt)| async move {
             let context = observation.as_deref();
-            let chunk = match timeout(read_timeout, response.chunk()).await {
+            let result = timeout(read_timeout, response.chunk()).await;
+            if !end.finished && !matches!(&result, Ok(Ok(Some(_)))) {
+                if let Some(attempt) = attempt.take() {
+                    attempt.finish(false);
+                }
+            }
+            let chunk = match result {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) if end.finished => {
                     if let Some(context) = context {
-                        context.end_leg(Leg::UpstreamResponse);
+                        context.end_leg(leg);
                     }
                     return Ok(None);
                 }
@@ -59,12 +70,17 @@ pub(crate) fn body(
                 }
             };
             if let Some(context) = context.filter(|context| context.capturing()) {
-                context.body(Leg::UpstreamResponse, chunk.clone());
+                context.body(leg, chunk.clone());
             }
             if !end.finished {
                 end.observe(protocol, &chunk, context);
             }
-            Ok(Some((chunk, (response, end, observation))))
+            if end.finished {
+                if let Some(attempt) = attempt.take() {
+                    attempt.finish(!end.failed);
+                }
+            }
+            Ok(Some((chunk, (response, end, observation, attempt))))
         },
     ))
 }
@@ -82,6 +98,7 @@ struct EndEvent {
     event_limit: bool,
     usage: UsageAccumulator,
     finished: bool,
+    failed: bool,
 }
 
 impl EndEvent {
@@ -166,6 +183,7 @@ impl EndEvent {
                 }
             }
             self.finished = self.has_data && terminal.is_some();
+            self.failed = terminal == Some("upstream_stream_error");
             self.has_data = false;
             self.done_data = false;
             self.event.clear();

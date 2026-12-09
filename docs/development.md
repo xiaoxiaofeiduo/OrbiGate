@@ -57,13 +57,27 @@ api_key_env = "ORBIGATE_GATEWAY_API_KEY"
 models = ["shared-model", "model-a"]
 ```
 
-Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. Each model and protocol has its own round-robin counter. Requests use the selected model ID as supplied. A model with no instance for the requested protocol returns `404`. A failed attempt is returned to the caller, and a subsequent request advances the counter normally.
+Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. Each model and protocol has its own round-robin counter. Requests use the selected model ID as supplied. A model with no instance for the requested protocol returns `404`. By default, a failed attempt is returned to the caller and the next request advances the counter normally.
 
 ### Configure gateway clients
 
 With an upstream configured, define at least one `[[access.clients]]` entry with a unique `name`, an `api_key_env` environment variable, and a `models` list. The sample entry reads `ORBIGATE_GATEWAY_API_KEY`. Set a separate key for each client and a separate credential for the upstream. Use `models = []` for a client with no model access.
 
 Send the gateway client key as `Authorization: Bearer <key>`. Messages also accepts `x-api-key` when no Authorization header is present. Invalid or missing keys get `401`. Requests for a model outside the client's list get `403`, and `GET /v1/models` shows only models the client can access. `GET /healthz` stays public.
+
+### Traffic limits and upstream resilience
+
+Set optional `requests_per_second` and `max_concurrent_requests` on each `[[access.clients]]` entry. Limits apply to authorized generation requests and reset with the gateway process. Rate admission uses a one-second window. An excess request receives `429`, with `Retry-After: 1` for rate limiting. A generation request holds its concurrency slot until the response ends or the client disconnects, including for SSE.
+
+```toml
+[resilience]
+max_attempts = 2
+consecutive_failures = 3
+cooldown_secs = 30
+```
+
+- `max_attempts` counts the initial upstream attempt. The default is one. With additional attempts enabled, a connection failure or upstream `502`, `503`, or `504` before streaming can select another eligible instance for the same model and protocol. The request uses each instance at most once. Validation errors, upstream `4xx`, ambiguous transport errors, and gateway timeouts return to the caller. Once SSE forwarding begins, any failure is reported on that stream.
+- Set `consecutive_failures` to enable passive ejection per upstream instance and protocol. Transport failures, timeouts, upstream `5xx`, invalid responses, and incomplete SSE count as failures. A valid response or completed SSE stream resets the failure count. Client cancellation releases the attempt. After `cooldown_secs`, one request can probe the instance. A successful probe restores it. If no eligible instance remains before the first attempt, the gateway returns `503`.
 
 ### Test the gateway routes
 
@@ -124,6 +138,8 @@ The metrics include request outcomes and duration, active requests, upstream hea
 ### Full HTTP exchange archive
 
 Set `archive_dir` to enable full capture for authenticated model API calls. For each call, look in `<archive_dir>/orbigate-http/<request-id>/` for `exchange.json` and up to four `.body` files covering the client request, upstream request, upstream response, and client response. The manifest includes HTTP metadata, byte counts, usage, and completeness for each leg. The body files preserve the bytes observed by the HTTP application, including SSE delimiters. Authentication headers, cookies, and recognized credential query parameters are redacted. Unauthenticated requests appear in the request completion log.
+
+When fallback makes another attempt, the manifest adds `upstream_attempts` in dispatch order, and the additional body files are numbered, such as `upstream_request_2.body` and `upstream_response_2.body`. The client response has one body file. The completion log includes the attempt count, and metrics count each dispatch by upstream instance.
 
 Use a private archive directory per gateway process. Completed and abandoned archives age out based on their directory modification time. Cleanup runs at startup and periodically. The default retention is seven days and the default archive byte limit is 1 GiB. When the write queue or disk budget is exhausted, requests continue and archive failures are reported in logs and `orbigate_archive_exchanges_total`. A manifest is published after the write queue processes its body data. An incomplete exchange is marked partial or failed if the manifest can be written.
 

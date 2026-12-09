@@ -16,6 +16,13 @@ timeout_secs = 30
 name = "local-client"
 api_key_env = "ORBIGATE_GATEWAY_API_KEY"
 models = ["deepseek-flash"]
+# requests_per_second = 10
+# max_concurrent_requests = 4
+
+[resilience]
+# max_attempts = 2
+# consecutive_failures = 3
+# cooldown_secs = 30
 
 [observability]
 # metrics_listen = "127.0.0.1:9090"

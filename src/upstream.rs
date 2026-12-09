@@ -139,17 +139,17 @@ impl Upstream {
         }
         let outgoing = outgoing.build()?;
         if let Some(observation) = observation {
-            observation.begin_upstream();
+            let leg = Leg::UpstreamRequest(observation.begin_upstream());
             if observation.capturing() {
                 observation.head(
-                    Leg::UpstreamRequest,
+                    leg,
                     outgoing.method().to_string(),
                     Some(outgoing.url().to_string()),
                     outgoing.headers(),
                 );
                 if let Some(bytes) = outgoing.body().and_then(reqwest::Body::as_bytes) {
-                    observation.body(Leg::UpstreamRequest, Bytes::copy_from_slice(bytes));
-                    observation.end_leg(Leg::UpstreamRequest);
+                    observation.body(leg, Bytes::copy_from_slice(bytes));
+                    observation.end_leg(leg);
                 }
             }
         }
@@ -195,9 +195,15 @@ impl Upstream {
         let body = if stream {
             timeout(self.timeout, read_json(response, observation))
                 .await
-                .map_err(|_| UpstreamError::Timeout)??
+                .map_err(|_| UpstreamError::Timeout)?
         } else {
-            read_json(response, observation).await?
+            read_json(response, observation).await
+        };
+        let body = match body {
+            Err(UpstreamError::BadGateway) if service_unavailable(status) => {
+                return Err(UpstreamError::Unavailable)
+            }
+            body => body?,
         };
         if let Some(observation) = observation.filter(|_| status.is_success()) {
             let mut usage = UsageAccumulator::default();
@@ -218,10 +224,11 @@ async fn read_json(
     mut response: Response,
     observation: Option<&Exchange>,
 ) -> Result<Vec<u8>, UpstreamError> {
+    let leg = observation.map_or(Leg::UpstreamResponse(1), Exchange::upstream_response_leg);
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         if let Some(observation) = observation.filter(|observation| observation.capturing()) {
-            observation.body(Leg::UpstreamResponse, chunk.clone());
+            observation.body(leg, chunk.clone());
         }
         if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
             return Err(UpstreamError::BadGateway);
@@ -229,7 +236,7 @@ async fn read_json(
         body.extend_from_slice(&chunk);
     }
     if let Some(observation) = observation {
-        observation.end_leg(Leg::UpstreamResponse);
+        observation.end_leg(leg);
     }
     serde_json::from_slice::<IgnoredAny>(&body).map_err(|_| UpstreamError::BadGateway)?;
     Ok(body)
@@ -260,14 +267,25 @@ pub(crate) enum UpstreamResponse {
 
 pub(crate) enum UpstreamError {
     Timeout,
+    Connect,
     Transport,
     BadGateway,
+    Unavailable,
+}
+
+pub(crate) fn service_unavailable(status: StatusCode) -> bool {
+    matches!(
+        status,
+        StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE | StatusCode::GATEWAY_TIMEOUT
+    )
 }
 
 impl From<reqwest::Error> for UpstreamError {
     fn from(error: reqwest::Error) -> Self {
         if error.is_timeout() {
             Self::Timeout
+        } else if error.is_connect() {
+            Self::Connect
         } else {
             Self::Transport
         }

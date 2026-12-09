@@ -2,14 +2,18 @@ mod access;
 mod api;
 mod archive;
 mod observe;
+mod resilience;
 mod routing;
 mod sse;
+mod traffic;
 mod upstream;
 mod usage;
 
 pub use access::{AccessControl, ClientAccess};
 pub use observe::{ArchiveConfig, Observer};
+pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
+pub use traffic::ClientLimits;
 pub use upstream::{Protocol, Upstream};
 
 pub fn app() -> axum::Router {

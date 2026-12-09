@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
@@ -229,7 +230,16 @@ struct Record {
     final_usage: bool,
     usage_limit: bool,
     capture: Option<Arc<Capture>>,
-    legs: [Option<Stage>; 4],
+    legs: HashMap<Leg, Stage>,
+    attempts: Vec<Attempt>,
+}
+
+#[derive(Serialize)]
+struct Attempt {
+    upstream: Option<String>,
+    status: Option<u16>,
+    header_seconds: Option<f64>,
+    outcome: Option<&'static str>,
 }
 
 #[derive(Serialize)]
@@ -380,15 +390,25 @@ impl Exchange {
         data.model = Some(model.to_owned());
         data.upstream = Some(upstream.to_owned());
         data.stream = Some(stream);
+        data.outcome = None;
     }
 
     pub(crate) fn stream_requested(&self, stream: bool) {
         self.data.lock().unwrap().stream = Some(stream);
     }
 
-    pub(crate) fn begin_upstream(&self) {
+    pub(crate) fn begin_upstream(&self) -> usize {
         let mut data = self.data.lock().unwrap();
         data.upstream_started = Some(Instant::now());
+        data.upstream_status = None;
+        data.header_seconds = None;
+        let upstream = data.upstream.clone();
+        data.attempts.push(Attempt {
+            upstream,
+            status: None,
+            header_seconds: None,
+            outcome: None,
+        });
         if let (Some(model), Some(upstream)) = (data.model.as_deref(), data.upstream.as_deref()) {
             self.observer
                 .0
@@ -396,6 +416,7 @@ impl Exchange {
                 .with_label_values(&[self.endpoint, model, upstream])
                 .inc();
         }
+        data.attempts.len()
     }
 
     pub(crate) fn upstream_headers(&self, status: StatusCode, headers: &HeaderMap) {
@@ -404,13 +425,23 @@ impl Exchange {
         data.header_seconds = data
             .upstream_started
             .map(|start| start.elapsed().as_secs_f64());
+        let attempt = data.attempts.len();
+        let header_seconds = data.header_seconds;
+        if let Some(summary) = data.attempts.last_mut() {
+            summary.status = Some(status.as_u16());
+            summary.header_seconds = header_seconds;
+        }
         drop(data);
         self.head(
-            Leg::UpstreamResponse,
+            Leg::UpstreamResponse(attempt),
             status.as_u16().to_string(),
             None,
             headers,
         );
+    }
+
+    pub(crate) fn upstream_response_leg(&self) -> Leg {
+        Leg::UpstreamResponse(self.data.lock().unwrap().attempts.len())
     }
 
     pub(crate) fn first_event(&self) {
@@ -422,7 +453,11 @@ impl Exchange {
     }
 
     pub(crate) fn outcome(&self, outcome: &'static str) {
-        self.data.lock().unwrap().outcome = Some(outcome);
+        let mut data = self.data.lock().unwrap();
+        data.outcome = Some(outcome);
+        if let Some(attempt) = data.attempts.last_mut() {
+            attempt.outcome = Some(outcome);
+        }
     }
 
     pub(crate) fn usage(&self, usage: Usage, final_usage: bool) {
@@ -448,21 +483,24 @@ impl Exchange {
     ) {
         let mut data = self.data.lock().unwrap();
         if data.capture.is_some() {
-            data.legs[leg as usize] = Some(Stage {
-                method_or_status,
-                target,
-                headers: safe_headers(headers),
-                trailers: Vec::new(),
-                bytes: 0,
-                complete: false,
-                observed_at_seconds: self.started.elapsed().as_secs_f64(),
-            });
+            data.legs.insert(
+                leg,
+                Stage {
+                    method_or_status,
+                    target,
+                    headers: safe_headers(headers),
+                    trailers: Vec::new(),
+                    bytes: 0,
+                    complete: false,
+                    observed_at_seconds: self.started.elapsed().as_secs_f64(),
+                },
+            );
         }
     }
 
     pub(crate) fn body(&self, leg: Leg, bytes: Bytes) {
         let mut data = self.data.lock().unwrap();
-        if let Some(stage) = &mut data.legs[leg as usize] {
+        if let Some(stage) = data.legs.get_mut(&leg) {
             stage.bytes += bytes.len() as u64;
         }
         if let (Some(archive), Some(capture)) = (&self.observer.0.archive, &data.capture) {
@@ -471,17 +509,14 @@ impl Exchange {
     }
 
     fn trailers(&self, leg: Leg, trailers: &HeaderMap) {
-        if let Some(stage) = &mut self.data.lock().unwrap().legs[leg as usize] {
+        if let Some(stage) = self.data.lock().unwrap().legs.get_mut(&leg) {
             stage.trailers = safe_headers(trailers);
         }
     }
 
     pub(crate) fn end_leg(&self, leg: Leg) {
         let mut data = self.data.lock().unwrap();
-        if let Some(stage) = data.legs[leg as usize]
-            .as_mut()
-            .filter(|stage| !stage.complete)
-        {
+        if let Some(stage) = data.legs.get_mut(&leg).filter(|stage| !stage.complete) {
             stage.complete = true;
             if let (Some(archive), Some(capture)) = (&self.observer.0.archive, &data.capture) {
                 archive.end_leg(capture, leg);
@@ -586,19 +621,24 @@ impl Exchange {
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
             output_tokens = data.usage.output, usage_final = data.final_usage, usage_event_limit = data.usage_limit,
-            archive_state, "Gateway request finished"
+            attempts = data.attempts.len(), archive_state, "Gateway request finished"
         );
 
         if let (Some(archive), Some(capture)) = (&metrics.archive, data.capture.take()) {
             let mut legs = serde_json::Map::new();
             let mut all_complete = complete;
-            for leg in Leg::ALL {
-                let stage = &data.legs[leg as usize];
+            if let Some(attempt) = data.attempts.last_mut() {
+                attempt.outcome = Some(outcome);
+            }
+            let retry_legs = (2..=data.attempts.len())
+                .flat_map(|number| [Leg::UpstreamRequest(number), Leg::UpstreamResponse(number)]);
+            for leg in Leg::ALL.into_iter().chain(retry_legs) {
+                let stage = data.legs.get(&leg);
                 all_complete &= stage.as_ref().is_none_or(|stage| stage.complete);
                 let value = stage.as_ref().map_or_else(
                     || json!({"state": match leg {
-                        Leg::UpstreamRequest | Leg::UpstreamResponse if data.upstream_started.is_none() => "not_attempted",
-                        Leg::UpstreamResponse => "not_received",
+                        Leg::UpstreamRequest(_) | Leg::UpstreamResponse(_) if data.upstream_started.is_none() => "not_attempted",
+                        Leg::UpstreamResponse(_) => "not_received",
                         _ => "not_observed",
                     }}),
                     |stage| {
@@ -609,14 +649,14 @@ impl Exchange {
                         })
                     },
                 );
-                legs.insert(leg.name().to_owned(), value);
+                legs.insert(leg.name().into_owned(), value);
             }
             let queued = archive.finish(capture, json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "endpoint": self.endpoint,
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,
-                "usage_event_limit": data.usage_limit, "stages": legs,
+                "usage_event_limit": data.usage_limit, "stages": legs, "upstream_attempts": data.attempts,
             }), all_complete);
             if !queued {
                 metrics

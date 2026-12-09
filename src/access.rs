@@ -2,11 +2,15 @@ use std::{collections::HashSet, sync::Arc};
 
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
+use tokio::sync::OwnedSemaphorePermit;
+
+use crate::traffic::{ClientLimits, Denied, Traffic};
 
 pub struct ClientAccess {
     name: String,
     key_digest: [u8; 32],
     models: Vec<String>,
+    traffic: Traffic,
 }
 
 impl ClientAccess {
@@ -22,7 +26,17 @@ impl ClientAccess {
             name,
             key_digest: Sha256::digest(api_key.as_bytes()).into(),
             models,
+            traffic: Traffic::default(),
         })
+    }
+
+    pub fn with_limits(mut self, limits: ClientLimits) -> Result<Self, String> {
+        self.traffic = Traffic::new(limits)?;
+        Ok(self)
+    }
+
+    pub(crate) fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, Denied> {
+        self.traffic.enter()
     }
 
     pub(crate) fn name(&self) -> &str {

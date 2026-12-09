@@ -6,7 +6,10 @@ use std::{
     },
 };
 
-use crate::{Protocol, Upstream};
+use crate::{
+    resilience::{Circuit, HealthAttempt},
+    Protocol, ResiliencePolicy, Upstream,
+};
 
 pub struct UpstreamInstance {
     pub name: String,
@@ -15,12 +18,30 @@ pub struct UpstreamInstance {
 }
 
 #[derive(Clone)]
-pub struct UpstreamPool(Arc<BTreeMap<String, [RoundRobin; Protocol::ALL.len()]>>);
+pub struct UpstreamPool {
+    routes: Arc<BTreeMap<String, [RoundRobin; Protocol::ALL.len()]>>,
+    pub(crate) policy: ResiliencePolicy,
+}
 
 #[derive(Default)]
 pub(crate) struct RoundRobin {
-    instances: Vec<Arc<UpstreamInstance>>,
+    instances: Vec<Arc<Instance>>,
     next: AtomicUsize,
+}
+
+pub(crate) struct Instance {
+    pub(crate) config: UpstreamInstance,
+    circuits: [Arc<Circuit>; Protocol::ALL.len()],
+}
+
+impl Instance {
+    pub(crate) fn admit(
+        &self,
+        protocol: Protocol,
+        policy: ResiliencePolicy,
+    ) -> Option<HealthAttempt> {
+        self.circuits[protocol as usize].admit(policy)
+    }
 }
 
 impl UpstreamPool {
@@ -43,18 +64,28 @@ impl UpstreamPool {
         }
 
         let mut routes = BTreeMap::<String, [RoundRobin; Protocol::ALL.len()]>::new();
-        for instance in instances {
-            let instance = Arc::new(instance);
-            for model in instance.upstream.models() {
+        for config in instances {
+            let name: Arc<str> = config.name.as_str().into();
+            let circuits = Protocol::ALL.map(|protocol| Circuit::new(name.clone(), protocol));
+            let instance = Arc::new(Instance { config, circuits });
+            for model in instance.config.upstream.models() {
                 let by_protocol = routes.entry(model.clone()).or_default();
-                for &protocol in &instance.protocols {
+                for &protocol in &instance.config.protocols {
                     by_protocol[protocol as usize]
                         .instances
                         .push(instance.clone());
                 }
             }
         }
-        Ok(Self(Arc::new(routes)))
+        Ok(Self {
+            routes: Arc::new(routes),
+            policy: ResiliencePolicy::default(),
+        })
+    }
+
+    pub fn with_resilience(mut self, policy: ResiliencePolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     pub(crate) fn single(upstream: Upstream) -> Self {
@@ -67,20 +98,24 @@ impl UpstreamPool {
     }
 
     pub(crate) fn models(&self) -> impl Iterator<Item = &str> {
-        self.0.keys().map(String::as_str)
+        self.routes.keys().map(String::as_str)
     }
 
     pub(crate) fn routes_for(&self, model: &str) -> Option<&[RoundRobin; Protocol::ALL.len()]> {
-        self.0.get(model)
+        self.routes.get(model)
     }
 }
 
 impl RoundRobin {
-    pub(crate) fn select(&self) -> Option<&UpstreamInstance> {
-        if self.instances.is_empty() {
-            return None;
-        }
-        let index = self.next.fetch_add(1, Ordering::Relaxed) % self.instances.len();
-        Some(&self.instances[index])
+    pub(crate) fn is_empty(&self) -> bool {
+        self.instances.is_empty()
+    }
+
+    pub(crate) fn candidates(&self) -> impl Iterator<Item = &Instance> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.instances.len().max(1);
+        self.instances[start..]
+            .iter()
+            .chain(&self.instances[..start])
+            .map(Arc::as_ref)
     }
 }

@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::HashMap,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Write},
@@ -23,29 +24,32 @@ pub struct ArchiveConfig {
     pub max_bytes: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Leg {
     ClientRequest,
-    UpstreamRequest,
-    UpstreamResponse,
+    UpstreamRequest(usize),
+    UpstreamResponse(usize),
     ClientResponse,
 }
 
 impl Leg {
     pub(crate) const ALL: [Self; 4] = [
         Self::ClientRequest,
-        Self::UpstreamRequest,
-        Self::UpstreamResponse,
+        Self::UpstreamRequest(1),
+        Self::UpstreamResponse(1),
         Self::ClientResponse,
     ];
 
-    pub(crate) fn name(self) -> &'static str {
-        match self {
+    pub(crate) fn name(self) -> Cow<'static, str> {
+        let base = match self {
             Self::ClientRequest => "client_request",
-            Self::UpstreamRequest => "upstream_request",
-            Self::UpstreamResponse => "upstream_response",
+            Self::UpstreamRequest(1) => "upstream_request",
+            Self::UpstreamResponse(1) => "upstream_response",
             Self::ClientResponse => "client_response",
-        }
+            Self::UpstreamRequest(n) => return format!("upstream_request_{n}").into(),
+            Self::UpstreamResponse(n) => return format!("upstream_response_{n}").into(),
+        };
+        base.into()
     }
 }
 
@@ -127,7 +131,7 @@ impl Archive {
 }
 
 fn run(rx: mpsc::Receiver<Work>, config: ArchiveConfig, outcomes: IntCounterVec) {
-    let mut open = HashMap::<Uuid, [Option<File>; 4]>::new();
+    let mut open = HashMap::<Uuid, HashMap<Leg, File>>::new();
     let mut used = scan(&config, &open);
     let mut cleaned = Instant::now();
     loop {
@@ -141,15 +145,15 @@ fn run(rx: mpsc::Receiver<Work>, config: ArchiveConfig, outcomes: IntCounterVec)
                 let files = open.entry(capture.id).or_default();
                 let result = (|| {
                     reserve(&mut used, config.max_bytes, bytes.len())?;
-                    let file = &mut files[leg as usize];
-                    if file.is_none() {
-                        let dir = config.directory.join(capture.id.to_string());
-                        private_dir(&dir)?;
-                        *file = Some(private_file(&dir.join(format!("{}.body", leg.name())))?);
-                    }
-                    file.as_mut()
-                        .expect("archive file opened")
-                        .write_all(&bytes)
+                    let file = match files.entry(leg) {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            let dir = config.directory.join(capture.id.to_string());
+                            private_dir(&dir)?;
+                            entry.insert(private_file(&dir.join(format!("{}.body", leg.name())))?)
+                        }
+                    };
+                    file.write_all(&bytes)
                 })();
                 if let Err(error) = result {
                     capture.failed.store(true, Ordering::Relaxed);
@@ -158,7 +162,7 @@ fn run(rx: mpsc::Receiver<Work>, config: ArchiveConfig, outcomes: IntCounterVec)
             }
             Ok(Work::Seal(id, leg)) => {
                 if let Some(files) = open.get_mut(&id) {
-                    files[leg as usize] = None;
+                    files.remove(&leg);
                 }
             }
             Ok(Work::Finish(capture, mut manifest, complete)) => {
@@ -201,7 +205,7 @@ fn reserve(used: &mut u64, limit: u64, bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn scan(config: &ArchiveConfig, open: &HashMap<Uuid, [Option<File>; 4]>) -> u64 {
+fn scan(config: &ArchiveConfig, open: &HashMap<Uuid, HashMap<Leg, File>>) -> u64 {
     let Ok(entries) = fs::read_dir(&config.directory) else {
         return config.max_bytes;
     };

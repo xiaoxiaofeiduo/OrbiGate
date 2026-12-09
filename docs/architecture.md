@@ -8,6 +8,8 @@ The server authenticates model routes using named clients and checks each client
 
 The routing table groups configured instances by model and protocol. Each group selects an instance in round-robin order. The selected instance owns its connection settings, timeout, and upstream credential.
 
+Optional traffic limits apply per client. Passive health is shared by routes that use the same upstream instance and protocol. A bounded fallback can select another instance from the same route before SSE forwarding, and each attempt remains visible in the exchange archive.
+
 Model routes share a request ID across logs, metrics collection, and the optional HTTP exchange archive. The SSE relay observes terminal events and provider usage while forwarding the original bytes. Prometheus scraping and archive storage are independently configured.
 
 ## Intended logical boundaries

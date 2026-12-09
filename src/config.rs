@@ -3,13 +3,14 @@ use std::{
     error::Error,
     fs,
     net::SocketAddr,
-    num::NonZeroU64,
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use orbigate::{
-    AccessControl, ArchiveConfig, ClientAccess, Protocol, Upstream, UpstreamInstance, UpstreamPool,
+    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, Protocol, ResiliencePolicy, Upstream,
+    UpstreamInstance, UpstreamPool,
 };
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
@@ -24,6 +25,25 @@ pub(crate) struct Config {
     upstreams: Vec<UpstreamConfig>,
     access: AccessConfig,
     pub(crate) observability: ObservabilityConfig,
+    resilience: ResilienceConfig,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct ResilienceConfig {
+    max_attempts: NonZeroUsize,
+    consecutive_failures: Option<NonZeroU32>,
+    cooldown_secs: NonZeroU64,
+}
+
+impl Default for ResilienceConfig {
+    fn default() -> Self {
+        Self {
+            max_attempts: NonZeroUsize::MIN,
+            consecutive_failures: None,
+            cooldown_secs: NonZeroU64::new(30).unwrap(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -79,6 +99,8 @@ struct ClientConfig {
     name: String,
     api_key_env: String,
     models: Vec<String>,
+    requests_per_second: Option<NonZeroU32>,
+    max_concurrent_requests: Option<NonZeroUsize>,
 }
 
 impl AccessConfig {
@@ -98,11 +120,14 @@ impl AccessConfig {
                 )
                 .into());
             }
-            clients.push(ClientAccess::new(
-                client.name.clone(),
-                &key,
-                client.models.clone(),
-            )?);
+            clients.push(
+                ClientAccess::new(client.name.clone(), &key, client.models.clone())?.with_limits(
+                    ClientLimits {
+                        requests_per_second: client.requests_per_second,
+                        max_concurrent_requests: client.max_concurrent_requests,
+                    },
+                )?,
+            );
         }
         Ok(AccessControl::new(clients)?)
     }
@@ -288,7 +313,11 @@ impl Config {
             instances.push(instance);
             keys.extend(key);
         }
-        let pool = UpstreamPool::new(instances)?;
+        let pool = UpstreamPool::new(instances)?.with_resilience(ResiliencePolicy {
+            max_attempts: self.resilience.max_attempts,
+            consecutive_failures: self.resilience.consecutive_failures,
+            cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
+        });
         let access = self.access.load(&keys)?;
         Ok(Some((pool, access)))
     }

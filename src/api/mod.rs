@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     extract::{rejection::JsonRejection, Request, State},
     http::{
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
         HeaderMap, StatusCode,
     },
     middleware::{self, Next},
@@ -16,7 +16,8 @@ use serde_json::{json, Value};
 use crate::{
     observe::{self, Observation},
     sse,
-    upstream::{Protocol, UpstreamError, UpstreamResponse},
+    traffic::{self, Denied},
+    upstream::{service_unavailable, Protocol, UpstreamError, UpstreamResponse},
     AccessControl, ClientAccess, UpstreamPool,
 };
 
@@ -192,7 +193,10 @@ async fn forward(
     {
         observation.stream_requested(stream);
     }
-    if client.is_some_and(|Extension(client)| !client.allows(model)) {
+    if client
+        .as_ref()
+        .is_some_and(|Extension(client)| !client.allows(model))
+    {
         return api_error(
             protocol,
             StatusCode::FORBIDDEN,
@@ -234,55 +238,137 @@ async fn forward(
         }
     };
 
-    let Some(instance) = routes[protocol as usize].select() else {
+    let route = &routes[protocol as usize];
+    if route.is_empty() {
         return api_error(
             protocol,
             StatusCode::NOT_FOUND,
             "model_protocol_unavailable",
             "No upstream for this model supports the requested protocol",
         );
-    };
+    }
     if let Some(observation) = &observation {
-        observation.configure(model, &instance.name, stream);
+        observation.stream_requested(stream);
     }
-    let response = instance
-        .upstream
-        .forward(protocol, &request, headers, stream, observation.as_deref())
-        .await;
-    if let (Some(observation), Err(error)) = (&observation, &response) {
-        observation.outcome(match error {
-            UpstreamError::Timeout => "upstream_timeout",
-            UpstreamError::Transport => "upstream_transport_error",
-            UpstreamError::BadGateway => "upstream_invalid_response",
-        });
-    }
-    match response {
-        Ok(UpstreamResponse::Json(status, body)) => {
-            (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+    let permit = match client.map(|Extension(client)| client.admit()).transpose() {
+        Ok(permit) => permit.flatten(),
+        Err(denied) => {
+            let (outcome, code, message) = match denied {
+                Denied::Rate => (
+                    "rate_limited",
+                    "rate_limit_exceeded",
+                    "This gateway client has reached its request rate limit",
+                ),
+                Denied::Concurrency => (
+                    "concurrency_limited",
+                    "concurrency_limit_exceeded",
+                    "This gateway client has reached its concurrent request limit",
+                ),
+            };
+            if let Some(observation) = &observation {
+                observation.outcome(outcome);
+            }
+            let response = api_error(protocol, StatusCode::TOO_MANY_REQUESTS, code, message);
+            return if matches!(denied, Denied::Rate) {
+                ([(RETRY_AFTER, "1")], response).into_response()
+            } else {
+                response
+            };
         }
-        Ok(UpstreamResponse::Events {
-            response,
-            content_type,
-            read_timeout,
-        }) => (
-            response.status(),
-            [(CONTENT_TYPE, content_type)],
-            sse::body(response, protocol, read_timeout, observation),
-        )
-            .into_response(),
-        Err(UpstreamError::Timeout) => api_error(
-            protocol,
-            StatusCode::GATEWAY_TIMEOUT,
-            "upstream_timeout",
-            "The upstream request timed out",
-        ),
-        Err(UpstreamError::BadGateway | UpstreamError::Transport) => api_error(
-            protocol,
-            StatusCode::BAD_GATEWAY,
-            "upstream_error",
-            "The upstream did not return a usable response",
-        ),
+    };
+
+    let mut last_response = None;
+    for (instance, attempt) in route
+        .candidates()
+        .filter_map(|instance| {
+            instance
+                .admit(protocol, pool.policy)
+                .map(|attempt| (instance, attempt))
+        })
+        .take(pool.policy.max_attempts.get())
+    {
+        if let Some(observation) = &observation {
+            observation.configure(model, &instance.config.name, stream);
+        }
+        let result = instance
+            .config
+            .upstream
+            .forward(protocol, &request, headers, stream, observation.as_deref())
+            .await;
+        let (response, outcome, healthy, fallback) = match result {
+            Ok(UpstreamResponse::Events {
+                response,
+                content_type,
+                read_timeout,
+            }) => {
+                let response = (
+                    response.status(),
+                    [(CONTENT_TYPE, content_type)],
+                    sse::body(response, protocol, read_timeout, observation, attempt),
+                )
+                    .into_response();
+                return traffic::hold(response, permit);
+            }
+            Ok(UpstreamResponse::Json(status, body)) => {
+                let outcome = match status.as_u16() {
+                    400..=499 => "upstream_4xx",
+                    500..=599 => "upstream_5xx",
+                    _ => "success",
+                };
+                (
+                    (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
+                    outcome,
+                    !status.is_server_error(),
+                    service_unavailable(status),
+                )
+            }
+            Err(error) => {
+                let (outcome, fallback) = match error {
+                    UpstreamError::Timeout => ("upstream_timeout", false),
+                    UpstreamError::Connect => ("upstream_connect_error", true),
+                    UpstreamError::Transport => ("upstream_transport_error", false),
+                    UpstreamError::BadGateway => ("upstream_invalid_response", false),
+                    UpstreamError::Unavailable => ("upstream_5xx", true),
+                };
+                let response = if matches!(error, UpstreamError::Timeout) {
+                    api_error(
+                        protocol,
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream_timeout",
+                        "The upstream request timed out",
+                    )
+                } else {
+                    api_error(
+                        protocol,
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        "The upstream did not return a usable response",
+                    )
+                };
+                (response, outcome, false, fallback)
+            }
+        };
+        attempt.finish(healthy);
+        if let Some(observation) = &observation {
+            observation.outcome(outcome);
+        }
+        if !fallback {
+            return traffic::hold(response, permit);
+        }
+        last_response = Some(response);
     }
+    let response = last_response.unwrap_or_else(|| {
+        if let Some(observation) = &observation {
+            observation.outcome("upstreams_unavailable");
+        }
+        api_error(
+            protocol,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "upstreams_unavailable",
+            "All upstreams for this model and protocol are temporarily unavailable",
+        )
+    });
+    traffic::hold(response, permit)
 }
 
 fn api_error(protocol: Protocol, status: StatusCode, code: &str, message: &str) -> Response {
@@ -292,12 +378,15 @@ fn api_error(protocol: Protocol, status: StatusCode, code: &str, message: &str) 
             StatusCode::FORBIDDEN => "permission_error",
             StatusCode::NOT_FOUND => "not_found_error",
             StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
+            StatusCode::TOO_MANY_REQUESTS => "rate_limit_error",
             status if status.is_server_error() => "api_error",
             _ => "invalid_request_error",
         };
         json!({"type": "error", "error": {"type": kind, "message": message}})
     } else {
-        let kind = if status.is_server_error() {
+        let kind = if status == StatusCode::TOO_MANY_REQUESTS {
+            "rate_limit_error"
+        } else if status.is_server_error() {
             "server_error"
         } else {
             "invalid_request_error"
