@@ -3,7 +3,7 @@ mod config;
 use std::time::Duration;
 
 use config::Config;
-use orbigate::{app, app_with_upstream, Upstream};
+use orbigate::{app, app_with_access, Upstream};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
@@ -15,6 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let gateway = if let Some(upstream) = config.upstream {
+        let access = config.access.load(upstream.api_key.as_deref())?;
         let timeout_secs = upstream.timeout_secs.get();
         let provider = Upstream::new(
             upstream.base_url,
@@ -29,7 +30,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             api_key_configured = upstream.api_key.is_some(),
             "Upstream configuration loaded"
         );
-        app_with_upstream(provider)
+        app_with_access(provider, access)
     } else {
         app()
     };

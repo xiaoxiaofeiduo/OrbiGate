@@ -30,19 +30,29 @@ The optional `upstream` section takes an HTTP(S) `base_url`, a `model`, and a po
 
 Set `ORBIGATE_UPSTREAM_API_KEY` in the environment if the upstream requires authentication. OrbiGate sends a Bearer token for Chat Completions and Responses, and `x-api-key` for Messages. For Messages it forwards `anthropic-version` and `anthropic-beta` when supplied, and defaults the version to `2023-06-01`.
 
+### Configure gateway clients
+
+With an upstream configured, define at least one `[[access.clients]]` entry with a unique `name`, an `api_key_env` environment variable, and a `models` list. The sample entry reads `ORBIGATE_GATEWAY_API_KEY`. Set a separate key for each client and a separate credential for the upstream. Use `models = []` for a client with no model access.
+
+Send the gateway client key as `Authorization: Bearer <key>`. Messages also accepts `x-api-key` when no Authorization header is present. Invalid or missing keys get `401`. Requests for a model outside the client's list get `403`, and `GET /v1/models` shows only models the client can access. `GET /healthz` stays public.
+
 ### Test the gateway routes
 
-Start OrbiGate with the example configuration and a DeepSeek API key in the environment. Query the configured model, then use one of the three non-streaming routes:
+Start OrbiGate with the example configuration and both keys in the environment. Query the configured model, then use one of the three non-streaming routes.
 
 ```bash
-curl http://127.0.0.1:8080/v1/models
+curl http://127.0.0.1:8080/v1/models \
+  -H "Authorization: Bearer ${ORBIGATE_GATEWAY_API_KEY}"
 curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer ${ORBIGATE_GATEWAY_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-flash","messages":[{"role":"user","content":"Hello"}]}'
 curl http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer ${ORBIGATE_GATEWAY_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-flash","input":"Hello"}'
 curl http://127.0.0.1:8080/v1/messages \
+  -H "x-api-key: ${ORBIGATE_GATEWAY_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-flash","max_tokens":32,"messages":[{"role":"user","content":"Hello"}]}'
 ```
@@ -55,6 +65,7 @@ Set `stream: true` on any of the three generation routes. With `curl`, use `-N` 
 
 ```bash
 curl -N http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer ${ORBIGATE_GATEWAY_API_KEY}" \
   -H 'Content-Type: application/json' \
   -d '{"model":"deepseek-flash","input":"Hello","stream":true}'
 ```

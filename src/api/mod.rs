@@ -1,16 +1,22 @@
+use std::sync::Arc;
+
 use axum::{
-    extract::{rejection::JsonRejection, State},
-    http::{header::CONTENT_TYPE, HeaderMap, StatusCode},
+    extract::{rejection::JsonRejection, Request, State},
+    http::{
+        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        HeaderMap, StatusCode,
+    },
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde_json::{json, Value};
 
 use crate::{
     sse,
     upstream::{Protocol, UpstreamError, UpstreamResponse},
-    Upstream,
+    AccessControl, ClientAccess, Upstream,
 };
 
 pub fn router() -> Router {
@@ -26,48 +32,108 @@ pub(crate) fn upstream_routes(upstream: Upstream) -> Router {
         .with_state(upstream)
 }
 
+pub(crate) fn protected_upstream_routes(upstream: Upstream, access: AccessControl) -> Router {
+    upstream_routes(upstream).route_layer(middleware::from_fn_with_state(
+        Arc::new(access),
+        authenticate,
+    ))
+}
+
+async fn authenticate(
+    State(access): State<Arc<AccessControl>>,
+    mut request: Request,
+    next: Next,
+) -> Response {
+    let protocol = if request.uri().path() == "/v1/messages" {
+        Protocol::Messages
+    } else {
+        Protocol::ChatCompletions
+    };
+    let key = match request.headers().get(AUTHORIZATION) {
+        Some(header) => header
+            .to_str()
+            .ok()
+            .and_then(|value| value.split_once(' '))
+            .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+            .map(|(_, key)| key.as_bytes()),
+        None if protocol == Protocol::Messages => {
+            request.headers().get("x-api-key").map(|key| key.as_bytes())
+        }
+        None => None,
+    };
+
+    let Some(client) = key.and_then(|key| access.authenticate(key)) else {
+        let response = api_error(
+            protocol,
+            StatusCode::UNAUTHORIZED,
+            "invalid_api_key",
+            "A valid gateway API key is required",
+        );
+        return ([(WWW_AUTHENTICATE, "Bearer")], response).into_response();
+    };
+    tracing::debug!(client = %client.name(), "Gateway client authenticated");
+    request.extensions_mut().insert(client);
+    next.run(request).await
+}
+
 async fn health() -> Json<Value> {
     Json(json!({ "status": "ok", "service": "orbigate" }))
 }
 
-async fn models(State(upstream): State<Upstream>) -> Json<Value> {
-    Json(json!({
-        "object": "list",
-        "data": [{
+async fn models(
+    State(upstream): State<Upstream>,
+    client: Option<Extension<Arc<ClientAccess>>>,
+) -> Json<Value> {
+    let data = if client.is_some_and(|Extension(client)| !client.allows(upstream.model())) {
+        Vec::new()
+    } else {
+        vec![json!({
             "id": upstream.model(),
             "object": "model",
             "created": 0,
             "owned_by": "orbigate"
-        }]
-    }))
+        })]
+    };
+    Json(json!({"object": "list", "data": data}))
 }
 
 async fn chat_completions(
     State(upstream): State<Upstream>,
+    client: Option<Extension<Arc<ClientAccess>>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    forward(upstream, Protocol::ChatCompletions, None, request).await
+    forward(upstream, Protocol::ChatCompletions, None, client, request).await
 }
 
 async fn responses(
     State(upstream): State<Upstream>,
+    client: Option<Extension<Arc<ClientAccess>>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    forward(upstream, Protocol::Responses, None, request).await
+    forward(upstream, Protocol::Responses, None, client, request).await
 }
 
 async fn messages(
     State(upstream): State<Upstream>,
+    client: Option<Extension<Arc<ClientAccess>>>,
     headers: HeaderMap,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
-    forward(upstream, Protocol::Messages, Some(&headers), request).await
+    forward(
+        upstream,
+        Protocol::Messages,
+        Some(&headers),
+        client,
+        request,
+    )
+    .await
 }
 
 async fn forward(
     upstream: Upstream,
     protocol: Protocol,
     headers: Option<&HeaderMap>,
+    client: Option<Extension<Arc<ClientAccess>>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     let Json(request) = match request {
@@ -89,6 +155,14 @@ async fn forward(
             "model must be a nonempty string",
         );
     };
+    if client.is_some_and(|Extension(client)| !client.allows(model)) {
+        return api_error(
+            protocol,
+            StatusCode::FORBIDDEN,
+            "model_access_denied",
+            "This gateway API key cannot access the requested model",
+        );
+    }
     if model != upstream.model() {
         return api_error(
             protocol,
@@ -155,6 +229,8 @@ async fn forward(
 fn api_error(protocol: Protocol, status: StatusCode, code: &str, message: &str) -> Response {
     let body = if protocol == Protocol::Messages {
         let kind = match status {
+            StatusCode::UNAUTHORIZED => "authentication_error",
+            StatusCode::FORBIDDEN => "permission_error",
             StatusCode::NOT_FOUND => "not_found_error",
             StatusCode::PAYLOAD_TOO_LARGE => "request_too_large",
             status if status.is_server_error() => "api_error",

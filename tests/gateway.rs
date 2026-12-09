@@ -1,4 +1,13 @@
-use std::{convert::Infallible, future::pending, net::SocketAddr, time::Duration};
+use std::{
+    convert::Infallible,
+    future::pending,
+    net::SocketAddr,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body, Bytes},
@@ -8,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use orbigate::{app_with_upstream, Upstream};
+use orbigate::{app_with_access, app_with_upstream, AccessControl, ClientAccess, Upstream};
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
 use tower::ServiceExt;
@@ -26,17 +35,36 @@ async fn serve(router: Router) -> SocketAddr {
     address
 }
 
-async fn gateway(mock: Router, timeout: Duration, api_key: Option<&str>) -> Router {
+async fn upstream(mock: Router, timeout: Duration, api_key: Option<&str>) -> Upstream {
     let address = serve(mock).await;
-    app_with_upstream(
-        Upstream::new(
-            format!("http://{address}/v1/").parse().unwrap(),
-            Some(format!("http://{address}/anthropic/v1").parse().unwrap()),
-            MODEL.into(),
-            timeout,
-            api_key,
+    Upstream::new(
+        format!("http://{address}/v1/").parse().unwrap(),
+        Some(format!("http://{address}/anthropic/v1").parse().unwrap()),
+        MODEL.into(),
+        timeout,
+        api_key,
+    )
+    .unwrap()
+}
+
+async fn gateway(mock: Router, timeout: Duration, api_key: Option<&str>) -> Router {
+    app_with_upstream(upstream(mock, timeout, api_key).await)
+}
+
+async fn protected_gateway(mock: Router) -> Router {
+    let access = AccessControl::new(vec![
+        ClientAccess::new("allowed".into(), "caller-key", vec![MODEL.into()]).unwrap(),
+        ClientAccess::new(
+            "restricted".into(),
+            "restricted-key",
+            vec!["other-model".into()],
         )
         .unwrap(),
+    ])
+    .unwrap();
+    app_with_access(
+        upstream(mock, Duration::from_secs(2), Some("upstream-key")).await,
+        access,
     )
 }
 
@@ -498,4 +526,155 @@ async fn preserves_json_errors_before_an_sse_response_starts() {
         response_json(response).await["error"]["code"],
         "rate_limit_exceeded"
     );
+}
+
+#[tokio::test]
+async fn rejects_missing_or_invalid_gateway_keys_without_contacting_upstream() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().fallback({
+        let calls = Arc::clone(&calls);
+        move || async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"unexpected": true}))
+        }
+    });
+    let gateway = protected_gateway(mock).await;
+
+    let health = gateway
+        .clone()
+        .oneshot(Request::get("/healthz").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(health.status(), StatusCode::OK);
+
+    for (method, route) in [
+        ("GET", "/v1/models"),
+        ("POST", CHAT),
+        ("POST", RESPONSES),
+        ("POST", MESSAGES),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(route)
+            .body(Body::empty())
+            .unwrap();
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
+        assert_eq!(response.headers()[header::WWW_AUTHENTICATE], "Bearer");
+        let body = response_json(response).await;
+        if route == MESSAGES {
+            assert_eq!(body["error"]["type"], "authentication_error");
+        } else {
+            assert_eq!(body["error"]["code"], "invalid_api_key");
+        }
+    }
+    let request = Request::post(CHAT)
+        .header(header::AUTHORIZATION, "Bearer upstream-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload().to_string()))
+        .unwrap();
+    assert_eq!(
+        gateway.oneshot(request).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn filters_model_listing_and_blocks_unauthorized_generation() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().fallback({
+        let calls = Arc::clone(&calls);
+        move || async move {
+            calls.fetch_add(1, Ordering::Relaxed);
+            Json(json!({"unexpected": true}))
+        }
+    });
+    let gateway = protected_gateway(mock).await;
+
+    for (key, expected) in [("caller-key", 1), ("restricted-key", 0)] {
+        let request = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, format!("bEaReR {key}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response_json(response).await["data"]
+                .as_array()
+                .unwrap()
+                .len(),
+            expected
+        );
+    }
+
+    for route in [CHAT, RESPONSES, MESSAGES] {
+        let request = Request::post(route)
+            .header(header::AUTHORIZATION, "Bearer restricted-key")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(streaming_payload(route).to_string()))
+            .unwrap();
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{route}");
+        let body = response_json(response).await;
+        if route == MESSAGES {
+            assert_eq!(body["error"]["type"], "permission_error");
+        } else {
+            assert_eq!(body["error"]["code"], "model_access_denied");
+        }
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn accepts_native_client_credentials_and_sends_only_upstream_credentials() {
+    let mock = Router::new()
+        .route(
+            CHAT,
+            post(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer upstream-key");
+                Json(json!({"object": "chat.completion"}))
+            }),
+        )
+        .route(
+            RESPONSES,
+            post(|headers: HeaderMap| async move {
+                assert_eq!(headers[header::AUTHORIZATION], "Bearer upstream-key");
+                event_stream("event: response.completed\ndata: {}\n\n")
+            }),
+        )
+        .route(
+            "/anthropic/v1/messages",
+            post(|headers: HeaderMap| async move {
+                assert_eq!(headers["x-api-key"], "upstream-key");
+                assert!(!headers.contains_key(header::AUTHORIZATION));
+                Json(json!({"type": "message"}))
+            }),
+        );
+    let gateway = protected_gateway(mock).await;
+
+    let chat = gateway
+        .clone()
+        .oneshot(chat_request(payload().to_string()))
+        .await
+        .unwrap();
+    assert_eq!(chat.status(), StatusCode::OK);
+    let responses = gateway
+        .clone()
+        .oneshot(streaming_request(RESPONSES))
+        .await
+        .unwrap();
+    assert_eq!(responses.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(responses.into_body(), 4096).await.unwrap(),
+        "event: response.completed\ndata: {}\n\n"
+    );
+    let request = Request::post(MESSAGES)
+        .header("x-api-key", "caller-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(payload().to_string()))
+        .unwrap();
+    let messages = gateway.oneshot(request).await.unwrap();
+    assert_eq!(messages.status(), StatusCode::OK);
+    assert_eq!(response_json(messages).await["type"], "message");
 }

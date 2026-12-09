@@ -10,3 +10,8 @@ base_url = "https://api.deepseek.com"
 anthropic_base_url = "https://api.deepseek.com/anthropic/v1"
 model = "deepseek-flash"
 timeout_secs = 30
+
+[[access.clients]]
+name = "local-client"
+api_key_env = "ORBIGATE_GATEWAY_API_KEY"
+models = ["deepseek-flash"]

@@ -4,6 +4,8 @@
 
 The executable is a single Rust application. The Axum server exposes `GET /healthz`. With an upstream configured, it also lists the configured model and forwards native Chat Completions, Responses, and Anthropic Messages requests through a shared HTTP client. Streaming responses are read as clients consume them, and dropping the downstream response cancels the upstream body.
 
+The server authenticates model routes using named clients and checks each client's model grants before publishing the model list or forwarding a request. The HTTP client uses the separately configured upstream credential.
+
 ## Intended logical boundaries
 
 - **API:** HTTP routes, request/response types, and streaming protocol boundaries.

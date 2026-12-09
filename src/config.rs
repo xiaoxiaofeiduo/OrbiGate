@@ -1,5 +1,6 @@
 use std::{env, error::Error, fs, net::SocketAddr, num::NonZeroU64, path::Path};
 
+use orbigate::{AccessControl, ClientAccess};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -10,6 +11,48 @@ pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     logging: LoggingConfig,
     pub(crate) upstream: Option<UpstreamConfig>,
+    pub(crate) access: AccessConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub(crate) struct AccessConfig {
+    clients: Vec<ClientConfig>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClientConfig {
+    name: String,
+    api_key_env: String,
+    models: Vec<String>,
+}
+
+impl AccessConfig {
+    pub(crate) fn load(&self, upstream_key: Option<&str>) -> Result<AccessControl, Box<dyn Error>> {
+        let mut clients = Vec::with_capacity(self.clients.len());
+        for client in &self.clients {
+            let key = optional_env(&client.api_key_env)?.ok_or_else(|| {
+                format!(
+                    "{} must be set for gateway client {}",
+                    client.api_key_env, client.name
+                )
+            })?;
+            if upstream_key == Some(key.as_str()) {
+                return Err(format!(
+                    "gateway client {} must use a separate key from the upstream",
+                    client.name
+                )
+                .into());
+            }
+            clients.push(ClientAccess::new(
+                client.name.clone(),
+                &key,
+                client.models.clone(),
+            )?);
+        }
+        Ok(AccessControl::new(clients)?)
+    }
 }
 
 #[derive(Deserialize)]
@@ -194,7 +237,10 @@ mod tests {
             let input = EXAMPLE.replace(original, invalid);
             assert!(Config::parse(&input, None, None).is_err(), "{invalid}");
         }
-        let input = format!("{EXAMPLE}\napi_key = 'test-key'\n");
+        let input = EXAMPLE.replace(
+            "timeout_secs = 30",
+            "timeout_secs = 30\napi_key = 'test-key'",
+        );
         let error = Config::parse(&input, None, None).err().unwrap();
         assert!(error.to_string().contains("api_key"));
         assert!(!error.to_string().contains("test-key"));

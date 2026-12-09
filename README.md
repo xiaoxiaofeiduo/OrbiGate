@@ -68,7 +68,7 @@ The default listen address is `127.0.0.1:8080`. Set `ORBIGATE_LISTEN` to overrid
 ORBIGATE_LISTEN=0.0.0.0:8080 cargo run
 ```
 
-Set `ORBIGATE_CONFIG=config/example.toml` to load the sample startup configuration.
+Set `ORBIGATE_CONFIG=config/example.toml` to load the sample startup configuration. To enable the model routes, set the gateway client key in `ORBIGATE_GATEWAY_API_KEY` and the DeepSeek key in `ORBIGATE_UPSTREAM_API_KEY`.
 
 ### Development
 
@@ -151,7 +151,7 @@ cargo run
 - 配置上游后，`GET /v1/models` 查询模型，`POST /v1/chat/completions`、`POST /v1/responses` 和 `POST /v1/messages` 按各自协议转发 JSON 或 SSE 响应。
 
 默认监听地址为 `127.0.0.1:8080`，可通过 `ORBIGATE_LISTEN` 环境变量覆盖。
-设置 `ORBIGATE_CONFIG=config/example.toml` 可加载启动配置示例。
+设置 `ORBIGATE_CONFIG=config/example.toml` 可加载启动配置示例。启用模型接口时，分别通过 `ORBIGATE_GATEWAY_API_KEY` 和 `ORBIGATE_UPSTREAM_API_KEY` 提供客户端密钥和 DeepSeek 密钥。
 
 ### 开发检查
 
