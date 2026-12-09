@@ -3,6 +3,7 @@ name = "orbigate"
 version = "0.1.0"
 edition = "2021"
 description = "A modular, Rust-based AI gateway and management platform"
+license = "Apache-2.0"
 readme = "README.md"
 
 [dependencies]
