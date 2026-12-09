@@ -3,3 +3,9 @@ listen = "127.0.0.1:8080"
 
 [logging]
 level = "info"
+
+# Optional. Set ORBIGATE_UPSTREAM_API_KEY if the upstream requires authentication.
+[upstream]
+base_url = "http://127.0.0.1:8000/v1"
+model = "example-model"
+timeout_secs = 30

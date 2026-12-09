@@ -17,6 +17,17 @@ The service listens on `127.0.0.1:8080` by default. Override it with:
 ORBIGATE_LISTEN=0.0.0.0:8080 cargo run
 ```
 
+### Startup configuration
+
+Set `ORBIGATE_CONFIG` to load a TOML file. Use the defaults for a health-check-only server, or start with the example:
+
+```bash
+ORBIGATE_CONFIG=config/example.toml cargo run
+```
+
+`ORBIGATE_LISTEN` overrides `server.listen`. A valid `RUST_LOG` overrides `logging.level`.
+The optional `upstream` section takes an HTTP(S) `base_url`, a `model`, and a positive `timeout_secs`. If the upstream requires authentication, set `ORBIGATE_UPSTREAM_API_KEY` in the environment. Startup validates these settings. Model request forwarding is planned for the next development phase.
+
 ## Verify
 
 ```bash

@@ -67,6 +67,8 @@ The default listen address is `127.0.0.1:8080`. Set `ORBIGATE_LISTEN` to overrid
 ORBIGATE_LISTEN=0.0.0.0:8080 cargo run
 ```
 
+Set `ORBIGATE_CONFIG=config/example.toml` to load the sample startup configuration.
+
 ### Development
 
 ```bash
@@ -147,6 +149,7 @@ cargo run
 - `GET /healthz`：进程健康检查
 
 默认监听地址为 `127.0.0.1:8080`，可通过 `ORBIGATE_LISTEN` 环境变量覆盖。
+设置 `ORBIGATE_CONFIG=config/example.toml` 可加载启动配置示例。
 
 ### 开发检查
 
