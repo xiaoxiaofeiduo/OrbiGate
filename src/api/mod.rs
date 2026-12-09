@@ -17,24 +17,24 @@ use crate::{
     observe::{self, Observation},
     sse,
     upstream::{Protocol, UpstreamError, UpstreamResponse},
-    AccessControl, ClientAccess, Upstream,
+    AccessControl, ClientAccess, UpstreamPool,
 };
 
 pub fn router() -> Router {
     Router::new().route("/healthz", get(health))
 }
 
-pub(crate) fn upstream_routes(upstream: Upstream) -> Router {
+pub(crate) fn upstream_routes(pool: UpstreamPool) -> Router {
     Router::new()
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/responses", post(responses))
         .route("/v1/messages", post(messages))
-        .with_state(upstream)
+        .with_state(pool)
 }
 
-pub(crate) fn protected_upstream_routes(upstream: Upstream, access: AccessControl) -> Router {
-    upstream_routes(upstream).route_layer(middleware::from_fn_with_state(
+pub(crate) fn protected_upstream_routes(pool: UpstreamPool, access: AccessControl) -> Router {
+    upstream_routes(pool).route_layer(middleware::from_fn_with_state(
         Arc::new(access),
         authenticate,
     ))
@@ -85,30 +85,36 @@ async fn health() -> Json<Value> {
 }
 
 async fn models(
-    State(upstream): State<Upstream>,
+    State(pool): State<UpstreamPool>,
     client: Option<Extension<Arc<ClientAccess>>>,
 ) -> Json<Value> {
-    let data = if client.is_some_and(|Extension(client)| !client.allows(upstream.model())) {
-        Vec::new()
-    } else {
-        vec![json!({
-            "id": upstream.model(),
-            "object": "model",
-            "created": 0,
-            "owned_by": "orbigate"
-        })]
-    };
+    let data: Vec<_> = pool
+        .models()
+        .filter(|model| {
+            client
+                .as_ref()
+                .is_none_or(|Extension(client)| client.allows(model))
+        })
+        .map(|model| {
+            json!({
+                "id": model,
+                "object": "model",
+                "created": 0,
+                "owned_by": "orbigate"
+            })
+        })
+        .collect();
     Json(json!({"object": "list", "data": data}))
 }
 
 async fn chat_completions(
-    State(upstream): State<Upstream>,
+    State(pool): State<UpstreamPool>,
     client: Option<Extension<Arc<ClientAccess>>>,
     observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     forward(
-        upstream,
+        pool,
         Protocol::ChatCompletions,
         None,
         client,
@@ -119,13 +125,13 @@ async fn chat_completions(
 }
 
 async fn responses(
-    State(upstream): State<Upstream>,
+    State(pool): State<UpstreamPool>,
     client: Option<Extension<Arc<ClientAccess>>>,
     observation: Option<Extension<Observation>>,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     forward(
-        upstream,
+        pool,
         Protocol::Responses,
         None,
         client,
@@ -136,14 +142,14 @@ async fn responses(
 }
 
 async fn messages(
-    State(upstream): State<Upstream>,
+    State(pool): State<UpstreamPool>,
     client: Option<Extension<Arc<ClientAccess>>>,
     observation: Option<Extension<Observation>>,
     headers: HeaderMap,
     request: Result<Json<Value>, JsonRejection>,
 ) -> Response {
     forward(
-        upstream,
+        pool,
         Protocol::Messages,
         Some(&headers),
         client,
@@ -154,7 +160,7 @@ async fn messages(
 }
 
 async fn forward(
-    upstream: Upstream,
+    pool: UpstreamPool,
     protocol: Protocol,
     headers: Option<&HeaderMap>,
     client: Option<Extension<Arc<ClientAccess>>>,
@@ -194,14 +200,14 @@ async fn forward(
             "This gateway API key cannot access the requested model",
         );
     }
-    if model != upstream.model() {
+    let Some(routes) = pool.routes_for(model) else {
         return api_error(
             protocol,
             StatusCode::NOT_FOUND,
             "model_not_found",
             "The requested model is unavailable",
         );
-    }
+    };
     if protocol != Protocol::Responses
         && !request
             .get("messages")
@@ -228,10 +234,19 @@ async fn forward(
         }
     };
 
+    let Some(instance) = routes[protocol as usize].select() else {
+        return api_error(
+            protocol,
+            StatusCode::NOT_FOUND,
+            "model_protocol_unavailable",
+            "No upstream for this model supports the requested protocol",
+        );
+    };
     if let Some(observation) = &observation {
-        observation.configure(upstream.model(), stream);
+        observation.configure(model, &instance.name, stream);
     }
-    let response = upstream
+    let response = instance
+        .upstream
         .forward(protocol, &request, headers, stream, observation.as_deref())
         .await;
     if let (Some(observation), Err(error)) = (&observation, &response) {

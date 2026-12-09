@@ -32,7 +32,7 @@ OrbiGate is an open-source, Rust-based AI Gateway and management platform. It ai
 |---|---|---|
 | Gateway API | OpenAI-compatible chat and model endpoints; streaming | Planned |
 | Providers | Hosted providers and self-hosted inference endpoints | Planned |
-| Routing | Model selection, load balancing, health-aware routing | Planned |
+| Routing | Model and protocol routing, round-robin instance selection | Available |
 | Resilience | Timeouts, retries, fallback, circuit breaking | Planned |
 | Access | API keys, tenants, quotas, rate limits | Planned |
 | Observability | Request logs, Prometheus metrics, token usage, optional exchange archive | Available |
@@ -120,7 +120,7 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 |---|---|---|
 | 网关 API | OpenAI 兼容接口、流式响应 | 规划中 |
 | Provider | 云端供应商及自部署推理服务适配 | 规划中 |
-| 路由 | 模型选择、负载均衡、健康路由 | 规划中 |
+| 路由 | 按模型和协议选择实例、轮询负载均衡 | 已支持 |
 | 可靠性 | 超时、重试、Fallback、熔断 | 规划中 |
 | 访问控制 | API Key、租户、配额、限流 | 规划中 |
 | 可观测性 | 请求日志、Prometheus 指标、分类 token 用量、可选报文归档 | 已支持 |

@@ -8,7 +8,9 @@ use std::{
     time::Duration,
 };
 
-use orbigate::{AccessControl, ArchiveConfig, ClientAccess};
+use orbigate::{
+    AccessControl, ArchiveConfig, ClientAccess, Protocol, Upstream, UpstreamInstance, UpstreamPool,
+};
 use serde::Deserialize;
 use tracing_subscriber::EnvFilter;
 use url::Url;
@@ -18,8 +20,9 @@ use url::Url;
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
     logging: LoggingConfig,
-    pub(crate) upstream: Option<UpstreamConfig>,
-    pub(crate) access: AccessConfig,
+    upstream: Option<UpstreamConfig>,
+    upstreams: Vec<UpstreamConfig>,
+    access: AccessConfig,
     pub(crate) observability: ObservabilityConfig,
 }
 
@@ -79,7 +82,7 @@ struct ClientConfig {
 }
 
 impl AccessConfig {
-    pub(crate) fn load(&self, upstream_key: Option<&str>) -> Result<AccessControl, Box<dyn Error>> {
+    fn load(&self, upstream_keys: &[String]) -> Result<AccessControl, Box<dyn Error>> {
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
             let key = optional_env(&client.api_key_env)?.ok_or_else(|| {
@@ -88,7 +91,7 @@ impl AccessConfig {
                     client.api_key_env, client.name
                 )
             })?;
-            if upstream_key == Some(key.as_str()) {
+            if upstream_keys.contains(&key) {
                 return Err(format!(
                     "gateway client {} must use a separate key from the upstream",
                     client.name
@@ -135,13 +138,76 @@ impl Default for LoggingConfig {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct UpstreamConfig {
-    pub(crate) base_url: Url,
-    pub(crate) anthropic_base_url: Option<Url>,
-    pub(crate) model: String,
-    pub(crate) timeout_secs: NonZeroU64,
+struct UpstreamConfig {
+    name: Option<String>,
+    base_url: Url,
+    anthropic_base_url: Option<Url>,
+    model: Option<String>,
+    #[serde(default)]
+    models: Vec<String>,
+    protocols: Option<Vec<Protocol>>,
+    timeout_secs: NonZeroU64,
+    api_key_env: Option<String>,
     #[serde(skip)]
-    pub(crate) api_key: Option<String>,
+    api_key: Option<String>,
+}
+
+impl UpstreamConfig {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        validate_base_url(&self.base_url, "upstream.base_url")?;
+        if let Some(url) = &self.anthropic_base_url {
+            validate_base_url(url, "upstream.anthropic_base_url")?;
+        }
+        let has_model = self.model.is_some();
+        let has_models = !self.models.is_empty();
+        if has_model == has_models {
+            return Err("each upstream must configure exactly one of model or models".into());
+        }
+        if self
+            .model
+            .iter()
+            .chain(&self.models)
+            .any(|model| model.trim().is_empty())
+        {
+            return Err("upstream models must not be blank".into());
+        }
+        Ok(())
+    }
+
+    fn build(self) -> Result<(UpstreamInstance, Option<String>), Box<dyn Error>> {
+        let name = self.name.unwrap_or_else(|| "default".into());
+        let key = match self.api_key_env {
+            Some(env) => {
+                let key = optional_env(&env)?
+                    .ok_or_else(|| format!("{env} must be set for upstream {name}"))?;
+                validate_key(&env, &key)?;
+                Some(key)
+            }
+            None => self.api_key,
+        };
+        let models = match self.model {
+            Some(model) => vec![model],
+            None => self.models,
+        };
+        let protocols = self.protocols.unwrap_or_else(|| Protocol::ALL.to_vec());
+        let timeout_secs = self.timeout_secs.get();
+        let upstream = Upstream::with_models(
+            self.base_url,
+            self.anthropic_base_url,
+            models,
+            Duration::from_secs(timeout_secs),
+            key.as_deref(),
+        )?;
+        tracing::info!(upstream = %name, models = ?upstream.models(), ?protocols, timeout_secs, api_key_configured = key.is_some(), "Upstream configuration loaded");
+        Ok((
+            UpstreamInstance {
+                name,
+                upstream,
+                protocols,
+            },
+            key,
+        ))
+    }
 }
 
 impl Config {
@@ -178,22 +244,53 @@ impl Config {
         }
 
         if let Some(upstream) = &mut config.upstream {
-            validate_base_url(&upstream.base_url, "upstream.base_url")?;
-            if let Some(url) = &upstream.anthropic_base_url {
-                validate_base_url(url, "upstream.anthropic_base_url")?;
+            if !config.upstreams.is_empty() {
+                return Err(
+                    "choose one upstream configuration format ([upstream] or [[upstreams]])".into(),
+                );
             }
-            if upstream.model.trim().is_empty() {
-                return Err("upstream.model must not be blank".into());
+            upstream.validate()?;
+            if upstream.api_key_env.is_none() {
+                if let Some(key) = &api_key {
+                    validate_key("ORBIGATE_UPSTREAM_API_KEY", key)?;
+                }
+                upstream.api_key = api_key;
             }
-            if api_key.as_ref().is_some_and(|key| {
-                key.is_empty() || !key.bytes().all(|byte| byte.is_ascii_graphic())
-            }) {
-                return Err("ORBIGATE_UPSTREAM_API_KEY must be nonempty and contain only visible ASCII characters".into());
+        }
+        for upstream in &config.upstreams {
+            if upstream
+                .name
+                .as_deref()
+                .is_none_or(|name| name.trim().is_empty())
+            {
+                return Err("each [[upstreams]] entry needs a nonempty name".into());
             }
-            upstream.api_key = api_key;
+            upstream.validate()?;
         }
 
         Ok(config)
+    }
+
+    pub(crate) fn take_routes(
+        &mut self,
+    ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
+        let sources = match self.upstream.take() {
+            Some(upstream) => vec![upstream],
+            None => std::mem::take(&mut self.upstreams),
+        };
+        if sources.is_empty() {
+            return Ok(None);
+        }
+        let mut instances = Vec::with_capacity(sources.len());
+        let mut keys = Vec::new();
+        for source in sources {
+            let (instance, key) = source.build()?;
+            instances.push(instance);
+            keys.extend(key);
+        }
+        let pool = UpstreamPool::new(instances)?;
+        let access = self.access.load(&keys)?;
+        Ok(Some((pool, access)))
     }
 
     pub(crate) fn log_filter(&self) -> Result<EnvFilter, Box<dyn Error>> {
@@ -201,6 +298,15 @@ impl Config {
             .map_err(|error| format!("invalid logging.level: {error}"))?;
         Ok(EnvFilter::try_from_default_env().unwrap_or(configured))
     }
+}
+
+fn validate_key(env: &str, value: &str) -> Result<(), Box<dyn Error>> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_graphic()) {
+        return Err(
+            format!("{env} must be nonempty and contain only visible ASCII characters").into(),
+        );
+    }
+    Ok(())
 }
 
 fn validate_base_url(url: &Url, name: &str) -> Result<(), Box<dyn Error>> {
@@ -230,8 +336,10 @@ fn optional_env(name: &str) -> Result<Option<String>, Box<dyn Error>> {
 #[cfg(test)]
 mod tests {
     use super::Config;
+    use orbigate::Protocol;
 
     const EXAMPLE: &str = include_str!("../config/example.toml");
+    const NAMED_UPSTREAM: &str = "\n[[upstreams]]\nname = 'first'\nbase_url = 'http://127.0.0.1:8001/v1'\nmodels = ['shared', 'first-only']\nprotocols = ['chat_completions']\ntimeout_secs = 30\n";
 
     #[test]
     fn empty_config_uses_existing_defaults() {
@@ -255,9 +363,45 @@ mod tests {
             upstream.anthropic_base_url.unwrap().as_str(),
             "https://api.deepseek.com/anthropic/v1"
         );
-        assert_eq!(upstream.model, "deepseek-flash");
+        assert_eq!(upstream.model.as_deref(), Some("deepseek-flash"));
         assert_eq!(upstream.timeout_secs.get(), 30);
         assert_eq!(upstream.api_key.as_deref(), Some("test-key"));
+    }
+
+    #[test]
+    fn named_upstreams_load_multiple_models_and_explicit_protocols() {
+        let second = NAMED_UPSTREAM
+            .replace("first", "second")
+            .replace("8001", "8002");
+        let config = Config::parse(
+            &format!("{NAMED_UPSTREAM}{second}"),
+            None,
+            Some("legacy-key".into()),
+        )
+        .unwrap();
+        assert_eq!(config.upstreams.len(), 2);
+        assert_eq!(config.upstreams[0].models, ["shared", "first-only"]);
+        assert_eq!(
+            config.upstreams[0].protocols.as_deref(),
+            Some([Protocol::ChatCompletions].as_slice())
+        );
+        assert!(config
+            .upstreams
+            .iter()
+            .all(|upstream| upstream.api_key.is_none()));
+    }
+
+    #[test]
+    fn rejects_ambiguous_upstream_configs_and_duplicate_instance_names() {
+        let mixed = format!("{EXAMPLE}{NAMED_UPSTREAM}");
+        assert!(Config::parse(&mixed, None, None).is_err());
+        let mixed_models = NAMED_UPSTREAM.replace("models =", "model = 'shared'\nmodels =");
+        assert!(Config::parse(&mixed_models, None, None).is_err());
+        let unknown_protocol = NAMED_UPSTREAM.replace("chat_completions", "streaming");
+        assert!(Config::parse(&unknown_protocol, None, None).is_err());
+        let mut duplicate = Config::parse(&NAMED_UPSTREAM.repeat(2), None, None).unwrap();
+        let error = duplicate.take_routes().err().unwrap();
+        assert!(error.to_string().contains("upstream instance names"));
     }
 
     #[test]

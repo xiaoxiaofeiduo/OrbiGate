@@ -1,4 +1,4 @@
-use std::{error::Error, time::Duration};
+use std::{collections::HashSet, error::Error, time::Duration};
 
 use axum::body::Bytes;
 use reqwest::{
@@ -6,7 +6,7 @@ use reqwest::{
     redirect::Policy,
     Client, Response, StatusCode,
 };
-use serde::de::IgnoredAny;
+use serde::{de::IgnoredAny, Deserialize};
 use serde_json::Value;
 use tokio::time::timeout;
 use url::Url;
@@ -15,11 +15,16 @@ use crate::{archive::Leg, observe::Exchange, usage::UsageAccumulator};
 
 const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Protocol {
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum Protocol {
     ChatCompletions,
     Responses,
     Messages,
+}
+
+impl Protocol {
+    pub const ALL: [Self; 3] = [Self::ChatCompletions, Self::Responses, Self::Messages];
 }
 
 #[derive(Clone)]
@@ -30,7 +35,7 @@ pub struct Upstream {
     messages_url: Url,
     api_key: Option<HeaderValue>,
     bearer: Option<HeaderValue>,
-    model: String,
+    models: Vec<String>,
     timeout: Duration,
 }
 
@@ -42,6 +47,24 @@ impl Upstream {
         timeout: Duration,
         api_key: Option<&str>,
     ) -> Result<Self, Box<dyn Error>> {
+        Self::with_models(base_url, anthropic_base_url, vec![model], timeout, api_key)
+    }
+
+    pub fn with_models(
+        base_url: Url,
+        anthropic_base_url: Option<Url>,
+        models: Vec<String>,
+        timeout: Duration,
+        api_key: Option<&str>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut names = HashSet::new();
+        if models.is_empty()
+            || models
+                .iter()
+                .any(|model| model.trim().is_empty() || !names.insert(model))
+        {
+            return Err("upstream models must be nonempty and unique".into());
+        }
         let chat_url = endpoint(base_url.clone(), &["chat", "completions"])?;
         let responses_url = endpoint(base_url.clone(), &["responses"])?;
         let messages_url = endpoint(anthropic_base_url.unwrap_or(base_url), &["messages"])?;
@@ -58,13 +81,17 @@ impl Upstream {
             messages_url,
             api_key,
             bearer,
-            model,
+            models,
             timeout,
         })
     }
 
     pub fn model(&self) -> &str {
-        &self.model
+        &self.models[0]
+    }
+
+    pub fn models(&self) -> &[String] {
+        &self.models
     }
 
     pub(crate) async fn forward(

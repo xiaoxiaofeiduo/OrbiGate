@@ -1,37 +1,20 @@
 mod config;
 
-use std::time::Duration;
-
 use config::Config;
-use orbigate::{app, observed_app, Observer, Upstream};
+use orbigate::{app, routed_app, Observer};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let config = Config::load()?;
+    let mut config = Config::load()?;
     tracing_subscriber::registry()
         .with(config.log_filter()?)
         .with(tracing_subscriber::fmt::layer())
         .init();
 
     let observer = Observer::new(config.observability.archive()?)?;
-    let gateway = if let Some(upstream) = config.upstream {
-        let access = config.access.load(upstream.api_key.as_deref())?;
-        let timeout_secs = upstream.timeout_secs.get();
-        let provider = Upstream::new(
-            upstream.base_url,
-            upstream.anthropic_base_url,
-            upstream.model,
-            Duration::from_secs(timeout_secs),
-            upstream.api_key.as_deref(),
-        )?;
-        tracing::info!(
-            model = %provider.model(),
-            timeout_secs,
-            api_key_configured = upstream.api_key.is_some(),
-            "Upstream configuration loaded"
-        );
-        observed_app(provider, access, observer.clone())
+    let gateway = if let Some((pool, access)) = config.take_routes()? {
+        routed_app(pool, access, observer.clone())
     } else {
         app()
     };

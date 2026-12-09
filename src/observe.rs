@@ -35,6 +35,7 @@ pub struct Observer(Arc<Metrics>);
 struct Metrics {
     registry: Registry,
     requests: IntCounterVec,
+    upstream_attempts: IntCounterVec,
     duration: HistogramVec,
     headers: HistogramVec,
     first_event: HistogramVec,
@@ -58,6 +59,16 @@ impl Observer {
                     "Completed or cancelled model API requests",
                 ),
                 &["endpoint", "stream", "outcome"],
+            )?,
+        )?;
+        let upstream_attempts = registered(
+            &registry,
+            IntCounterVec::new(
+                Opts::new(
+                    "orbigate_upstream_attempts_total",
+                    "Attempts sent to a configured upstream instance",
+                ),
+                &["endpoint", "model", "upstream"],
             )?,
         )?;
         let duration = histogram(
@@ -136,6 +147,7 @@ impl Observer {
         Ok(Self(Arc::new(Metrics {
             registry,
             requests,
+            upstream_attempts,
             duration,
             headers,
             first_event,
@@ -205,6 +217,7 @@ pub(crate) struct Exchange {
 struct Record {
     client: Option<String>,
     model: Option<String>,
+    upstream: Option<String>,
     stream: Option<bool>,
     status: Option<u16>,
     upstream_status: Option<u16>,
@@ -362,9 +375,10 @@ fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) ->
 }
 
 impl Exchange {
-    pub(crate) fn configure(&self, model: &str, stream: bool) {
+    pub(crate) fn configure(&self, model: &str, upstream: &str, stream: bool) {
         let mut data = self.data.lock().unwrap();
         data.model = Some(model.to_owned());
+        data.upstream = Some(upstream.to_owned());
         data.stream = Some(stream);
     }
 
@@ -373,7 +387,15 @@ impl Exchange {
     }
 
     pub(crate) fn begin_upstream(&self) {
-        self.data.lock().unwrap().upstream_started = Some(Instant::now());
+        let mut data = self.data.lock().unwrap();
+        data.upstream_started = Some(Instant::now());
+        if let (Some(model), Some(upstream)) = (data.model.as_deref(), data.upstream.as_deref()) {
+            self.observer
+                .0
+                .upstream_attempts
+                .with_label_values(&[self.endpoint, model, upstream])
+                .inc();
+        }
     }
 
     pub(crate) fn upstream_headers(&self, status: StatusCode, headers: &HeaderMap) {
@@ -559,7 +581,7 @@ impl Exchange {
         };
         tracing::info!(
             request_id = %self.id, endpoint = self.endpoint, method = %self.method, stream = mode,
-            client = data.client.as_deref(), model = data.model.as_deref(),
+            client = data.client.as_deref(), model = data.model.as_deref(), upstream = data.upstream.as_deref(),
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
@@ -591,7 +613,7 @@ impl Exchange {
             }
             let queued = archive.finish(capture, json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "endpoint": self.endpoint,
-                "model": data.model, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
+                "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,
                 "usage_event_limit": data.usage_limit, "stages": legs,

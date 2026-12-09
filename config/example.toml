@@ -4,7 +4,8 @@ listen = "127.0.0.1:8080"
 [logging]
 level = "info"
 
-# Optional. Set ORBIGATE_UPSTREAM_API_KEY if the upstream requires authentication.
+# Set ORBIGATE_UPSTREAM_API_KEY if the upstream requires authentication.
+# For multiple instances, see "Configure multiple upstream instances" in docs/development.md.
 [upstream]
 base_url = "https://api.deepseek.com"
 anthropic_base_url = "https://api.deepseek.com/anthropic/v1"

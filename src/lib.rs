@@ -2,13 +2,15 @@ mod access;
 mod api;
 mod archive;
 mod observe;
+mod routing;
 mod sse;
 mod upstream;
 mod usage;
 
 pub use access::{AccessControl, ClientAccess};
 pub use observe::{ArchiveConfig, Observer};
-pub use upstream::Upstream;
+pub use routing::{UpstreamInstance, UpstreamPool};
+pub use upstream::{Protocol, Upstream};
 
 pub fn app() -> axum::Router {
     api::router()
@@ -16,19 +18,24 @@ pub fn app() -> axum::Router {
 
 /// Builds model routes for embedding behind independently managed authentication.
 pub fn app_with_upstream(upstream: Upstream) -> axum::Router {
-    app().merge(api::upstream_routes(upstream))
+    app().merge(api::upstream_routes(UpstreamPool::single(upstream)))
 }
 
 pub fn app_with_access(upstream: Upstream, access: AccessControl) -> axum::Router {
-    app().merge(api::protected_upstream_routes(upstream, access))
+    app().merge(api::protected_upstream_routes(
+        UpstreamPool::single(upstream),
+        access,
+    ))
 }
 
 pub fn observed_app(upstream: Upstream, access: AccessControl, observer: Observer) -> axum::Router {
-    app().merge(
-        api::protected_upstream_routes(upstream, access).route_layer(
-            axum::middleware::from_fn_with_state(observer, observe::request),
-        ),
-    )
+    routed_app(UpstreamPool::single(upstream), access, observer)
+}
+
+pub fn routed_app(pool: UpstreamPool, access: AccessControl, observer: Observer) -> axum::Router {
+    app().merge(api::protected_upstream_routes(pool, access).route_layer(
+        axum::middleware::from_fn_with_state(observer, observe::request),
+    ))
 }
 
 #[cfg(test)]

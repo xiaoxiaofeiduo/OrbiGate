@@ -30,6 +30,35 @@ The optional `upstream` section takes an HTTP(S) `base_url`, a `model`, and a po
 
 Set `ORBIGATE_UPSTREAM_API_KEY` in the environment if the upstream requires authentication. OrbiGate sends a Bearer token for Chat Completions and Responses, and `x-api-key` for Messages. For Messages it forwards `anthropic-version` and `anthropic-beta` when supplied, and defaults the version to `2023-06-01`.
 
+### Configure multiple upstream instances
+
+Replace the single `[upstream]` section with one `[[upstreams]]` entry per instance. Give each instance a unique `name` and declare the model IDs it serves with `models`. For a single model, `model` is also accepted. List the supported `protocols` if an instance exposes only some of the three APIs. Omitting `protocols` enables all three. If authentication is required, set the named `api_key_env` for that instance.
+
+```toml
+[[upstreams]]
+name = "inference-a"
+base_url = "http://127.0.0.1:8001/v1"
+models = ["shared-model", "model-a"]
+protocols = ["chat_completions"]
+timeout_secs = 30
+api_key_env = "ORBIGATE_UPSTREAM_A_KEY"
+
+[[upstreams]]
+name = "inference-b"
+base_url = "http://127.0.0.1:8002/v1"
+models = ["shared-model"]
+protocols = ["chat_completions", "responses"]
+timeout_secs = 30
+api_key_env = "ORBIGATE_UPSTREAM_B_KEY"
+
+[[access.clients]]
+name = "local-client"
+api_key_env = "ORBIGATE_GATEWAY_API_KEY"
+models = ["shared-model", "model-a"]
+```
+
+Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. Each model and protocol has its own round-robin counter. Requests use the selected model ID as supplied. A model with no instance for the requested protocol returns `404`. A failed attempt is returned to the caller, and a subsequent request advances the counter normally.
+
 ### Configure gateway clients
 
 With an upstream configured, define at least one `[[access.clients]]` entry with a unique `name`, an `api_key_env` environment variable, and a `models` list. The sample entry reads `ORBIGATE_GATEWAY_API_KEY`. Set a separate key for each client and a separate credential for the upstream. Use `models = []` for a client with no model access.
@@ -89,6 +118,8 @@ archive_max_bytes = 1073741824
 Scrape `http://127.0.0.1:9090/metrics`. The listener is separate from the gateway listener. Configure it on an address reachable only by your monitoring system. Leaving `metrics_listen` unset disables the scrape listener.
 
 The metrics include request outcomes and duration, active requests, upstream header latency, and time to the first complete SSE data event. SSE heartbeat frames are excluded. `orbigate_upstream_tokens_total` counts final reported input, cached input, and output. Cached input is part of input. Calculate cache hit rate from the `input_cache_hit` and `input` categories of `orbigate_cache_comparable_tokens_total`, which tracks requests reporting both values. For each category, calculate coverage as the `reported` share of `orbigate_usage_records_total`. Partial and missing records are counted separately.
+
+`orbigate_upstream_attempts_total` counts dispatches by endpoint, model, and configured upstream name. The completion log and exchange manifest include the selected upstream name.
 
 ### Full HTTP exchange archive
 
