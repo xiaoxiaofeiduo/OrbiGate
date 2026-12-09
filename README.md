@@ -73,6 +73,8 @@ Set `ORBIGATE_CONFIG=config/example.toml` to load the sample startup configurati
 
 See the [single-node deployment guide](docs/deployment.md) for Docker Compose, PostgreSQL backup and restore, and the performance baseline.
 
+See the [two-node deployment guide](docs/high-availability.md) for shared configuration, rolling updates, and SSE failover.
+
 ### Development
 
 ```bash
@@ -158,6 +160,8 @@ cargo run
 设置 `ORBIGATE_CONFIG=config/example.toml` 可加载启动配置示例。启用模型接口时，分别通过 `ORBIGATE_GATEWAY_API_KEY` 和 `ORBIGATE_UPSTREAM_API_KEY` 提供客户端密钥和 DeepSeek 密钥。
 
 [单节点部署指南](docs/deployment.md)涵盖 Docker Compose、PostgreSQL 备份恢复和性能基线。
+
+[双节点运维指南](docs/high-availability.md)涵盖配置同步、滚动升级和 SSE 故障切换。
 
 ### 开发检查
 

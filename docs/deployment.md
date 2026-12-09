@@ -1,5 +1,7 @@
 # OrbiGate 单节点部署
 
+双节点部署和 SSE 切换演练见[双节点运维指南](high-availability.md)。
+
 ## 启动与检查
 
 在仓库根目录运行。需要 Docker 和 Docker Compose v2 或更新版本。以下变量用于当前 shell，DeepSeek 密钥由部署环境注入。

@@ -1,5 +1,6 @@
 [server]
 listen = "0.0.0.0:8080"
+# shutdown_timeout_secs = 30
 
 [upstream]
 base_url = "https://api.deepseek.com"
@@ -19,5 +20,6 @@ metrics_listen = "0.0.0.0:9090"
 
 [management]
 listen = "0.0.0.0:9091"
+# config_sync_interval_secs = 2
 # log_retention_days = 30
 # body_retention_days = 7

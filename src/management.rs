@@ -3,6 +3,7 @@ use std::{
     io,
     net::SocketAddr,
     sync::{Arc, RwLock},
+    time::Duration,
 };
 
 use axum::{
@@ -23,7 +24,10 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::Mutex;
+use tokio::{
+    sync::Mutex,
+    time::{interval, MissedTickBehavior},
+};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -43,11 +47,17 @@ pub(crate) struct ManagedGateway {
 
 struct Management {
     store: Store,
-    active: RwLock<(Revision, Router)>,
+    active: RwLock<Active>,
     updates: Mutex<()>,
     credentials: CredentialScope,
     admin_digest: [u8; 32],
     observer: Observer,
+}
+
+struct Active {
+    revision: Revision,
+    router: Router,
+    blocked_revision: Option<i64>,
 }
 
 pub(crate) async fn start(
@@ -94,15 +104,27 @@ pub(crate) async fn start(
         "Loaded gateway configuration from PostgreSQL"
     );
     store.start_retention(config.log_retention_days, config.body_retention_days);
+    let (revision, router) = active;
     let state = Arc::new(Management {
         store,
-        active: RwLock::new(active),
+        active: RwLock::new(Active {
+            revision,
+            router,
+            blocked_revision: None,
+        }),
         updates: Mutex::new(()),
         credentials,
         admin_digest,
         observer: observer.clone(),
     });
-    let gateway = Router::new().fallback(dispatch).with_state(state.clone());
+    start_config_sync(
+        &state,
+        Duration::from_secs(config.config_sync_interval_secs.get().into()),
+    );
+    let gateway = Router::new()
+        .route("/readyz", get(readiness))
+        .fallback(dispatch)
+        .with_state(state.clone());
     let admin = admin_router(state).merge(admin_ui::router());
     Ok(ManagedGateway {
         gateway,
@@ -110,6 +132,66 @@ pub(crate) async fn start(
         listen: config.listen,
         observer,
     })
+}
+
+fn start_config_sync(state: &Arc<Management>, period: Duration) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut timer = interval(period);
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let Some(state) = state.upgrade() else { break };
+            if let Err(error) = sync_config(&state).await {
+                tracing::warn!(%error, "Could not check shared configuration; retaining the local state");
+            }
+        }
+    });
+}
+
+async fn sync_config(state: &Management) -> Result<(), sqlx::Error> {
+    let checked = {
+        let active = state.active.read().unwrap();
+        active
+            .blocked_revision
+            .unwrap_or(active.revision.metadata.revision)
+    };
+    let Some(revision) = state.store.latest_after(checked).await? else {
+        return Ok(());
+    };
+    let _update = state.updates.lock().await;
+    let target = revision.metadata.revision;
+    let current = state.active.read().unwrap().revision.metadata.revision;
+    if target <= current {
+        return Ok(());
+    }
+    match build(
+        &revision.config,
+        &state.credentials,
+        state.observer.clone(),
+        &state.store,
+    ) {
+        Ok(router) => activate(state, revision, router),
+        Err(error) => {
+            state.active.write().unwrap().blocked_revision = Some(target);
+            tracing::error!(revision = target, %error, "Shared configuration is incompatible with this node");
+        }
+    }
+    Ok(())
+}
+
+fn activate(state: &Management, revision: Revision, router: Router) {
+    let mut active = state.active.write().unwrap();
+    tracing::info!(
+        revision = revision.metadata.revision,
+        previous_revision = active.revision.metadata.revision,
+        "Gateway configuration activated"
+    );
+    *active = Active {
+        revision,
+        router,
+        blocked_revision: None,
+    };
 }
 
 fn admin_router(state: Arc<Management>) -> Router {
@@ -146,11 +228,37 @@ fn build(
 }
 
 async fn dispatch(State(state): State<Arc<Management>>, request: Request) -> Response {
-    let router = state.active.read().unwrap().1.clone();
+    let router = {
+        let active = state.active.read().unwrap();
+        if active.blocked_revision.is_some() && request.uri().path() != "/healthz" {
+            return error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "configuration_unavailable",
+                "This node cannot apply the shared gateway configuration",
+            )
+            .into_response();
+        }
+        active.router.clone()
+    };
     router
         .oneshot(request)
         .await
         .unwrap_or_else(|never| match never {})
+}
+
+async fn readiness(State(state): State<Arc<Management>>) -> Response {
+    let active = state.active.read().unwrap();
+    let revision = active.revision.metadata.revision;
+    match active.blocked_revision {
+        Some(pending) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({
+                "status": "unavailable", "revision": revision, "pending_revision": pending,
+            })),
+        )
+            .into_response(),
+        None => Json(json!({"status": "ready", "revision": revision})).into_response(),
+    }
 }
 
 async fn authorize(State(state): State<Arc<Management>>, request: Request, next: Next) -> Response {
@@ -221,7 +329,7 @@ fn error(status: StatusCode, code: &'static str, message: &str) -> Response {
 }
 
 async fn current(State(state): State<Arc<Management>>) -> Json<Revision> {
-    Json(state.active.read().unwrap().0.clone())
+    Json(state.active.read().unwrap().revision.clone())
 }
 
 #[derive(Deserialize)]
@@ -248,7 +356,7 @@ async fn validate(
     State(state): State<Arc<Management>>,
     Json(update): Json<Update>,
 ) -> AdminResult<Json<Value>> {
-    let current = state.active.read().unwrap().0.metadata.revision;
+    let current = state.active.read().unwrap().revision.metadata.revision;
     drop(validate_update(&state, &update, current)?);
     Ok(Json(json!({"valid": true, "revision": current})))
 }
@@ -260,7 +368,7 @@ async fn replace(
     // Complete the database commit and in-memory swap even if the caller disconnects.
     tokio::spawn(async move {
         let _update = state.updates.lock().await;
-        let current = state.active.read().unwrap().0.metadata.revision;
+        let current = state.active.read().unwrap().revision.metadata.revision;
         let router = validate_update(&state, &update, current)?;
         let Some(revision) = state
             .store
@@ -270,13 +378,7 @@ async fn replace(
             let latest = state.store.latest().await?.ok_or(AdminError::Database)?;
             return Err(AdminError::Conflict(latest.metadata.revision));
         };
-        let activated = revision.metadata.revision;
-        *state.active.write().unwrap() = (revision.clone(), router);
-        tracing::info!(
-            revision = activated,
-            previous_revision = current,
-            "Gateway configuration activated"
-        );
+        activate(&state, revision.clone(), router);
         Ok(Json(revision))
     })
     .await
@@ -334,7 +436,7 @@ async fn quotas(
         .active
         .read()
         .unwrap()
-        .0
+        .revision
         .config
         .tenant_rules(&query.tenant, &query.client, &query.model)
         .ok_or(AdminError::NotFound)?
@@ -463,6 +565,81 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_sync_recovers_after_an_incompatible_revision() {
+        crate::store::tests::with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let initial = RoutingConfig::default();
+            let active = store
+                .replace(0, "bootstrap", &initial)
+                .await
+                .unwrap()
+                .unwrap();
+            let state = Arc::new(Management {
+                store: store.clone(),
+                active: RwLock::new(Active {
+                    revision: active,
+                    router: app(),
+                    blocked_revision: None,
+                }),
+                updates: Mutex::new(()),
+                credentials: ManagementConfig::default()
+                    .credential_scope(&initial, "sync-test-key")
+                    .unwrap(),
+                admin_digest: [0; 32],
+                observer: Observer::new(None).unwrap(),
+            });
+            let incompatible: RoutingConfig = serde_json::from_value(json!({
+                "upstream":{"base_url":"file:///tmp/model","model":"test","timeout_secs":1}
+            }))
+            .unwrap();
+            store
+                .replace(1, "peer", &incompatible)
+                .await
+                .unwrap()
+                .unwrap();
+            sync_config(&state).await.unwrap();
+            assert_eq!(
+                readiness(State(state.clone())).await.status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(
+                dispatch(
+                    State(state.clone()),
+                    Request::builder()
+                        .uri("/v1/models")
+                        .body(Body::empty())
+                        .unwrap()
+                )
+                .await
+                .status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+            assert_eq!(current(State(state.clone())).await.0.metadata.revision, 1);
+            assert_eq!(
+                dispatch(
+                    State(state.clone()),
+                    Request::builder()
+                        .uri("/healthz")
+                        .body(Body::empty())
+                        .unwrap()
+                )
+                .await
+                .status(),
+                StatusCode::OK
+            );
+            store.replace(2, "peer", &initial).await.unwrap().unwrap();
+            sync_config(&state).await.unwrap();
+            assert_eq!(
+                readiness(State(state.clone())).await.status(),
+                StatusCode::OK
+            );
+            assert_eq!(current(State(state)).await.0.metadata.revision, 3);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
     async fn postgres_admin_dry_run_does_not_publish_and_history_can_be_reapplied() {
         crate::store::tests::with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
@@ -476,7 +653,7 @@ mod tests {
             let observer = Observer::new(None).unwrap();
             let router = admin_router(Arc::new(Management {
                 store: store.clone(),
-                active: RwLock::new((active, app())),
+                active: RwLock::new(Active { revision: active, router: app(), blocked_revision: None }),
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default().credential_scope(&first, key).unwrap(),
                 admin_digest: Sha256::digest(key.as_bytes()).into(),

@@ -41,6 +41,7 @@ pub(crate) struct ManagementConfig {
     pub(crate) api_key_env: String,
     pub(crate) log_retention_days: Option<NonZeroU16>,
     pub(crate) body_retention_days: Option<NonZeroU16>,
+    pub(crate) config_sync_interval_secs: NonZeroU16,
     upstream_key_envs: Vec<String>,
     client_key_envs: Vec<String>,
 }
@@ -53,6 +54,7 @@ impl Default for ManagementConfig {
             api_key_env: "ORBIGATE_ADMIN_API_KEY".into(),
             log_retention_days: None,
             body_retention_days: None,
+            config_sync_interval_secs: NonZeroU16::new(2).unwrap(),
             upstream_key_envs: Vec::new(),
             client_key_envs: Vec::new(),
         }
@@ -384,12 +386,14 @@ fn valid_currency(currency: &str) -> bool {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ServerConfig {
     pub(crate) listen: SocketAddr,
+    pub(crate) shutdown_timeout_secs: NonZeroU16,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: SocketAddr::from(([127, 0, 0, 1], 8080)),
+            shutdown_timeout_secs: NonZeroU16::new(30).unwrap(),
         }
     }
 }

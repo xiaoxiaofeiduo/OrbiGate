@@ -89,9 +89,14 @@ impl Store {
     }
 
     pub(crate) async fn latest(&self) -> Result<Option<Revision>, sqlx::Error> {
+        self.latest_after(0).await
+    }
+
+    pub(crate) async fn latest_after(&self, active: i64) -> Result<Option<Revision>, sqlx::Error> {
         let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
-            "SELECT revision, activated_at::text, activated_by, config FROM orbigate_config_revisions ORDER BY revision DESC LIMIT 1",
-        ).fetch_optional(&self.0).await?;
+            "SELECT revision, activated_at::text, activated_by, config FROM orbigate_config_revisions
+             WHERE revision > $1 ORDER BY revision DESC LIMIT 1",
+        ).bind(active).fetch_optional(&self.0).await?;
         Ok(row.map(Revision::from))
     }
 

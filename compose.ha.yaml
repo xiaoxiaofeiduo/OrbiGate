@@ -1,0 +1,63 @@
+x-gateway: &gateway
+  depends_on:
+    postgres:
+      condition: service_healthy
+  stop_grace_period: 40s
+  environment:
+    ORBIGATE_CONFIG: /etc/orbigate/config.toml
+    ORBIGATE_DATABASE_URL: ${ORBIGATE_DATABASE_URL:?Set ORBIGATE_DATABASE_URL}
+    ORBIGATE_ADMIN_API_KEY: ${ORBIGATE_ADMIN_API_KEY:?Set ORBIGATE_ADMIN_API_KEY}
+    ORBIGATE_GATEWAY_API_KEY: ${ORBIGATE_GATEWAY_API_KEY:?Set ORBIGATE_GATEWAY_API_KEY}
+    ORBIGATE_UPSTREAM_API_KEY:
+  healthcheck:
+    test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/healthz"]
+    interval: 2s
+    timeout: 1s
+    retries: 20
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: orbigate
+      POSTGRES_DB: orbigate
+      POSTGRES_PASSWORD: ${ORBIGATE_POSTGRES_PASSWORD:?Set ORBIGATE_POSTGRES_PASSWORD}
+    volumes:
+      - database:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "orbigate", "-d", "orbigate"]
+      interval: 2s
+      timeout: 1s
+      retries: 20
+
+  gateway-a:
+    <<: *gateway
+    image: ${ORBIGATE_IMAGE_A:-orbigate:local}
+    volumes:
+      - ${ORBIGATE_CONFIG_FILE_A:-./config/container.toml}:/etc/orbigate/config.toml:ro
+      - archive-a:/var/lib/orbigate
+    ports:
+      - "127.0.0.1:${ORBIGATE_ADMIN_PORT_A:-9091}:9091"
+      - "127.0.0.1:${ORBIGATE_METRICS_PORT_A:-9090}:9090"
+
+  gateway-b:
+    <<: *gateway
+    image: ${ORBIGATE_IMAGE_B:-orbigate:local}
+    volumes:
+      - ${ORBIGATE_CONFIG_FILE_B:-./config/container.toml}:/etc/orbigate/config.toml:ro
+      - archive-b:/var/lib/orbigate
+    ports:
+      - "127.0.0.1:${ORBIGATE_ADMIN_PORT_B:-9092}:9091"
+      - "127.0.0.1:${ORBIGATE_METRICS_PORT_B:-9093}:9090"
+
+  proxy:
+    image: haproxy:3.2-alpine
+    volumes:
+      - ./config/haproxy.cfg:/usr/local/etc/haproxy/haproxy.cfg:ro
+    ports:
+      - "127.0.0.1:${ORBIGATE_HTTP_PORT:-8080}:8080"
+
+volumes:
+  database:
+  archive-a:
+  archive-b:

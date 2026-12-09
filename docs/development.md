@@ -172,7 +172,7 @@ Authenticate management requests with `Authorization: Bearer <management-key>` o
 | GET | `/v1/admin/logs/{request_id}/exchange` | Archived exchange manifest when capture was enabled |
 | GET | `/v1/admin/logs/{request_id}/bodies/{leg}` | Raw bytes for a leg named in the manifest, with the `.body` suffix removed |
 
-To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests immediately. In-flight requests keep their prior routing snapshot. The update rebuilds per-client limits and upstream health counters. Run one management-enabled gateway per configuration database.
+To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests on the publishing node immediately. Other nodes using the same database poll for newer revisions and install them after local validation. In-flight requests keep their prior routing snapshot. The update rebuilds each node's per-client limits and upstream health counters. See the [two-node deployment guide](high-availability.md) for readiness and upgrade procedures.
 
 ### Operations console
 
