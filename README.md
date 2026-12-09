@@ -98,7 +98,7 @@ Issues and pull requests are welcome. Please keep changes focused, include tests
 
 ### License
 
-License selection is pending. No license grant is made by this initial scaffold.
+OrbiGate is licensed under the [Apache License, Version 2.0](LICENSE). You may use, modify, and distribute this project in accordance with its terms.
 
 ---
 
@@ -184,4 +184,4 @@ cargo test
 
 ### 许可证
 
-许可证尚待项目维护者确认。本初始脚手架不授予任何额外许可。
+OrbiGate 采用 [Apache License 2.0](LICENSE) 开源许可证。你可以按照许可证条款使用、修改和分发本项目。
