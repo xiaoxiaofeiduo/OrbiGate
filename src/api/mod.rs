@@ -75,7 +75,12 @@ async fn authenticate(
     };
     tracing::debug!(client = %client.name(), "Gateway client authenticated");
     if let Some(observation) = request.extensions().get::<Observation>().cloned() {
-        request = observe::authenticated(&observation, request, client.name());
+        request = observe::authenticated(
+            &observation,
+            request,
+            client.name(),
+            client.tenant().map(|tenant| tenant.name.as_str()),
+        );
     }
     request.extensions_mut().insert(client);
     next.run(request).await
@@ -250,7 +255,11 @@ async fn forward(
     if let Some(observation) = &observation {
         observation.stream_requested(stream);
     }
-    let permit = match client.map(|Extension(client)| client.admit()).transpose() {
+    let permit = match client
+        .as_ref()
+        .map(|Extension(client)| client.admit())
+        .transpose()
+    {
         Ok(permit) => permit.flatten(),
         Err(denied) => {
             let (outcome, code, message) = match denied {
@@ -276,6 +285,42 @@ async fn forward(
             };
         }
     };
+    if let Some(Extension(client)) = &client {
+        if let Some(tenant) = client.tenant() {
+            if let Some(observation) = &observation {
+                observation.quota_model(model, tenant.prices.get(model));
+            }
+            match tenant.retry_after(client.name(), model).await {
+                Ok(Some(seconds)) => {
+                    if let Some(observation) = &observation {
+                        observation.outcome("quota_limited");
+                    }
+                    return (
+                        [(RETRY_AFTER, seconds.to_string())],
+                        api_error(
+                            protocol,
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "quota_exceeded",
+                            "The tenant has reached an applicable usage quota",
+                        ),
+                    )
+                        .into_response();
+                }
+                Err(()) => {
+                    if let Some(observation) = &observation {
+                        observation.outcome("quota_unavailable");
+                    }
+                    return api_error(
+                        protocol,
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "quota_unavailable",
+                        "The tenant usage quota is temporarily unavailable",
+                    );
+                }
+                Ok(None) => {}
+            }
+        }
+    }
 
     let mut last_response = None;
     for (instance, attempt) in route

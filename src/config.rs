@@ -1,16 +1,18 @@
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     env,
     error::Error,
     fs,
     net::SocketAddr,
     num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     path::{Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 
 use orbigate::{
-    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, Protocol, ResiliencePolicy, Upstream,
+    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ModelPrice, Protocol,
+    QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess, Upstream,
     UpstreamInstance, UpstreamPool,
 };
 use serde::{Deserialize, Serialize};
@@ -205,6 +207,16 @@ impl ObservabilityConfig {
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct AccessConfig {
     clients: Vec<ClientConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    tenants: BTreeMap<String, TenantConfig>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_prices: BTreeMap<String, ModelPrice>,
+}
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+struct TenantConfig {
+    quotas: Vec<QuotaRule>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -213,6 +225,8 @@ struct ClientConfig {
     name: String,
     api_key_env: String,
     models: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tenant: Option<String>,
     requests_per_second: Option<NonZeroU32>,
     max_concurrent_requests: Option<NonZeroUsize>,
 }
@@ -222,7 +236,10 @@ impl AccessConfig {
         &self,
         upstream_keys: &[String],
         scope: Option<&CredentialScope>,
+        pool: &UpstreamPool,
+        quota_usage: Option<Arc<dyn QuotaUsage>>,
     ) -> Result<AccessControl, Box<dyn Error>> {
+        let tenants = self.load_tenants(pool, quota_usage)?;
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
             if let Some(scope) = scope {
@@ -244,17 +261,123 @@ impl AccessConfig {
                 )
                 .into());
             }
-            clients.push(
-                ClientAccess::new(client.name.clone(), &key, client.models.clone())?.with_limits(
-                    ClientLimits {
-                        requests_per_second: client.requests_per_second,
-                        max_concurrent_requests: client.max_concurrent_requests,
-                    },
-                )?,
-            );
+            let mut access = ClientAccess::new(client.name.clone(), &key, client.models.clone())?
+                .with_limits(ClientLimits {
+                requests_per_second: client.requests_per_second,
+                max_concurrent_requests: client.max_concurrent_requests,
+            })?;
+            if let Some(tenant) = &client.tenant {
+                let tenant = tenants.get(tenant).ok_or_else(|| {
+                    format!(
+                        "gateway client {} references an unknown tenant",
+                        client.name
+                    )
+                })?;
+                access = access.with_tenant(tenant.clone());
+            }
+            clients.push(access);
         }
         Ok(AccessControl::new(clients)?)
     }
+
+    fn load_tenants(
+        &self,
+        pool: &UpstreamPool,
+        quota_usage: Option<Arc<dyn QuotaUsage>>,
+    ) -> Result<BTreeMap<String, Arc<TenantAccess>>, Box<dyn Error>> {
+        let models: HashSet<_> = pool.models().collect();
+        let prices = Arc::new(self.model_prices.clone());
+        for (model, price) in prices.iter() {
+            if !models.contains(model.as_str()) || !valid_currency(&price.currency) {
+                return Err(format!("invalid model or currency in pricing for {model}").into());
+            }
+        }
+        let mut tenants = BTreeMap::new();
+        for (name, config) in &self.tenants {
+            let usage = quota_usage
+                .as_ref()
+                .ok_or("tenant usage requires PostgreSQL management")?;
+            if name.trim().is_empty() || name.trim() != name {
+                return Err(
+                    "tenant names must be nonempty with no leading or trailing whitespace".into(),
+                );
+            }
+            let clients: BTreeMap<_, _> = self
+                .clients
+                .iter()
+                .filter(|client| client.tenant.as_deref() == Some(name.as_str()))
+                .map(|client| (client.name.as_str(), &client.models))
+                .collect();
+            for rule in &config.quotas {
+                if rule.tokens.is_none() && rule.cost_micros.is_none() {
+                    return Err(format!("tenant {name} quota needs tokens or cost_micros").into());
+                }
+                if matches!(rule.aggregation, QuotaAggregation::Each)
+                    && rule.clients.is_empty()
+                    && rule.models.is_empty()
+                {
+                    return Err(format!(
+                        "tenant {name} each quota needs a clients or models scope"
+                    )
+                    .into());
+                }
+                if rule.cost_micros.is_some()
+                    != rule.currency.as_deref().is_some_and(valid_currency)
+                    || (rule.cost_micros.is_none() && rule.currency.is_some())
+                {
+                    return Err(
+                        format!("tenant {name} cost quota needs a three-letter currency").into(),
+                    );
+                }
+                if rule
+                    .clients
+                    .iter()
+                    .any(|client| !clients.contains_key(client.as_str()))
+                    || rule
+                        .models
+                        .iter()
+                        .any(|model| !models.contains(model.as_str()))
+                {
+                    return Err(format!(
+                        "tenant {name} quota references an unknown client or model"
+                    )
+                    .into());
+                }
+                if let Some(currency) = rule
+                    .currency
+                    .as_deref()
+                    .filter(|_| matches!(rule.mode, QuotaMode::Enforce))
+                {
+                    for (client, allowed_models) in &clients {
+                        for model in allowed_models.iter().filter(|model| {
+                            models.contains(model.as_str()) && rule.applies(client, model)
+                        }) {
+                            if prices
+                                .get(model)
+                                .is_none_or(|price| price.currency != currency)
+                            {
+                                return Err(format!("tenant {name} enforced cost quota requires {currency} pricing for {model}").into());
+                            }
+                        }
+                    }
+                }
+            }
+            tenants.insert(
+                name.clone(),
+                Arc::new(TenantAccess {
+                    name: name.clone(),
+                    rules: config.quotas.clone(),
+                    prices: prices.clone(),
+                    usage: usage.clone(),
+                }),
+            );
+        }
+        Ok(tenants)
+    }
+}
+
+fn valid_currency(currency: &str) -> bool {
+    currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
 #[derive(Deserialize)]
@@ -426,7 +549,7 @@ impl Config {
     pub(crate) fn take_routes(
         &mut self,
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
-        self.take_routing().build(None)
+        self.take_routing().build(None, None)
     }
 
     pub(crate) fn log_filter(&self) -> Result<EnvFilter, Box<dyn Error>> {
@@ -440,6 +563,7 @@ impl RoutingConfig {
     pub(crate) fn build(
         self,
         scope: Option<&CredentialScope>,
+        quota_usage: Option<Arc<dyn QuotaUsage>>,
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
         validate_sources(self.upstream.as_ref(), &self.upstreams)?;
         let sources = match self.upstream {
@@ -471,8 +595,22 @@ impl RoutingConfig {
             consecutive_failures: self.resilience.consecutive_failures,
             cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
         });
-        let access = self.access.load(&keys, scope)?;
+        let access = self.access.load(&keys, scope, &pool, quota_usage)?;
         Ok(Some((pool, access)))
+    }
+
+    pub(crate) fn tenant_rules(
+        &self,
+        tenant: &str,
+        client: &str,
+        model: &str,
+    ) -> Option<&[QuotaRule]> {
+        self.access.clients.iter().find(|entry| {
+            entry.name == client
+                && entry.tenant.as_deref() == Some(tenant)
+                && entry.models.iter().any(|allowed| allowed == model)
+        })?;
+        Some(&self.access.tenants.get(tenant)?.quotas)
     }
 }
 

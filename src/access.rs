@@ -5,12 +5,14 @@ use subtle::ConstantTimeEq;
 use tokio::sync::OwnedSemaphorePermit;
 
 use crate::traffic::{ClientLimits, Denied, Traffic};
+use crate::TenantAccess;
 
 pub struct ClientAccess {
     name: String,
     key_digest: [u8; 32],
     models: Vec<String>,
     traffic: Traffic,
+    tenant: Option<Arc<TenantAccess>>,
 }
 
 impl ClientAccess {
@@ -27,12 +29,22 @@ impl ClientAccess {
             key_digest: Sha256::digest(api_key.as_bytes()).into(),
             models,
             traffic: Traffic::default(),
+            tenant: None,
         })
     }
 
     pub fn with_limits(mut self, limits: ClientLimits) -> Result<Self, String> {
         self.traffic = Traffic::new(limits)?;
         Ok(self)
+    }
+
+    pub fn with_tenant(mut self, tenant: Arc<TenantAccess>) -> Self {
+        self.tenant = Some(tenant);
+        self
+    }
+
+    pub(crate) fn tenant(&self) -> Option<&TenantAccess> {
+        self.tenant.as_deref()
     }
 
     pub(crate) fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, Denied> {

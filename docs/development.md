@@ -192,6 +192,51 @@ Set positive `management.log_retention_days` and `management.body_retention_days
 
 Forwarding continues during a database outage. Gateway warnings include the affected request ID. Once PostgreSQL is available, new writes resume. Failed writes require separate recovery, with exchange files available locally for the duration of the filesystem retention window.
 
+## Tenant usage and quotas
+
+Enable PostgreSQL management and assign one or more gateway clients to the same tenant. Clients keep their own keys, model permissions, and traffic limits. Unassigned clients continue to use their existing configuration.
+
+```toml
+[[access.clients]]
+name = "service-a"
+api_key_env = "ORBIGATE_GATEWAY_API_KEY"
+models = ["deepseek-flash"]
+tenant = "analytics"
+
+[access.model_prices."deepseek-flash"]
+currency = "CNY"
+input_micros_per_million = 1000000
+cached_input_micros_per_million = 500000
+output_micros_per_million = 2000000
+
+[[access.tenants.analytics.quotas]]
+period = "day"
+mode = "observe"
+aggregation = "each"
+models = ["deepseek-flash"]
+tokens = 100000
+
+[[access.tenants.analytics.quotas]]
+period = "quarter"
+mode = "observe"
+aggregation = "total"
+cost_micros = 50000000
+currency = "CNY"
+```
+
+The prices above are illustrative. One currency unit equals one million micros. Prices are expressed in micros of the named currency per million tokens. Omitting the cached input price uses the regular input price. Prices apply to new requests under the active configuration revision. Cost rules sum the named currency, and enforced cost rules require compatible model pricing across their scope.
+
+- **Period** — `day`, `week`, `month`, or `quarter`. All are UTC calendar windows. Weeks start on Monday.
+- **Scope** — `clients` and `models` filter the tenant's traffic. Omit a list to include the full dimension.
+- **Aggregation** — `total` shares the threshold across the selected scope. `each` gives each named client or model its own threshold. When both lists are present, each client/model pair has its own threshold.
+- **Mode** — `observe` reports threshold hits while accepting traffic. Switch a rule to `enforce` to return `429` when any threshold of a matching enforced rule is reached. If several rules block a request, `Retry-After` reflects the latest reset. Requests subject to enforcement receive `503` while their quota cannot be read.
+
+Use `GET /v1/admin/usage?tenant=analytics&period=month` to read totals by model and currency. You can add `client`, `model`, or `at_ms` to narrow the query or select a historical window. Use `GET /v1/admin/quotas?tenant=analytics&client=service-a&model=deepseek-flash` to view current matching rules and their utilization.
+
+The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. Aggregate rows survive request log expiration and restarts. Pricing and coverage changes affect new observations.
+
+Enforcement checks committed usage before upstream forwarding. Requests admitted earlier can finish, so concurrent requests and pending writes can take a window above its threshold. For a tighter bound on in-flight work, use the existing client concurrency limits.
+
 ## Verify
 
 ```bash

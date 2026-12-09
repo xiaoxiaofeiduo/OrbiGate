@@ -30,6 +30,7 @@ use uuid::Uuid;
 use crate::{
     config::{required_env, CredentialScope, ManagementConfig, RoutingConfig},
     store::{LogPage, LogQuery, Revision, Store},
+    tenant_store::UsageQuery,
 };
 
 pub(crate) struct ManagedGateway {
@@ -71,10 +72,10 @@ pub(crate) async fn start(
     let observer = store.observer(archive)?;
 
     let active = if let Some(revision) = store.latest().await? {
-        let gateway = build(&revision.config, &credentials, observer.clone())?;
+        let gateway = build(&revision.config, &credentials, observer.clone(), &store)?;
         (revision, gateway)
     } else {
-        let gateway = build(&bootstrap, &credentials, observer.clone())?;
+        let gateway = build(&bootstrap, &credentials, observer.clone(), &store)?;
         if let Some(revision) = store.replace(0, "bootstrap", &bootstrap).await? {
             (revision, gateway)
         } else {
@@ -82,7 +83,7 @@ pub(crate) async fn start(
                 .latest()
                 .await?
                 .ok_or("PostgreSQL configuration revision disappeared")?;
-            let gateway = build(&revision.config, &credentials, observer.clone())?;
+            let gateway = build(&revision.config, &credentials, observer.clone(), &store)?;
             (revision, gateway)
         }
     };
@@ -106,6 +107,8 @@ pub(crate) async fn start(
         .route("/v1/admin/config/revisions", get(history))
         .route("/v1/admin/config/revisions/{revision}", get(revision))
         .route("/v1/admin/logs", get(logs))
+        .route("/v1/admin/usage", get(usage))
+        .route("/v1/admin/quotas", get(quotas))
         .route("/v1/admin/logs/{request_id}", get(log))
         .route("/v1/admin/logs/{request_id}/exchange", get(exchange))
         .route("/v1/admin/logs/{request_id}/bodies/{leg}", get(body))
@@ -123,11 +126,17 @@ fn build(
     config: &RoutingConfig,
     scope: &CredentialScope,
     observer: Observer,
+    store: &Store,
 ) -> Result<Router, Box<dyn Error>> {
-    Ok(match config.clone().build(Some(scope))? {
-        Some((pool, access)) => routed_app(pool, access, observer),
-        None => app(),
-    })
+    Ok(
+        match config
+            .clone()
+            .build(Some(scope), Some(Arc::new(store.clone())))?
+        {
+            Some((pool, access)) => routed_app(pool, access, observer),
+            None => app(),
+        },
+    )
 }
 
 async fn dispatch(State(state): State<Arc<Management>>, request: Request) -> Response {
@@ -223,8 +232,13 @@ async fn replace(
         if update.expected_revision != current {
             return Err(AdminError::Conflict(current));
         }
-        let router = build(&update.config, &state.credentials, state.observer.clone())
-            .map_err(|error| AdminError::BadRequest(error.to_string()))?;
+        let router = build(
+            &update.config,
+            &state.credentials,
+            state.observer.clone(),
+            &state.store,
+        )
+        .map_err(|error| AdminError::BadRequest(error.to_string()))?;
         let Some(revision) = state
             .store
             .replace(current, "management", &update.config)
@@ -263,6 +277,53 @@ async fn revision(
         .await?
         .map(Json)
         .ok_or(AdminError::NotFound)
+}
+
+async fn usage(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<UsageQuery>,
+) -> AdminResult<Json<Value>> {
+    if query.tenant.trim().is_empty()
+        || query
+            .at_ms
+            .is_some_and(|ms| !(0..=253_402_300_799_999).contains(&ms))
+    {
+        return Err(AdminError::BadRequest(
+            "expected a tenant and valid Unix milliseconds for at_ms".into(),
+        ));
+    }
+    Ok(Json(state.store.tenant_usage(query).await?))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaQuery {
+    tenant: String,
+    client: String,
+    model: String,
+}
+
+async fn quotas(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<QuotaQuery>,
+) -> AdminResult<Json<Value>> {
+    let rules = state
+        .active
+        .read()
+        .unwrap()
+        .0
+        .config
+        .tenant_rules(&query.tenant, &query.client, &query.model)
+        .ok_or(AdminError::NotFound)?
+        .to_vec();
+    let statuses = state
+        .store
+        .quota_status(&query.tenant, &query.client, &query.model, &rules, false)
+        .await?;
+    Ok(Json(
+        json!({"tenant": query.tenant, "client": query.client, "model": query.model,
+                   "rules": rules, "status": statuses}),
+    ))
 }
 
 async fn logs(

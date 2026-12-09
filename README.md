@@ -35,7 +35,7 @@ OrbiGate is an open-source, Rust-based AI Gateway and management platform. It ai
 | Routing | Model and protocol routing, round-robin instance selection | Available |
 | Resilience | Timeouts, bounded fallback, passive upstream ejection | Available |
 | Access | Client API keys, model permissions, and per-client rate and concurrency limits | Available |
-| Tenant governance | Tenant isolation and usage quotas | Planned |
+| Tenant governance | Tenant usage, model pricing, and scoped token and cost quotas | Available with PostgreSQL |
 | Observability | Request logs, Prometheus metrics, token usage, optional exchange archive | Available |
 | Management | Versioned gateway configuration and request log API backed by PostgreSQL | Available |
 
@@ -126,7 +126,7 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 | 路由 | 按模型和协议选择实例、轮询负载均衡 | 已支持 |
 | 可靠性 | 超时、受控回退、上游故障摘除 | 已支持 |
 | 访问控制 | 客户端 API Key、模型权限、按客户端限流和并发限制 | 已支持 |
-| 租户治理 | 租户隔离与用量配额 | 规划中 |
+| 租户治理 | 租户用量、模型定价和分范围的 token 与费用配额 | PostgreSQL 模式已支持 |
 | 可观测性 | 请求日志、Prometheus 指标、分类 token 用量、可选报文归档 | 已支持 |
 | 管理能力 | PostgreSQL 配置版本管理和请求日志查询 | 已支持 |
 

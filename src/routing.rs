@@ -97,7 +97,7 @@ impl UpstreamPool {
         .expect("default instance and protocol list are valid")
     }
 
-    pub(crate) fn models(&self) -> impl Iterator<Item = &str> {
+    pub fn models(&self) -> impl Iterator<Item = &str> {
         self.routes.keys().map(String::as_str)
     }
 

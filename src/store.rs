@@ -41,7 +41,7 @@ fn epoch_interval(microseconds: i64) -> PgInterval {
 }
 
 #[derive(Clone)]
-pub(crate) struct Store(PgPool);
+pub(crate) struct Store(pub(crate) PgPool);
 
 #[derive(Clone, Serialize)]
 pub(crate) struct Revision {
@@ -236,9 +236,7 @@ impl Store {
                     log_metrics.record("log", "write_failed");
                     continue;
                 };
-                if let Err(error) = sqlx::query(
-                    "INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2) ON CONFLICT (request_id) DO NOTHING",
-                ).bind(id).bind(&record).execute(&store.0).await {
+                if let Err(error) = store.persist_log(id, &record).await {
                     log_metrics.record("log", "write_failed");
                     tracing::warn!(request_id = id, %error, "Failed to persist request log");
                 } else {
@@ -395,7 +393,10 @@ mod tests {
     use std::future::Future;
 
     use super::*;
+    use orbigate::{QuotaPeriod, QuotaRule, QuotaUsage};
     use serde_json::json;
+
+    use crate::tenant_store::UsageQuery;
 
     async fn with_test_schema<F>(test: impl FnOnce(url::Url) -> F)
     where
@@ -564,7 +565,7 @@ mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2]);
+            assert_eq!(versions, [1, 2, 3]);
         })
         .await;
     }
@@ -659,5 +660,93 @@ mod tests {
             assert!(store.exchange("b").await.unwrap().is_some());
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_accounts_tenant_cost_and_evaluates_scoped_quotas() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            for (id, tenant, client, model, currency, complete) in [
+                ("r1", "team", "a", "m1", "CNY", true),
+                ("r2", "team", "b", "m1", "CNY", true),
+                ("r3", "team", "a", "m2", "USD", true),
+                ("r4", "team", "a", "m1", "CNY", false),
+                ("r5", "other", "c", "m1", "CNY", true),
+            ] {
+                let record = json!({
+                    "request_id": id, "tenant": tenant, "client": client, "model": model,
+                    "upstream_attempts": [{}], "stream": !complete, "usage_final": complete,
+                    "outcome": if complete { "success" } else { "stream_truncated" },
+                    "usage": {"input":8, "input_cache_hit":2, "output":3},
+                    "price": {"currency":currency, "input_micros_per_million":1_000_000,
+                        "cached_input_micros_per_million":500_000, "output_micros_per_million":2_000_000},
+                });
+                store.persist_log(id, &record).await.unwrap();
+                store.persist_log(id, &record).await.unwrap();
+            }
+            let usage = store.tenant_usage(UsageQuery {
+                tenant: "team".into(), client: None, model: Some("m1".into()),
+                period: QuotaPeriod::Day, at_ms: None,
+            }).await.unwrap();
+            let row = &usage["usage"][0];
+            assert_eq!(row["requests"], 3);
+            assert_eq!(row["input_tokens"], 16);
+            assert_eq!(row["input_cache_hit_tokens"], 4);
+            assert_eq!(row["output_tokens"], 6);
+            assert_eq!(row["cost_micros"].as_f64(), Some(26.0));
+            assert_eq!(row["interrupted_stream_requests"], 1);
+            assert_eq!(row["missing_input_requests"], 1);
+            assert_eq!(row["unpriced_requests"], 1);
+
+            let quotas: Vec<QuotaRule> = serde_json::from_value(json!([
+                {"period":"day", "tokens":22, "models":["m1","m2"], "aggregation":"each", "mode":"enforce"},
+                {"period":"week", "tokens":33, "mode":"enforce"},
+                {"period":"month", "cost_micros":26, "currency":"CNY", "clients":["a","b"]},
+                {"period":"quarter", "tokens":12, "clients":["a","b"], "models":["m1","m2"], "aggregation":"each", "mode":"enforce"},
+                {"period":"day", "tokens":1, "clients":["b"], "mode":"enforce"},
+            ])).unwrap();
+            let statuses = store.quota_status("team", "a", "m1", &quotas, false).await.unwrap();
+            assert_eq!(statuses.len(), 4);
+            assert_eq!(statuses[0].tokens_used, 22);
+            assert_eq!(statuses[1].tokens_used, 33);
+            assert_eq!(statuses[2].cost_micros_used.as_f64(), Some(26.0));
+            assert_eq!(statuses[3].tokens_used, 11);
+            assert_eq!(statuses.iter().map(|s| s.exceeded).collect::<Vec<_>>(), [true,true,true,false]);
+            let observed_only = &quotas[2..3];
+            assert_eq!(store.retry_after("team", "a", "m1", observed_only).await.unwrap(), None);
+            assert!(store.retry_after("team", "a", "m1", &quotas).await.unwrap().is_some());
+            let reopened = Store::connect(url.as_str()).await.unwrap();
+            assert!(reopened.retry_after("team", "a", "m1", &quotas).await.unwrap().is_some());
+            assert!(!store.quota_status("team", "a", "m2", &quotas[..1], false).await.unwrap()[0].exceeded);
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_usage_windows_follow_utc_calendar_boundaries() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            sqlx::query(
+                "INSERT INTO orbigate_tenant_usage
+                 SELECT day::date, 'team', 'client', 'model', 'CNY', 1, 1, 0, 1, 0, 1, 1, 0, 1, 0
+                 FROM unnest(ARRAY['2025-03-31','2025-04-01','2025-05-01','2025-05-11',
+                                   '2025-05-12','2025-05-14','2025-05-15','2025-05-19','2025-06-01','2025-07-01']) AS day",
+            ).execute(&store.0).await.unwrap();
+            for (period, start, end, count) in [
+                (QuotaPeriod::Day, "2025-05-14", "2025-05-15", 1),
+                (QuotaPeriod::Week, "2025-05-12", "2025-05-19", 3),
+                (QuotaPeriod::Month, "2025-05-01", "2025-06-01", 6),
+                (QuotaPeriod::Quarter, "2025-04-01", "2025-07-01", 8),
+            ] {
+                let usage = store.tenant_usage(UsageQuery {
+                    tenant: "team".into(), client: None, model: None, period,
+                    at_ms: Some(1_747_224_000_000),
+                }).await.unwrap();
+                assert_eq!(usage["window_start"], start);
+                assert_eq!(usage["window_end"], end);
+                assert_eq!(usage["usage"][0]["requests"], count);
+            }
+        }).await;
     }
 }

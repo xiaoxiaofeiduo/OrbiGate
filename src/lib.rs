@@ -2,6 +2,7 @@ mod access;
 mod api;
 mod archive;
 mod observe;
+mod quota;
 mod resilience;
 mod routing;
 mod sse;
@@ -12,6 +13,9 @@ mod usage;
 pub use access::{AccessControl, ClientAccess};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
+};
+pub use quota::{
+    ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaRule, QuotaUsage, TenantAccess,
 };
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};

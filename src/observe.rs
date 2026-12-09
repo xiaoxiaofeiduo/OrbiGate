@@ -29,6 +29,7 @@ pub use crate::archive::{ArchiveConfig, ArchivedExchange};
 use crate::{
     archive::{Archive, Capture, Leg},
     usage::Usage,
+    ModelPrice,
 };
 
 #[derive(Clone)]
@@ -297,6 +298,8 @@ pub(crate) struct Exchange {
 #[derive(Default)]
 struct Record {
     client: Option<String>,
+    tenant: Option<String>,
+    price: Option<ModelPrice>,
     model: Option<String>,
     upstream: Option<String>,
     stream: Option<bool>,
@@ -405,10 +408,16 @@ impl Drop for Finish {
     }
 }
 
-pub(crate) fn authenticated(context: &Observation, mut request: Request, client: &str) -> Request {
+pub(crate) fn authenticated(
+    context: &Observation,
+    mut request: Request,
+    client: &str,
+    tenant: Option<&str>,
+) -> Request {
     {
         let mut data = context.data.lock().unwrap();
         data.client = Some(client.to_owned());
+        data.tenant = tenant.map(str::to_owned);
         data.capture = context
             .observer
             .0
@@ -465,6 +474,12 @@ fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) ->
 }
 
 impl Exchange {
+    pub(crate) fn quota_model(&self, model: &str, price: Option<&ModelPrice>) {
+        let mut data = self.data.lock().unwrap();
+        data.model = Some(model.to_owned());
+        data.price = price.cloned();
+    }
+
     pub(crate) fn configure(&self, model: &str, upstream: &str, stream: bool) {
         let mut data = self.data.lock().unwrap();
         data.model = Some(model.to_owned());
@@ -696,7 +711,7 @@ impl Exchange {
         };
         tracing::info!(
             request_id = %self.id, endpoint = self.endpoint, method = %self.method, stream = mode,
-            client = data.client.as_deref(), model = data.model.as_deref(), upstream = data.upstream.as_deref(),
+            client = data.client.as_deref(), tenant = data.tenant.as_deref(), model = data.model.as_deref(), upstream = data.upstream.as_deref(),
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
@@ -710,7 +725,7 @@ impl Exchange {
         if let Some(sinks) = &metrics.persistence {
             let record = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
-                "client": data.client, "endpoint": self.endpoint, "method": self.method, "model": data.model,
+                "client": data.client, "tenant": data.tenant, "price": data.price, "endpoint": self.endpoint, "method": self.method, "model": data.model,
                 "upstream": data.upstream, "upstream_attempts": data.attempts, "stream": data.stream,
                 "status": data.status, "upstream_status": data.upstream_status, "outcome": outcome,
                 "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
@@ -749,7 +764,7 @@ impl Exchange {
                 legs.insert(leg.name().into_owned(), value);
             }
             let queued = archive.finish(capture, json!({
-                "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "endpoint": self.endpoint,
+                "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "tenant": data.tenant, "endpoint": self.endpoint,
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
                 "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,

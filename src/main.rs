@@ -1,6 +1,7 @@
 mod config;
 mod management;
 mod store;
+mod tenant_store;
 
 use std::{io, net::SocketAddr};
 
@@ -28,7 +29,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
     } else {
         let observer = Observer::new(archive)?;
-        let gateway = match routing.build(None)? {
+        let gateway = match routing.build(None, None)? {
             Some((pool, access)) => routed_app(pool, access, observer.clone()),
             None => app(),
         };
