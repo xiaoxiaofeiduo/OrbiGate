@@ -42,3 +42,19 @@ jobs:
         env:
           ORBIGATE_TEST_DATABASE_URL: postgresql://orbigate:orbigate-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/orbigate_ci?sslmode=disable
         run: cargo test --locked --bin orbigate postgres_ -- --ignored
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - name: Test console locales
+        run: node --test tests/admin_ui_i18n.mjs
+      - name: Install the console test browser
+        working-directory: scripts/console-browser
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+      - name: Test console publishing and request investigation
+        env:
+          ORBIGATE_TEST_DATABASE_URL: postgresql://orbigate:orbigate-ci@127.0.0.1:${{ job.services.postgres.ports[5432] }}/orbigate_ci?sslmode=disable
+        run: |
+          cargo build --locked --bin orbigate
+          python3 -B scripts/verify_console.py

@@ -1,4 +1,4 @@
-use std::{collections::HashMap, time::Duration};
+use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
@@ -8,8 +8,8 @@ use axum::{
     Json, Router,
 };
 use orbigate::{
-    routed_app, AccessControl, ClientAccess, Observer, Protocol, Upstream, UpstreamInstance,
-    UpstreamPool,
+    routed_app, AccessControl, ClientAccess, Observer, PersistenceSinks, Protocol,
+    ResiliencePolicy, Upstream, UpstreamInstance, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -24,21 +24,31 @@ async fn backend(
     protocols: &[Protocol],
     status: StatusCode,
 ) -> UpstreamInstance {
-    let handler = move |headers: HeaderMap, Json(body): Json<Value>| async move {
-        assert_eq!(
-            headers[header::AUTHORIZATION],
-            format!("Bearer {name}-provider-key")
-        );
+    let handler = move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+        if uri.path() == MESSAGES {
+            assert_eq!(headers["x-api-key"], format!("{name}-provider-key"));
+        } else {
+            assert_eq!(
+                headers[header::AUTHORIZATION],
+                format!("Bearer {name}-provider-key")
+            );
+        }
         let model = body["model"].as_str().unwrap();
-        if body["stream"] == true {
-            let event = format!("event: response.completed\ndata: {{\"instance\":\"{name}\",\"model\":\"{model}\"}}\n\n");
+        if status.is_success() && body["stream"] == true {
+            let data = json!({"instance": name, "model": model});
+            let event = match uri.path() {
+                CHAT => format!("data: {data}\n\ndata: [DONE]\n\n"),
+                MESSAGES => format!("event: message_stop\ndata: {data}\n\n"),
+                _ => format!("event: response.completed\ndata: {data}\n\n"),
+            };
             return ([(header::CONTENT_TYPE, "text/event-stream")], event).into_response();
         }
         (status, Json(json!({"instance": name, "model": model}))).into_response()
     };
     let mock = Router::new()
         .route(CHAT, post(handler))
-        .route(RESPONSES, post(handler));
+        .route(RESPONSES, post(handler))
+        .route(MESSAGES, post(handler));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
@@ -57,6 +67,10 @@ async fn backend(
 }
 
 fn gateway(instances: Vec<UpstreamInstance>, grants: &[&str], observer: Observer) -> Router {
+    gateway_with_pool(UpstreamPool::new(instances).unwrap(), grants, observer)
+}
+
+fn gateway_with_pool(pool: UpstreamPool, grants: &[&str], observer: Observer) -> Router {
     let access = AccessControl::new(vec![ClientAccess::new(
         "test-client".into(),
         "gateway-key",
@@ -64,13 +78,13 @@ fn gateway(instances: Vec<UpstreamInstance>, grants: &[&str], observer: Observer
     )
     .unwrap()])
     .unwrap();
-    routed_app(UpstreamPool::new(instances).unwrap(), access, observer)
+    routed_app(pool, access, observer)
 }
 
 async fn send(gateway: &Router, path: &str, model: &str, streaming: bool) -> Response {
     let body = json!({
         "model": model, "messages": [{"role": "user", "content": "hi"}],
-        "input": "hi", "stream": streaming,
+        "input": "hi", "max_tokens": 32, "stream": streaming,
     });
     gateway
         .clone()
@@ -190,6 +204,121 @@ async fn routes_by_model_and_protocol_and_lists_granted_models_once() {
             "{metrics}"
         );
     }
+}
+
+#[tokio::test]
+async fn aliases_are_applied_to_json_and_sse_for_every_protocol() {
+    let mut first = backend("first", &["public"], &Protocol::ALL, StatusCode::OK).await;
+    first.upstream = first
+        .upstream
+        .with_model_aliases([("public".into(), "provider/private".into())].into())
+        .unwrap();
+    let gateway = gateway(vec![first], &["public"], Observer::new(None).unwrap());
+
+    let list = gateway
+        .clone()
+        .oneshot(
+            Request::get("/v1/models")
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(json_body(list).await["data"][0]["id"], "public");
+    assert_eq!(
+        send(&gateway, CHAT, "provider/private", false)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    for (path, end) in [
+        (CHAT, "data: [DONE]\n\n"),
+        (RESPONSES, "event: response.completed"),
+        (MESSAGES, "event: message_stop"),
+    ] {
+        let json = json_body(send(&gateway, path, "public", false).await).await;
+        assert_eq!(json["model"], "provider/private");
+        let response = send(&gateway, path, "public", true).await;
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let events = std::str::from_utf8(&body).unwrap();
+        assert!(
+            events.contains(end) && events.contains("provider/private"),
+            "{events}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn priority_prefers_healthy_primaries_then_falls_back_with_the_backup_model_mapping() {
+    let mut failed = backend(
+        "failed-primary",
+        &["public"],
+        &Protocol::ALL,
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    failed.upstream = failed
+        .upstream
+        .with_model_aliases([("public".into(), "primary-model".into())].into())
+        .unwrap();
+    let mut primary = backend(
+        "primary",
+        &["public"],
+        &[Protocol::ChatCompletions],
+        StatusCode::OK,
+    )
+    .await;
+    primary.upstream = primary
+        .upstream
+        .with_model_aliases([("public".into(), "primary-healthy".into())].into())
+        .unwrap();
+    let mut backup = backend("backup", &["public"], &Protocol::ALL, StatusCode::OK).await;
+    backup.upstream = backup
+        .upstream
+        .with_model_aliases([("public".into(), "backup-model".into())].into())
+        .unwrap()
+        .with_priority(10);
+    let (logs, mut recorded) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = gateway_with_pool(
+        UpstreamPool::new(vec![backup, failed, primary])
+            .unwrap()
+            .with_resilience(ResiliencePolicy {
+                max_attempts: NonZeroUsize::new(2).unwrap(),
+                ..Default::default()
+            }),
+        &["public"],
+        observer,
+    );
+
+    // The first primary fails, so try the other primary before the backup listed first in config.
+    assert_eq!(
+        json_body(send(&gateway, CHAT, "public", false).await).await["instance"],
+        "primary"
+    );
+    let chat = recorded.try_recv().unwrap();
+    assert_eq!(chat["upstream_attempts"][0]["upstream"], "failed-primary");
+    assert_eq!(chat["upstream_attempts"][1]["upstream"], "primary");
+
+    // Responses has only one primary. The backup receives its own provider model.
+    let response = json_body(send(&gateway, RESPONSES, "public", false).await).await;
+    assert_eq!(
+        response,
+        json!({"instance": "backup", "model": "backup-model"})
+    );
+    let record = recorded.try_recv().unwrap();
+    assert_eq!(record["model"], "public");
+    assert_eq!(
+        record["upstream_attempts"][0]["upstream_model"],
+        "primary-model"
+    );
+    assert_eq!(
+        record["upstream_attempts"][1]["upstream_model"],
+        "backup-model"
+    );
 }
 
 #[tokio::test]

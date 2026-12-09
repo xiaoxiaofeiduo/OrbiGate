@@ -15,6 +15,7 @@ const context = {
   get active() { return active; },
   get draft() { return draft; },
   get changed() { return !same(active?.config, draft); },
+  can(role) { return session?.identity?.role === "owner" || session?.identity?.role === role; },
   async load() {
     const original = session;
     const result = await api("/config");
@@ -92,9 +93,9 @@ async function request(path, {method = "GET", data, signal} = {}) {
   if (response.ok) return response;
 
   const body = await response.json().catch(() => ({}));
-  const messages = {400: "invalidRequest", 401: "invalidAdminKey", 404: "resourceNotFound",
+  const messages = {400: "invalidRequest", 401: "invalidAdminKey", 403: "forbidden", 404: "resourceNotFound",
     409: "revisionConflict", 503: "serviceUnavailable"};
-  const key = messages[response.status];
+  const key = body.error?.code === "duplicate_operator" ? "duplicateOperator" : messages[response.status];
   const detail = body.error?.message || body.message;
   const summary = key ? t(key) : t("requestFailed", {status: response.status});
   const error = new Error(detail && (!key || response.status === 400) ? `${summary} ${detail}` : summary);
@@ -173,6 +174,7 @@ $("login-form").addEventListener("submit", async (event) => {
   session = {key: $("admin-key").value.trim(), controller: new AbortController()};
   $("admin-key").value = "";
   try {
+    session.identity = await api("/identity");
     await context.load();
     $("login").hidden = true;
     $("navigation").hidden = $("session").hidden = $("console").hidden = $("disconnect").hidden = false;
@@ -197,6 +199,7 @@ function changes(prior, edit) {
   const labels = {
     name: t("name"),
     base_url: t("baseUrl"), anthropic_base_url: t("messagesUrlShort"), model: t("boundModels"), models: t("availableModels"),
+    model_aliases: t("modelAliases"), priority: t("upstreamPriority"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
     tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
     quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
@@ -290,7 +293,7 @@ async function release(view) {
     notify(t("draftDiscarded"));
   }, {label: t("confirmDiscardDraft")}));
   reset.disabled = !context.changed;
-  view.heading(t("releasesAndHistory"), refresh, reset, validate, publish);
+  view.heading(t("releasesAndHistory"), refresh, ...(context.can("editor") ? [reset, validate, publish] : []));
   view.main.append(card(t("pendingChanges"), grid([t("resource"), t("name"), t("field"), t("currentValue"), t("draftValue")],
     changes(active.config, draft), t("noPendingChanges"))));
   const {revisions} = await api("/config/revisions");
@@ -306,7 +309,7 @@ async function release(view) {
           grid([t("resource"), t("name"), t("field"), t("currentValue"), t("historicalValue")], changes(active.config, selected.config), t("sameRevisionContent")),
         ]);
       } catch (error) { notify(error.message, true); }
-    }, "text-button"), button(t("restoreToDraft"), async () => {
+    }, "text-button"), context.can("owner") ? button(t("restoreToDraft"), async () => {
       try {
         const selected = await api("/config/revisions/" + revision.revision);
         if (!view.current()) return;
@@ -315,7 +318,7 @@ async function release(view) {
           : t("restoreCreatesRevision"))],
           () => context.commitDraft(structuredClone(selected.config)), {label: t("loadDraft")});
       } catch (error) { notify(error.message, true); }
-    }, "text-button")),
+    }, "text-button") : null),
   ]))));
 }
 

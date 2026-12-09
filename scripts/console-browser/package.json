@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "engines": {
+    "node": ">=22.12"
+  },
+  "devDependencies": {
+    "playwright": "1.64.1"
+  }
+}

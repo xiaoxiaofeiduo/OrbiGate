@@ -174,6 +174,12 @@ pub(crate) struct RoutingConfig {
     resilience: ResilienceConfig,
 }
 
+impl RoutingConfig {
+    pub(crate) fn same_upstreams(&self, other: &Self) -> bool {
+        self.upstream == other.upstream && self.upstreams == other.upstreams
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 struct ResilienceConfig {
@@ -505,7 +511,7 @@ impl Default for LoggingConfig {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct UpstreamConfig {
     name: Option<String>,
@@ -514,6 +520,10 @@ pub(crate) struct UpstreamConfig {
     model: Option<String>,
     #[serde(default)]
     models: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_aliases: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    priority: Option<u16>,
     protocols: Option<Vec<Protocol>>,
     timeout_secs: NonZeroU64,
     api_key_env: Option<String>,
@@ -598,7 +608,9 @@ impl UpstreamConfig {
             models,
             Duration::from_secs(timeout_secs),
             key.as_deref(),
-        )?;
+        )?
+        .with_model_aliases(self.model_aliases)?
+        .with_priority(self.priority.unwrap_or_default());
         tracing::info!(upstream = %name, models = ?upstream.models(), ?protocols, timeout_secs, api_key_configured = key.is_some(), "Upstream configuration loaded");
         Ok((
             UpstreamInstance {
@@ -939,6 +951,40 @@ mod tests {
             .upstreams
             .iter()
             .all(|upstream| upstream.api_key.is_none()));
+    }
+
+    #[test]
+    fn upstream_aliases_round_trip_and_require_a_public_model() {
+        let valid = format!(
+            "{NAMED_UPSTREAM}priority = 10\nmodel_aliases = {{ shared = 'provider-model' }}\n"
+        );
+        let mut config = Config::parse(&valid, None, None).unwrap();
+        let routing = serde_json::to_value(config.take_routing()).unwrap();
+        assert_eq!(routing["upstreams"][0]["priority"], 10);
+        assert_eq!(
+            routing["upstreams"][0]["model_aliases"]["shared"],
+            "provider-model"
+        );
+        let restored: RoutingConfig = serde_json::from_value(routing).unwrap();
+        let (instance, _) = restored
+            .upstreams
+            .into_iter()
+            .next()
+            .unwrap()
+            .build(None)
+            .unwrap();
+        assert_eq!(instance.upstream.models(), ["shared", "first-only"]);
+
+        for mapping in ["unknown = 'provider-model'", "shared = '  '"] {
+            let invalid = format!("{NAMED_UPSTREAM}model_aliases = {{ {mapping} }}\n");
+            let mut config = Config::parse(&invalid, None, None).unwrap();
+            assert!(config
+                .take_routes()
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("model alias"));
+        }
     }
 
     #[test]

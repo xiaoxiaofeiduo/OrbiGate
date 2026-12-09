@@ -29,7 +29,7 @@ pub use crate::archive::{ArchiveConfig, ArchivedExchange};
 use crate::{
     archive::{Archive, Capture, Leg},
     usage::Usage,
-    ModelPrice,
+    ModelPrice, PendingWrite, RecoverySpool,
 };
 
 #[derive(Clone)]
@@ -74,8 +74,10 @@ struct Metrics {
     archive: Option<Archive>,
     archive_enabled: bool,
     persistence: Option<PersistenceSinks>,
+    recovery: Option<Arc<RecoverySpool>>,
     persistence_outcomes: PersistenceMetrics,
     persistence_queue_depth: IntGaugeVec,
+    recovery_bytes: Option<IntGauge>,
 }
 
 impl Observer {
@@ -86,6 +88,14 @@ impl Observer {
     pub fn with_persistence(
         archive: Option<ArchiveConfig>,
         persistence: Option<PersistenceSinks>,
+    ) -> Result<Self, prometheus::Error> {
+        Self::with_recovery(archive, persistence, None)
+    }
+
+    pub fn with_recovery(
+        archive: Option<ArchiveConfig>,
+        persistence: Option<PersistenceSinks>,
+        recovery: Option<Arc<RecoverySpool>>,
     ) -> Result<Self, prometheus::Error> {
         let registry = Registry::new();
         let requests = registered(
@@ -190,9 +200,29 @@ impl Observer {
                 &["queue"],
             )?,
         )?;
+        let recovery_bytes = recovery
+            .as_ref()
+            .map(|_| {
+                registered(
+                    &registry,
+                    IntGauge::new(
+                        "orbigate_persistence_recovery_bytes",
+                        "Disk bytes used by pending and quarantined persistence records",
+                    )?,
+                )
+            })
+            .transpose()?;
         if persistence.is_some() {
             for queue in ["log", "exchange"] {
-                for outcome in ["written", "write_failed", "queue_full", "queue_closed"] {
+                for outcome in [
+                    "written",
+                    "write_failed",
+                    "queue_full",
+                    "queue_closed",
+                    "deferred",
+                    "replayed",
+                    "recovery_failed",
+                ] {
                     persistence_outcomes.0.with_label_values(&[queue, outcome]);
                 }
             }
@@ -202,7 +232,12 @@ impl Observer {
             .as_ref()
             .map(|sinks| (sinks.exchanges.clone(), persistence_outcomes.clone()));
         let archive = archive.and_then(|config| {
-            match Archive::open(config, archive_outcomes.clone(), exchange_sink) {
+            match Archive::open(
+                config,
+                archive_outcomes.clone(),
+                exchange_sink,
+                recovery.clone(),
+            ) {
                 Ok(archive) => Some(archive),
                 Err(error) => {
                     tracing::warn!(%error, "HTTP archive unavailable");
@@ -225,8 +260,10 @@ impl Observer {
             archive,
             archive_enabled,
             persistence,
+            recovery,
             persistence_outcomes,
             persistence_queue_depth,
+            recovery_bytes,
         })))
     }
 
@@ -276,6 +313,9 @@ async fn metrics(State(observer): State<Observer>) -> Response {
             .with_label_values(&["exchange"])
             .set((sinks.exchanges.max_capacity() - sinks.exchanges.capacity()) as i64);
     }
+    if let (Some(spool), Some(bytes)) = (&observer.0.recovery, &observer.0.recovery_bytes) {
+        bytes.set(spool.bytes_used() as i64);
+    }
     let encoder = TextEncoder::new();
     match encoder.encode_to_string(&observer.0.registry.gather()) {
         Ok(body) => ([(CONTENT_TYPE, encoder.format_type())], body).into_response(),
@@ -320,6 +360,7 @@ struct Record {
 #[derive(Serialize)]
 struct Attempt {
     upstream: Option<String>,
+    upstream_model: String,
     status: Option<u16>,
     header_seconds: Option<f64>,
     outcome: Option<&'static str>,
@@ -492,7 +533,7 @@ impl Exchange {
         self.data.lock().unwrap().stream = Some(stream);
     }
 
-    pub(crate) fn begin_upstream(&self) -> usize {
+    pub(crate) fn begin_upstream(&self, upstream_model: &str) -> usize {
         let mut data = self.data.lock().unwrap();
         data.upstream_started = Some(Instant::now());
         data.upstream_status = None;
@@ -500,6 +541,7 @@ impl Exchange {
         let upstream = data.upstream.clone();
         data.attempts.push(Attempt {
             upstream,
+            upstream_model: upstream_model.to_owned(),
             status: None,
             header_seconds: None,
             outcome: None,
@@ -734,8 +776,20 @@ impl Exchange {
                 "archive_state": archive_state,
             });
             if let Err(error) = sinks.logs.try_send(record) {
-                metrics.persistence_outcomes.dropped("log", error);
-                tracing::warn!(request_id = %self.id, "Database request log queue unavailable");
+                if let Some(spool) = &metrics.recovery {
+                    match spool.enqueue(&PendingWrite::Log(error.into_inner())) {
+                        Ok(()) => metrics.persistence_outcomes.record("log", "deferred"),
+                        Err(error) => {
+                            metrics
+                                .persistence_outcomes
+                                .record("log", "recovery_failed");
+                            tracing::error!(request_id = %self.id, %error, "Could not stage request log for recovery");
+                        }
+                    }
+                } else {
+                    metrics.persistence_outcomes.dropped("log", error);
+                    tracing::warn!(request_id = %self.id, "Database request log queue unavailable");
+                }
             }
         }
 

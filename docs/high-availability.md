@@ -44,27 +44,32 @@ lb 'show stat' | awk -F, '$1 == "gateway" && $2 == "a" {print "status=" $18}'
 
 ## 突发故障与 SSE
 
-HAProxy 通过周期探测摘除失效节点。新请求随后进入存活节点。已从故障节点收到首帧的 SSE 会中断，响应中缺少协议结束事件。HAProxy 禁用了自动重试，因此这些流不会被发送给另一个节点重新执行。故障探测窗口内的新请求仍可能失败。共用的 PostgreSQL 与 HAProxy 是本部署的独立组件，以下演练覆盖网关节点故障。
+HAProxy 通过周期探测摘除失效节点。新请求随后进入存活节点。已从故障节点收到首帧的 SSE 会中断，响应中缺少协议结束事件。HAProxy 禁用了自动重试，因此这些流不会被发送给另一个节点重新执行。故障探测窗口内的新请求仍可能失败。
+
+PostgreSQL 暂停时，已开始的 SSE 可以继续，匹配强制配额的新请求返回 503。已写入节点持久化卷的待补写记录会在数据库恢复后自动入库。单实例 HAProxy 停止时，两个网关仍可保持就绪，入口在 HAProxy 恢复后重新接收请求。
 
 ## 复现验收
 
-使用 Python 3.9 或更新版本及 Docker Compose。用第 12 步提交构建基线镜像，再从当前工作区构建候选镜像。脚本创建独立项目和固定响应上游，结束时清理该项目的容器和数据卷。
+使用 Python 3.9 或更新版本及 Docker Compose。用第 13 步提交构建应用迁移 4 前的基线镜像，再从当前工作区构建候选镜像。脚本使用独立项目和固定响应上游，结束时只清理演练项目的容器和数据卷。
 
 ```bash
 baseline_dir="$(mktemp -d)"
-git archive 939a98b | tar -x -C "$baseline_dir"
-docker build -t orbigate:stage12-ha-baseline "$baseline_dir"
+git archive 70e184b | tar -x -C "$baseline_dir"
+docker build -t orbigate:pre-console-ha "$baseline_dir"
 rm -r -- "$baseline_dir"
-docker build -t orbigate:stage13-ha-candidate .
+docker build -t orbigate:console-ha-candidate .
 
 python3 scripts/verify_ha.py \
-  --baseline orbigate:stage12-ha-baseline \
-  --candidate orbigate:stage13-ha-candidate
+  --baseline orbigate:pre-console-ha \
+  --candidate orbigate:console-ha-candidate \
+  --restore-database-on-rollback
 ```
 
-脚本依次替换两个旧节点、更新共用配置、向在途请求所在的网关发送 SIGTERM 和 SIGKILL，并检查 Chat Completions、Responses 与 Anthropic Messages 各自的 SSE 结束事件。
+脚本在升级前保存一条含分类 Token 和费用的真实网关请求。逐个替换节点后，验证其日志及四段归档仍可读取，再测试配置同步、SIGTERM 和 SIGKILL 下三种协议的在途 SSE。
 
-2026-12-09 本地验收使用 Docker Desktop arm64、PostgreSQL 16 和 HAProxy 3.2。固定上游在首帧之后约 7 秒发送结束事件。
+启用 `--restore-database-on-rollback` 时，脚本先备份旧库，回切时恢复到独立数据库，排空并停止两台候选网关后再用旧镜像启动。`r1` 的配置、Token 用量、费用和四段报文应与备份一致。数据库兼容时可以省略该参数，让脚本按节点滚动回切并继续使用原库。
+
+第 12 步到第 13 步的本地验收使用 Docker Desktop arm64、PostgreSQL 16 和 HAProxy 3.2。固定上游在首帧之后约 7 秒发送结束事件。
 
 | 场景 | 实测结果 |
 | --- | --- |
@@ -72,3 +77,39 @@ python3 scripts/verify_ha.py \
 | 滚动替换两个旧节点 | 排空后替换，每台 3 条已开始 SSE 均完整结束并归档。替换期间对存活节点的探测共 51 次，全部成功。 |
 | SIGTERM | 发送信号前已收到首帧的 3 条 SSE 均收到结束事件，节点正常退出。 |
 | SIGKILL | 故障节点上的 3 条 SSE 均缺少结束事件，测试客户端报告 `IncompleteRead`。上游计数逐条确认为 1 次。B 上的已有流完整结束，3 种新 SSE 在故障后约 4.29 秒内均收到首帧，随后全部完整结束。 |
+
+## 管理台版本回切验收
+
+候选镜像为包含管理台多语言的 `a32e44a`。两次演练均验证了配置同步、三种协议的在途 SSE、请求日志、四段报文的 SHA-256 摘要及分类 Token 和费用。
+
+| 路径 | 本地验收结果 |
+| --- | --- |
+| 从 `70e184b` 升级，恢复旧库后回切 | 升级期间存活节点的 31 次探测均成功。回切前 3 条在途 SSE 完整结束，两台旧镜像在恢复库上加载 r1，原候选库仍保留 r2。 |
+| 从 `bc4ea15` 升级并使用原库回切 | 逐节点升级和回切期间共 58 次探测均成功。每次镜像替换前，3 条在途 SSE 均完整结束并归档。回切后两台节点继续使用 r2。 |
+
+两次演练都确认 SIGTERM 后在途 SSE 正常完成，SIGKILL 中断故障节点的在途流，存活节点承接新流，每个请求只向固定上游发出一次调用。
+
+### 迁移 5 升级与回切
+
+以 `a32e44a` 为基线，将包含迁移 5 的候选镜像逐节点升级，并使用 `--restore-database-on-rollback` 回切。每台节点排空时，3 条在途 SSE 正常结束并入库。升级期间存活节点的 30 次探测全部成功。B 在 1.78 秒后应用 r2。
+
+SIGTERM 演练中的 3 条流全部完成。SIGKILL 中断故障节点的 3 条在途流，存活节点的已有 SSE 继续完成，三种协议的新流均在 4.06 秒内收到首帧。固定上游确认每个请求只收到一次。两台节点最终在独立恢复库上启动旧镜像，验证升级前的请求日志、四段正文摘要、分类 Token 和费用。
+
+## 配额和依赖故障演练
+
+```bash
+docker build -t orbigate:operations .
+python3 -B scripts/verify_operations.py --image orbigate:operations --requests 7200 --concurrency 32
+```
+
+脚本启动独立 Compose 项目，用固定上游混跑三种协议的 JSON 和 SSE，同时启用 PostgreSQL、四段 HTTP 归档、模型计价和强制配额。检查每条请求的输入、缓存命中、输出和四段归档，报告吞吐量、完整响应 P95 和首个 SSE 事件 P95。故障段会停止 PostgreSQL，验证仍在进行的 SSE、强制配额请求和落盘，再强制重启两台网关验证补写。最后停止并重启 HAProxy，分别检查网关就绪和入口恢复。
+
+在 11 Token 的阈值下，两个节点曾同时放行 4 条各消耗 11 Token 的请求。44 Token 入账后，两台节点均对后续请求返回 429。按模型单独生效的规则允许其他模型继续。两模型累计花费达到 65 µCNY 时，共享费用规则同时拦截两个模型。规则依据已入账用量判断是否拦截。
+
+本地 Docker Desktop arm64 使用 PostgreSQL 16 和 HAProxy 3.2。32 并发下发送 7,200 条请求，两台节点各处理 3,600 条。14.95 秒完成，吞吐量为 481.45 请求/秒。全部请求成功并核对入库，最后一批归档和账目在流量结束约 1 秒后查验通过。以下结果包含本地上游的固定延迟。
+
+| 协议 | JSON 完整响应 P95 | SSE 完整响应 P95 | SSE 首事件 P95 |
+| --- | ---: | ---: | ---: |
+| Chat Completions | 72.12 ms | 71.79 ms | 71.76 ms |
+| Responses | 72.03 ms | 72.03 ms | 71.99 ms |
+| Messages | 71.94 ms | 72.86 ms | 72.83 ms |

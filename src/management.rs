@@ -1,24 +1,25 @@
 use std::{
     error::Error,
     io,
+    path::Path as FsPath,
     sync::{Arc, RwLock},
     time::{Duration, Instant},
 };
 
 use axum::{
     body::Body,
-    extract::{Path, Query, Request, State},
+    extract::{MatchedPath, Path, Query, Request, State},
     http::{
         header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
-        HeaderValue, StatusCode,
+        HeaderValue, Method, StatusCode,
     },
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use orbigate::{app, routed_app, ArchiveConfig, Observer};
+use orbigate::{app, routed_app, ArchiveConfig, Observer, RecoverySpool};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -38,6 +39,7 @@ use crate::{
     },
     credentials::{self, Kind, Vault},
     node_settings::{NodeControl, SavedSettings},
+    operator_store::{Operator, Role},
     store::{LogPage, LogQuery, Revision, Store},
     tenant_store::UsageQuery,
 };
@@ -86,6 +88,9 @@ struct Active {
     blocked_revision: Option<i64>,
 }
 
+#[derive(Clone)]
+struct AuditSubject(String);
+
 pub(crate) async fn start(
     config: ManagementConfig,
     bootstrap: RoutingConfig,
@@ -113,7 +118,18 @@ pub(crate) async fn start(
             config.database_url_env
         )
     })?;
-    let observer = store.observer(archive)?;
+    let recovery = control
+        .as_ref()
+        .and_then(|control| control.path.as_deref())
+        .and_then(FsPath::parent)
+        .or_else(|| archive.as_ref().map(|archive| archive.directory.as_path()))
+        .map(|directory| RecoverySpool::open(directory.join("orbigate-pending"), 128 * 1024 * 1024))
+        .transpose()
+        .map_err(|error| {
+            format!("cannot initialize the local persistence recovery spool: {error}")
+        })?
+        .map(Arc::new);
+    let observer = store.observer(archive, recovery)?;
 
     let active = if let Some(revision) = store.latest().await? {
         let gateway = build(
@@ -307,6 +323,13 @@ fn admin_router(state: Arc<Management>) -> Router {
         .route("/v1/admin/logs/{request_id}", get(log))
         .route("/v1/admin/logs/{request_id}/exchange", get(exchange))
         .route("/v1/admin/logs/{request_id}/bodies/{leg}", get(body))
+        .route("/v1/admin/identity", get(identity))
+        .route("/v1/admin/operators", get(operators).post(create_operator))
+        .route(
+            "/v1/admin/operators/{id}",
+            axum::routing::delete(revoke_operator),
+        )
+        .route("/v1/admin/audit", get(audit))
         .route_layer(middleware::from_fn_with_state(state.clone(), authorize))
         .with_state(state)
 }
@@ -394,20 +417,45 @@ async fn readiness(State(state): State<Arc<Management>>) -> Response {
 }
 
 async fn authorize(State(state): State<Arc<Management>>, request: Request, next: Next) -> Response {
-    let valid = request
+    let mut response = authorize_request(&state, request, next)
+        .await
+        .unwrap_or_else(IntoResponse::into_response);
+    response
+        .headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+async fn authorize_request(
+    state: &Management,
+    mut request: Request,
+    next: Next,
+) -> AdminResult<Response> {
+    let key = request
         .headers()
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.split_once(' '))
         .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
-        .is_some_and(|(_, key)| {
+        .map(|(_, key)| key);
+    let actor = match key {
+        Some(key) => {
             let digest: [u8; 32] = Sha256::digest(key.as_bytes()).into();
-            bool::from(digest.ct_eq(&state.admin_digest))
-        });
-    let mut response = if valid {
-        next.run(request).await
-    } else {
-        (
+            if bool::from(digest.ct_eq(&state.admin_digest)) {
+                Some(Operator {
+                    name: "management".into(),
+                    role: Role::Owner,
+                })
+            } else if key.starts_with("operator-og-") {
+                state.store.operator(&digest).await?
+            } else {
+                None
+            }
+        }
+        None => None,
+    };
+    let Some(actor) = actor else {
+        return Ok((
             [(WWW_AUTHENTICATE, "Bearer")],
             error(
                 StatusCode::UNAUTHORIZED,
@@ -415,12 +463,77 @@ async fn authorize(State(state): State<Arc<Management>>, request: Request, next:
                 "A valid management key is required",
             ),
         )
-            .into_response()
+            .into_response());
     };
-    response
-        .headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    response
+    let route = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map(MatchedPath::as_str)
+        .unwrap_or_default();
+    let read = matches!(*request.method(), Method::GET | Method::HEAD);
+    let (scope, action) = match (route, read) {
+        ("/v1/admin/operators", true) | ("/v1/admin/audit", true) => (Role::Owner, None),
+        ("/v1/admin/operators", false) => (Role::Owner, Some("operator.create")),
+        ("/v1/admin/operators/{id}", false) => (Role::Owner, Some("operator.revoke")),
+        ("/v1/admin/config", false) => (Role::Editor, Some("config.publish")),
+        ("/v1/admin/config/validate", false) => (Role::Editor, None),
+        ("/v1/admin/credentials", false) => (Role::Credentials, Some("credential.create")),
+        ("/v1/admin/credentials/{id}", false) => (Role::Credentials, Some("credential.revoke")),
+        ("/v1/admin/logs/{request_id}/exchange", _) => (Role::Archive, Some("archive.manifest")),
+        ("/v1/admin/logs/{request_id}/bodies/{leg}", _) => (Role::Archive, Some("archive.body")),
+        ("/v1/admin/system", false) => (Role::Owner, Some("node.stage")),
+        ("/v1/admin/system/pending", false) => (Role::Owner, Some("node.discard")),
+        ("/v1/admin/upstreams/probe", false) => (Role::Owner, Some("upstream.probe")),
+        (_, true) => (Role::Viewer, None),
+        _ => (Role::Owner, None),
+    };
+    if actor.role != Role::Owner && scope != Role::Viewer && actor.role != scope {
+        return Err(AdminError::Forbidden);
+    }
+    let audit = if let Some(action) = action {
+        let subject = request
+            .uri()
+            .path()
+            .split('/')
+            .nth(4)
+            .and_then(|id| request_id(id).ok());
+        let node_action = matches!(action, "node.stage" | "node.discard");
+        let subject = if node_action {
+            Some(state.node_id.as_str())
+        } else {
+            subject.as_deref()
+        };
+        Some(
+            state
+                .store
+                .begin_audit(&actor.name, action, subject)
+                .await?,
+        )
+    } else {
+        None
+    };
+    request.extensions_mut().insert(actor);
+    let response = next.run(request).await;
+    if let Some(id) = audit {
+        let store = state.store.clone();
+        let status = response.status().as_u16();
+        let subject = response
+            .extensions()
+            .get::<AuditSubject>()
+            .map(|subject| subject.0.clone());
+        let finish = async move {
+            if let Err(error) = store.finish_audit(&id, status, subject.as_deref()).await {
+                tracing::error!(audit_id = id, %error, "Could not record management operation status");
+            }
+        };
+        if action == Some("archive.body") {
+            // A download retains its PostgreSQL connection until the stream is consumed.
+            tokio::spawn(finish);
+        } else {
+            finish.await;
+        }
+    }
+    Ok(response)
 }
 
 type AdminResult<T> = Result<T, AdminError>;
@@ -429,6 +542,8 @@ enum AdminError {
     BadRequest(String),
     Conflict(i64),
     NotFound,
+    Forbidden,
+    DuplicateOperator,
     Database,
 }
 
@@ -456,6 +571,8 @@ impl IntoResponse for AdminError {
                 "error": { "code": "revision_conflict", "message": "The configuration revision changed", "current_revision": current }
             }))).into_response(),
             Self::NotFound => error(StatusCode::NOT_FOUND, "not_found", "The requested record does not exist"),
+            Self::Forbidden => error(StatusCode::FORBIDDEN, "forbidden", "Your management role does not allow this operation"),
+            Self::DuplicateOperator => error(StatusCode::CONFLICT, "duplicate_operator", "An operator with this name already exists"),
             Self::Database => error(StatusCode::SERVICE_UNAVAILABLE, "database_unavailable", "The configuration or log store is unavailable"),
         }
     }
@@ -480,9 +597,19 @@ struct Update {
     config: RoutingConfig,
 }
 
-async fn validate_update(state: &Management, update: &Update, current: i64) -> AdminResult<Router> {
-    if update.expected_revision != current {
-        return Err(AdminError::Conflict(current));
+async fn validate_update(
+    state: &Management,
+    update: &Update,
+    actor: &Operator,
+) -> AdminResult<Router> {
+    {
+        let active = state.active.read().unwrap();
+        if update.expected_revision != active.revision.metadata.revision {
+            return Err(AdminError::Conflict(active.revision.metadata.revision));
+        }
+        if actor.role != Role::Owner && !update.config.same_upstreams(&active.revision.config) {
+            return Err(AdminError::Forbidden);
+        }
     }
     build(
         &update.config,
@@ -497,25 +624,28 @@ async fn validate_update(state: &Management, update: &Update, current: i64) -> A
 
 async fn validate(
     State(state): State<Arc<Management>>,
+    Extension(actor): Extension<Operator>,
     Json(update): Json<Update>,
 ) -> AdminResult<Json<Value>> {
-    let current = state.active.read().unwrap().revision.metadata.revision;
-    drop(validate_update(&state, &update, current).await?);
-    Ok(Json(json!({"valid": true, "revision": current})))
+    drop(validate_update(&state, &update, &actor).await?);
+    Ok(Json(
+        json!({"valid": true, "revision": update.expected_revision}),
+    ))
 }
 
 async fn replace(
     State(state): State<Arc<Management>>,
+    Extension(actor): Extension<Operator>,
     Json(update): Json<Update>,
-) -> AdminResult<Json<Revision>> {
+) -> AdminResult<(Extension<AuditSubject>, Json<Revision>)> {
     // Complete the database commit and in-memory swap even if the caller disconnects.
     tokio::spawn(async move {
         let _update = state.updates.lock().await;
         let current = state.active.read().unwrap().revision.metadata.revision;
-        let router = validate_update(&state, &update, current).await?;
+        let router = validate_update(&state, &update, &actor).await?;
         let Some(revision) = state
             .store
-            .replace(current, "management", &update.config)
+            .replace(current, &actor.name, &update.config)
             .await?
         else {
             let latest = state.store.latest().await?.ok_or(AdminError::Database)?;
@@ -528,7 +658,7 @@ async fn replace(
         if let Err(error) = heartbeat(&state).await {
             tracing::warn!(%error, "Could not update node heartbeat after publication");
         }
-        Ok(Json(revision))
+        Ok((Extension(AuditSubject(format!("r{}", revision.metadata.revision))), Json(revision)))
     })
     .await
     .map_err(|error| {
@@ -723,6 +853,74 @@ async fn credential_list(State(state): State<Arc<Management>>) -> AdminResult<Js
     ))
 }
 
+async fn identity(Extension(actor): Extension<Operator>) -> Json<Operator> {
+    Json(actor)
+}
+
+async fn operators(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    Ok(Json(json!({"operators": state.store.operators().await?})))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewOperator {
+    name: String,
+    role: Role,
+}
+
+async fn create_operator(
+    State(state): State<Arc<Management>>,
+    Json(input): Json<NewOperator>,
+) -> AdminResult<(StatusCode, Extension<AuditSubject>, Json<Value>)> {
+    let name = input.name.trim();
+    if name.is_empty()
+        || name.chars().count() > 100
+        || name.chars().any(char::is_control)
+        || matches!(
+            name.to_ascii_lowercase().as_str(),
+            "management" | "bootstrap"
+        )
+        || input.role == Role::Owner
+    {
+        return Err(AdminError::BadRequest(
+            "use a non-reserved operator name of 1–100 visible characters and a delegated role"
+                .into(),
+        ));
+    }
+    let id = Uuid::new_v4().to_string();
+    let key = format!(
+        "operator-{}",
+        Vault::client_key().map_err(|_| AdminError::Database)?
+    );
+    let digest = Sha256::digest(key.as_bytes());
+    if !state
+        .store
+        .add_operator(&id, name, input.role, &digest)
+        .await?
+    {
+        return Err(AdminError::DuplicateOperator);
+    }
+    Ok((
+        StatusCode::CREATED,
+        Extension(AuditSubject(id.clone())),
+        Json(json!({"id": id, "name": name, "role": input.role, "key": key})),
+    ))
+}
+
+async fn revoke_operator(
+    State(state): State<Arc<Management>>,
+    Path(id): Path<String>,
+) -> AdminResult<StatusCode> {
+    if !state.store.revoke_operator(&request_id(&id)?).await? {
+        return Err(AdminError::NotFound);
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn audit(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    Ok(Json(json!({"events": state.store.audit().await?})))
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NewCredential {
@@ -734,7 +932,7 @@ struct NewCredential {
 async fn create_credential(
     State(state): State<Arc<Management>>,
     Json(input): Json<NewCredential>,
-) -> AdminResult<(StatusCode, Json<Value>)> {
+) -> AdminResult<(StatusCode, Extension<AuditSubject>, Json<Value>)> {
     let vault = state.vault.as_ref().ok_or_else(|| {
         AdminError::BadRequest("managed credentials are disabled on this node".into())
     })?;
@@ -775,7 +973,11 @@ async fn create_credential(
     if generated {
         result["secret"] = json!(secret);
     }
-    Ok((StatusCode::CREATED, Json(result)))
+    Ok((
+        StatusCode::CREATED,
+        Extension(AuditSubject(id)),
+        Json(result),
+    ))
 }
 
 async fn retire_credential(
@@ -1024,6 +1226,83 @@ mod tests {
             let current = store.latest().await.unwrap().unwrap();
             assert_eq!(current.metadata.revision, 3);
             assert_eq!(serde_json::to_value(current.config).unwrap(), history["config"]);
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_admin_roles_scope_access_and_audit_named_operations() {
+        crate::store::tests::with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let config = RoutingConfig::default();
+            let active = store.replace(0, "bootstrap", &config).await.unwrap().unwrap();
+            let owner = "console-test-admin";
+            let router = admin_router(Arc::new(Management {
+                store: store.clone(),
+                active: RwLock::new(Active { revision: active, router: app(), blocked_revision: None }),
+                updates: Mutex::new(()),
+                credentials: ManagementConfig::default().credential_scope(&config, owner).unwrap(),
+                admin_digest: Sha256::digest(owner.as_bytes()).into(),
+                observer: Observer::new(None).unwrap(),
+                vault: None,
+                node_id: "test".into(),
+                control: None,
+            }));
+            let send = |key: &str, method, path: &str, body: Value| {
+                let router = router.clone();
+                let request = Request::builder()
+                    .method(method).uri(path).header(AUTHORIZATION, format!("Bearer {key}"))
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string())).unwrap();
+                async move { router.oneshot(request).await.unwrap() }
+            };
+            let mut operators = std::collections::HashMap::new();
+            for role in ["viewer", "editor", "archive", "credentials"] {
+                let response = send(owner, Method::POST, "/v1/admin/operators", json!({"name": role, "role": role})).await;
+                assert_eq!(response.status(), StatusCode::CREATED);
+                let bytes = axum::body::to_bytes(response.into_body(), 8192).await.unwrap();
+                let entry: Value = serde_json::from_slice(&bytes).unwrap();
+                let key = entry["key"].as_str().unwrap().to_owned();
+                assert_eq!(send(&key, Method::GET, "/v1/admin/identity", Value::Null).await.status(), StatusCode::OK);
+                assert_eq!(send(&key, Method::GET, "/v1/admin/audit", Value::Null).await.status(), StatusCode::FORBIDDEN);
+                operators.insert(role, (key, entry["id"].as_str().unwrap().to_owned()));
+            }
+            let change = json!({"expected_revision": 1, "config": {"resilience": {"max_attempts": 2}}});
+            let config_path = "/v1/admin/config";
+            assert_eq!(send(&operators["viewer"].0, Method::PUT, config_path, change.clone()).await.status(), StatusCode::FORBIDDEN);
+            let upstream_change = json!({"expected_revision": 1, "config": {
+                "upstream": {"base_url": "https://example.invalid/v1", "model": "test", "timeout_secs": 5}
+            }});
+            assert_eq!(send(&operators["editor"].0, Method::PUT, config_path, upstream_change).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&operators["editor"].0, Method::PUT, config_path, change).await.status(), StatusCode::OK);
+
+            let request_id = Uuid::new_v4().to_string();
+            let body_path = format!("/v1/admin/logs/{request_id}/bodies/client_response");
+            assert_eq!(send(&operators["viewer"].0, Method::HEAD, &body_path, Value::Null).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&operators["archive"].0, Method::GET, &body_path, Value::Null).await.status(), StatusCode::NOT_FOUND);
+            let credential = json!({"name": "test", "kind": "client"});
+            assert_eq!(send(&operators["archive"].0, Method::POST, "/v1/admin/credentials", credential.clone()).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&operators["credentials"].0, Method::POST, "/v1/admin/credentials", credential).await.status(), StatusCode::BAD_REQUEST);
+
+            let (key, id) = &operators["viewer"];
+            assert_eq!(send(owner, Method::DELETE, &format!("/v1/admin/operators/{id}"), Value::Null).await.status(), StatusCode::NO_CONTENT);
+            assert_eq!(send(key, Method::GET, config_path, Value::Null).await.status(), StatusCode::UNAUTHORIZED);
+
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    let audit = store.audit().await.unwrap();
+                    assert!(audit.iter().any(|event| event["actor"] == "editor" && event["action"] == "config.publish"
+                        && event["subject"] == "r2" && event["status"] == 200));
+                    assert!(audit.iter().any(|event| event["actor"] == "credentials" && event["action"] == "credential.create"
+                        && event["status"] == 400));
+                    assert!(audit.iter().any(|event| event["action"] == "operator.revoke" && event["subject"] == id.as_str()));
+                    if audit.iter().any(|event| event["actor"] == "archive" && event["action"] == "archive.body"
+                        && event["subject"] == request_id && event["status"] == 404) {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap();
         }).await;
     }
 }

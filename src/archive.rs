@@ -14,11 +14,12 @@ use std::{
 
 use axum::body::Bytes;
 use prometheus::IntCounterVec;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{mpsc::Sender, OwnedSemaphorePermit, Semaphore};
 use uuid::Uuid;
 
-use crate::observe::PersistenceMetrics;
+use crate::{observe::PersistenceMetrics, PendingWrite, RecoverySpool};
 
 pub struct ArchiveConfig {
     pub directory: PathBuf,
@@ -26,6 +27,7 @@ pub struct ArchiveConfig {
     pub max_bytes: u64,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub struct ArchivedExchange {
     pub request_id: String,
     pub directory: PathBuf,
@@ -83,13 +85,14 @@ impl Archive {
         mut config: ArchiveConfig,
         outcomes: IntCounterVec,
         exchange_sink: Option<(Sender<ArchivedExchange>, PersistenceMetrics)>,
+        recovery: Option<Arc<RecoverySpool>>,
     ) -> io::Result<Self> {
         config.directory.push("orbigate-http");
         private_dir(&config.directory)?;
         let (queue, rx) = mpsc::channel();
         thread::Builder::new()
             .name("orbigate-archive".into())
-            .spawn(move || run(rx, config, outcomes, exchange_sink))?;
+            .spawn(move || run(rx, config, outcomes, exchange_sink, recovery))?;
         Ok(Self {
             queue,
             bytes: Arc::new(Semaphore::new(64 * 1024 * 1024)),
@@ -146,14 +149,15 @@ fn run(
     config: ArchiveConfig,
     outcomes: IntCounterVec,
     exchange_sink: Option<(Sender<ArchivedExchange>, PersistenceMetrics)>,
+    recovery: Option<Arc<RecoverySpool>>,
 ) {
     let mut open = HashMap::<Uuid, HashMap<Leg, File>>::new();
-    let mut used = scan(&config, &open);
+    let mut used = scan(&config, &open, recovery.as_deref());
     let mut cleaned = Instant::now();
     loop {
         let work = rx.recv_timeout(Duration::from_secs(60));
         if cleaned.elapsed() >= Duration::from_secs(60) {
-            used = scan(&config, &open);
+            used = scan(&config, &open, recovery.as_deref());
             cleaned = Instant::now();
         }
         match work {
@@ -201,12 +205,27 @@ fn run(
                     fs::rename(tmp, dir.join("exchange.json"))
                 })();
                 if let Some((sink, metrics)) = exchange_sink.as_ref().filter(|_| result.is_ok()) {
-                    if let Err(error) = sink.try_send(ArchivedExchange {
+                    let exchange = ArchivedExchange {
                         request_id: capture.id.to_string(),
                         directory: dir,
-                    }) {
-                        metrics.dropped("exchange", error);
-                        tracing::warn!(request_id = %capture.id, "Database archive queue unavailable; the local archive was retained");
+                    };
+                    let pending = recovery.as_ref().is_some_and(|spool| {
+                        match spool.enqueue(&PendingWrite::Exchange(exchange.clone())) {
+                            Ok(()) => true,
+                            Err(error) => {
+                                metrics.record("exchange", "recovery_failed");
+                                tracing::error!(request_id = %capture.id, %error, "Could not stage archive for recovery");
+                                false
+                            }
+                        }
+                    });
+                    if let Err(error) = sink.try_send(exchange) {
+                        if pending {
+                            metrics.record("exchange", "deferred");
+                        } else {
+                            metrics.dropped("exchange", error);
+                            tracing::warn!(request_id = %capture.id, "Database archive queue unavailable; the local archive was retained");
+                        }
                     }
                 }
                 let state = if result.is_err() { "failed" } else { state };
@@ -230,7 +249,11 @@ fn reserve(used: &mut u64, limit: u64, bytes: usize) -> io::Result<()> {
     Ok(())
 }
 
-fn scan(config: &ArchiveConfig, open: &HashMap<Uuid, HashMap<Leg, File>>) -> u64 {
+fn scan(
+    config: &ArchiveConfig,
+    open: &HashMap<Uuid, HashMap<Leg, File>>,
+    recovery: Option<&RecoverySpool>,
+) -> u64 {
     let Ok(entries) = fs::read_dir(&config.directory) else {
         return config.max_bytes;
     };
@@ -248,7 +271,11 @@ fn scan(config: &ArchiveConfig, open: &HashMap<Uuid, HashMap<Leg, File>>) -> u64
             .ok()
             .and_then(|modified| modified.elapsed().ok())
             .is_some_and(|age| age >= config.retention);
-        if expired && !open.contains_key(&id) && fs::remove_dir_all(entry.path()).is_ok() {
+        if expired
+            && !open.contains_key(&id)
+            && !recovery.is_some_and(|spool| spool.contains_exchange(id))
+            && fs::remove_dir_all(entry.path()).is_ok()
+        {
             continue;
         }
         if let Ok(files) = fs::read_dir(entry.path()) {

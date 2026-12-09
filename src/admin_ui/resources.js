@@ -13,6 +13,8 @@ const words = (items, value) => t(items.find(([id]) => id === value)?.[1] ?? val
 const sources = (config) => config.upstream ? [config.upstream] : config.upstreams || [];
 const sourceName = (source) => source.name || t("defaultInstance");
 const sourceModels = (source) => source.model ? [source.model] : source.models || [];
+const providerModel = (source, model) => Object.hasOwn(source.model_aliases || {}, model) ? source.model_aliases[model] : model;
+const modelNames = (value) => value.split(/[,，\n]/).map((name) => name.trim()).filter(Boolean);
 const models = (config) => [...new Set(sources(config).flatMap(sourceModels))].sort();
 const list = (items) => items?.length ? formatList(items) : t("all");
 const digits = (name, label, value, required = false, help) =>
@@ -114,22 +116,46 @@ export function resourcePages(ctx) {
     });
     const result = el("p", "", "muted");
     result.setAttribute("role", "status");
+    const modelField = field("models", t("publicModelIds"), {value: sourceModels(item).join(", "), required: true,
+      placeholder: "deepseek-flash", help: t("publicModelIdsHelp")});
+    const mappings = box("stack");
+    const modelValues = new Map(Object.entries(item.model_aliases || {}));
+    const syncMappings = () => {
+      for (const control of mappings.querySelectorAll("input")) {
+        modelValues.set(control.dataset.model, control.value);
+      }
+      const names = new Set(modelNames(modelField.querySelector("input").value));
+      mappings.replaceChildren(...Array.from(names, (model) => {
+        const mapping = field("provider_model", t("providerModelFor", {model}), {
+          value: modelValues.get(model), placeholder: model,
+        });
+        mapping.querySelector("input").dataset.model = model;
+        return mapping;
+      }));
+    };
     function collect(form) {
       const input = read(form);
-      const list = input.get("models").split(/[,，\n]/).map((v) => v.trim()).filter(Boolean);
+      const list = modelNames(input.get("models"));
       if (!list.length) problem(t("modelRequired"), "models");
       if (new Set(list).size !== list.length) problem(t("duplicateModel"), "models");
       const supported = input.all("protocol");
       if (!supported.length) problem(t("protocolRequired"));
       const credential = input.get("credential");
       const name = validName(input.get("name"), t("instanceName"));
+      const priority = integer(input.get("priority"));
+      if (priority !== null && priority > 65535) problem(t("priorityOutOfRange"), "priority");
       const legacy = position === 0 && ctx.draft.upstream;
       const singleModel = item.model === list[0] && list.length === 1;
+      const targets = input.all("provider_model").map((value) => value.trim());
+      const aliases = Object.fromEntries(list.map((model, index) => [model, targets[index]])
+        .filter(([model, target]) => target && target !== model));
       return {
         name: legacy && item.name == null && name === "default" ? null : name,
         base_url: input.get("base_url").trim(),
         anthropic_base_url: input.get("anthropic").trim() || null,
         model: singleModel ? list[0] : null, models: singleModel ? [] : list,
+        model_aliases: Object.keys(aliases).length ? aliases : undefined,
+        priority: priority ?? undefined,
         protocols: item.protocols == null && supported.length === protocols.length ? null : supported,
         timeout_secs: integer(input.get("timeout")),
         ...reference(credential),
@@ -142,8 +168,8 @@ export function resourcePages(ctx) {
       protocolChoices, msgs,
       field("credential", t("credential"), {value: ref(item) || implicit, choices: options, help: t("credentialManagementHelp")}),
       digits("timeout", t("requestTimeoutSeconds"), item.timeout_secs || 30, true),
-      field("models", t("boundModels"), {value: sourceModels(item).join(", "), required: true,
-        placeholder: "deepseek-flash", help: t("modelProbeHelp")}),
+      digits("priority", t("upstreamPriority"), item.priority, false, t("upstreamPriorityHelp")),
+      modelField, mappings,
       result,
     ], async (form) => {
       const value = collect(form);
@@ -177,8 +203,10 @@ export function resourcePages(ctx) {
       onRender(form) {
         const sync = () => { msgs.hidden = !read(form).all("protocol").includes("messages"); };
         protocolChoices.addEventListener("change", sync);
+        modelField.addEventListener("input", syncMappings);
         form.addEventListener("input", () => result.replaceChildren());
         sync();
+        syncMappings();
       },
     });
   }
@@ -202,7 +230,7 @@ export function resourcePages(ctx) {
   }
 
   async function upstreams(view) {
-    view.heading(t("modelsAndUpstreams"), button(t("routingPolicy"), resilienceEditor));
+    view.heading(t("modelsAndUpstreams"), ctx.can("editor") ? button(t("routingPolicy"), resilienceEditor) : null);
     const tabs = box("tabs");
     for (const [name, value] of [[t("upstreamInstances"), "instances"], [t("modelRouting"), "routes"]]) {
       const tab = button(name, () => { selectedUpstreamTab = value; ctx.navigate(); });
@@ -210,25 +238,27 @@ export function resourcePages(ctx) {
       tabs.append(tab);
     }
     view.main.append(tabs);
-    const add = button(t("addUpstream"), () => upstreamEditor({}).catch((error) => ctx.notify(error.message, true)), "primary");
+    const add = ctx.can("owner") ? button(t("addUpstream"), () => upstreamEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null;
     const items = sources(ctx.draft);
     if (selectedUpstreamTab === "routes") {
       view.main.append(listFilter(t("modelRouting"), [t("model"), ...protocols.map(([, title]) => title)],
         models(ctx.draft).map((model) => [model, ...protocols.map(([protocol]) => formatList(items.filter((item) =>
           sourceModels(item).includes(model) && (!item.protocols || item.protocols.includes(protocol)))
-          .map(sourceName)) || "—")]), [add]));
+          .sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0)).map((item) =>
+            providerModel(item, model) === model ? sourceName(item) : `${sourceName(item)} · ${providerModel(item, model)}`)) || "—")]), [add]));
       return;
     }
-    view.main.append(listFilter(t("upstreamInstances"), [t("instance"), t("baseUrl"), t("boundModels"), t("protocol"), t("actions")], items.map((item, index) => [
+    view.main.append(listFilter(t("upstreamInstances"), [t("instance"), t("baseUrl"), t("boundModels"), t("protocol"), t("upstreamPriority"), t("actions")], items.map((item, index) => [
       sourceName(item), item.base_url, list(sourceModels(item)), list((item.protocols || protocols.map(([key]) => key)).map((key) => words(protocols, key))),
-      box("actions", button(t("edit"), () => upstreamEditor(item, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
+      item.priority ?? 0,
+      ctx.can("owner") ? box("actions", button(t("edit"), () => upstreamEditor(item, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
         button(t("remove"), async () => {
           try {
             const inventory = await credentials();
             remove(t("removeUpstream"), t("removeUpstreamHelp", {name: sourceName(item)}), (next) =>
               writeSources(next, sources(next).filter((_, i) => i !== index), inventory));
           } catch (error) { ctx.notify(error.message, true); }
-        }, "text-button")),
+        }, "text-button")) : null,
     ]), [add]));
   }
 
@@ -299,23 +329,23 @@ export function resourcePages(ctx) {
     const inventory = await credentials();
     if (!view.current()) return;
     const names = new Map((inventory.credentials || []).map((value) => [value.id, value.name]));
-    view.heading(t("client"), button(t("addClient"), () => clientEditor({}).catch((error) => ctx.notify(error.message, true)), "primary"));
+    view.heading(t("client"), ctx.can("editor") ? button(t("addClient"), () => clientEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null);
     const rows = (ctx.draft.access?.clients || []).map((value, index) => [
       value.name, value.tenant, value.models?.length ? formatList(value.models) : t("none"), value.credential_id ? names.get(value.credential_id) || t("retiredCredential") : value.api_key_env,
       value.requests_per_second, value.max_concurrent_requests,
-      box("actions", button(t("edit"), () => clientEditor(value, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
+      ctx.can("editor") ? box("actions", button(t("edit"), () => clientEditor(value, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
         button(t("remove"), () => remove(t("removeClient"), t("removeClientHelp", {name: value.name}),
-          (next) => access(next).clients.splice(index, 1)), "text-button")),
+          (next) => access(next).clients.splice(index, 1)), "text-button")) : null,
     ]);
     view.main.append(listFilter(t("clientAccess"), [t("client"), t("tenant"), t("model"), t("credential"), t("requestRateShort"), t("concurrency"), t("actions")], rows));
     const addKey = button(t("addClientCredential"), () => createCredential("client"));
     const addUpstream = button(t("addUpstreamCredential"), () => createCredential("upstream"));
     addKey.disabled = addUpstream.disabled = !inventory.enabled;
-    view.main.append(card(null, cardHead(t("credential"), addKey, addUpstream),
+    view.main.append(card(null, cardHead(t("credential"), ...(ctx.can("credentials") ? [addKey, addUpstream] : [])),
       inventory.enabled ? null : el("p", t("credentialEncryptionRequired"), "muted"),
       grid([t("name"), t("purpose"), t("status"), t("actions")], (inventory.credentials || []).map((value) => [
         value.name, value.kind === "client" ? t("client") : t("upstream"), tag(value.disabled ? t("retired") : t("available"), value.disabled ? "" : "ok"),
-        value.disabled ? "—" : button(t("retire"), () => ctx.drawer(t("retireCredential"), [
+        value.disabled || !ctx.can("credentials") ? "—" : button(t("retire"), () => ctx.drawer(t("retireCredential"), [
           el("p", t("retireCredentialHelp", {name: value.name})),
         ], async () => {
           await ctx.request("/credentials/" + encodeURIComponent(value.id), {method: "DELETE"});
@@ -401,7 +431,8 @@ export function resourcePages(ctx) {
       selectedTenant = name;
       await ctx.commitDraft(next);
     }), "primary");
-    view.heading(t("tenantsAndQuotas"), add);
+    const edit = ctx.can("editor");
+    view.heading(t("tenantsAndQuotas"), edit ? add : null);
     if (!selectedTenant) {
       view.main.append(card(t("tenant"), el("p", t("noTenants"), "muted")));
       return;
@@ -412,13 +443,13 @@ export function resourcePages(ctx) {
     const rules = ctx.draft.access.tenants[tenant].quotas;
     const members = (ctx.draft.access.clients || []).filter((client) => client.tenant === tenant);
     view.main.append(card(null, box("toolbar", select, tag(t("tenantClientCount", {count: formatNumber(members.length)})),
-      button(t("removeTenant"), () => remove(t("removeTenant"), t("removeTenantHelp", {name: tenant}), (next) => {
+      edit ? button(t("removeTenant"), () => remove(t("removeTenant"), t("removeTenantHelp", {name: tenant}), (next) => {
         if (members.length) problem(t("tenantHasClients"));
         delete next.access.tenants[tenant];
-      }), "danger"))));
+      }), "danger") : null)));
     const checkStatus = button(t("viewActiveQuotas"), () => quotaStatus(tenant));
     checkStatus.disabled = !Object.hasOwn(ctx.active.config.access?.tenants || {}, tenant);
-    view.main.append(card(null, cardHead(t("quotaRules"), checkStatus, button(t("addQuota"), () => quotaEditor(tenant, {}, undefined), "primary")),
+    view.main.append(card(null, cardHead(t("quotaRules"), checkStatus, edit ? button(t("addQuota"), () => quotaEditor(tenant, {}, undefined), "primary") : null),
       grid([t("rule"), t("limit"), t("period"), t("scope"), t("handling"), t("actions")], rules.map((rule, index) => [
         rule.name || t("numberedRule", {number: index + 1}),
         box("stack", rule.cost_micros == null ? null : el("div", `${rule.currency} ${amount(rule.cost_micros)}`),
@@ -426,9 +457,9 @@ export function resourcePages(ctx) {
         words(periods, rule.period), box("", el("div", t("scopedClients", {names: list(rule.clients)})),
           el("div", `${t("scopedModels", {names: list(rule.models)})} · ${words(aggregations, rule.aggregation)}`, "muted")),
         tag(words(quotaModes, rule.mode), rule.mode === "enforce" ? "warn" : "info"),
-        box("actions", button(t("edit"), () => quotaEditor(tenant, rule, index), "text-button"),
+        edit ? box("actions", button(t("edit"), () => quotaEditor(tenant, rule, index), "text-button"),
           button(t("remove"), () => remove(t("removeQuota"), t("removeQuotaHelp"), (next) =>
-            next.access.tenants[tenant].quotas.splice(index, 1)), "text-button")),
+            next.access.tenants[tenant].quotas.splice(index, 1)), "text-button")) : null,
       ]))));
   }
 
@@ -488,10 +519,10 @@ export function resourcePages(ctx) {
         const price = priceRows(model);
         return [model, price?.currency, price ? amount(price.input_micros_per_million) : null,
           price ? price.cached_input_micros_per_million == null ? t("sameAsInput") : amount(price.cached_input_micros_per_million) : null,
-          price ? amount(price.output_micros_per_million) : null, box("actions",
+          price ? amount(price.output_micros_per_million) : null, ctx.can("editor") ? box("actions",
             button(price ? t("editPrice") : t("setPrice"), () => priceEditor(model), "text-button"),
             price ? button(t("remove"), () => remove(t("removeModelPrice"), t("removePriceHelp"), (next) =>
-              delete next.access.model_prices[model]), "text-button") : null)];
+              delete next.access.model_prices[model]), "text-button") : null) : null];
       })));
   }
   return {upstreams, clients, tenants, prices};

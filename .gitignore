@@ -1,4 +1,5 @@
 /target/
+/scripts/console-browser/node_modules/
 .env
 .env.*
 !.env.example

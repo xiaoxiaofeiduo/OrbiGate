@@ -19,8 +19,13 @@ pub struct UpstreamInstance {
 
 #[derive(Clone)]
 pub struct UpstreamPool {
-    routes: Arc<BTreeMap<String, [RoundRobin; Protocol::ALL.len()]>>,
+    routes: Arc<BTreeMap<String, [Route; Protocol::ALL.len()]>>,
     pub(crate) policy: ResiliencePolicy,
+}
+
+#[derive(Default)]
+pub(crate) struct Route {
+    priorities: BTreeMap<u16, RoundRobin>,
 }
 
 #[derive(Default)]
@@ -63,7 +68,7 @@ impl UpstreamPool {
             }
         }
 
-        let mut routes = BTreeMap::<String, [RoundRobin; Protocol::ALL.len()]>::new();
+        let mut routes = BTreeMap::<String, [Route; Protocol::ALL.len()]>::new();
         for config in instances {
             let name: Arc<str> = config.name.as_str().into();
             let circuits = Protocol::ALL.map(|protocol| Circuit::new(name.clone(), protocol));
@@ -72,6 +77,9 @@ impl UpstreamPool {
                 let by_protocol = routes.entry(model.clone()).or_default();
                 for &protocol in &instance.config.protocols {
                     by_protocol[protocol as usize]
+                        .priorities
+                        .entry(instance.config.upstream.priority)
+                        .or_default()
                         .instances
                         .push(instance.clone());
                 }
@@ -101,18 +109,24 @@ impl UpstreamPool {
         self.routes.keys().map(String::as_str)
     }
 
-    pub(crate) fn routes_for(&self, model: &str) -> Option<&[RoundRobin; Protocol::ALL.len()]> {
+    pub(crate) fn routes_for(&self, model: &str) -> Option<&[Route; Protocol::ALL.len()]> {
         self.routes.get(model)
     }
 }
 
-impl RoundRobin {
+impl Route {
     pub(crate) fn is_empty(&self) -> bool {
-        self.instances.is_empty()
+        self.priorities.is_empty()
     }
 
     pub(crate) fn candidates(&self) -> impl Iterator<Item = &Instance> {
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.instances.len().max(1);
+        self.priorities.values().flat_map(RoundRobin::candidates)
+    }
+}
+
+impl RoundRobin {
+    fn candidates(&self) -> impl Iterator<Item = &Instance> {
+        let start = self.next.fetch_add(1, Ordering::Relaxed) % self.instances.len();
         self.instances[start..]
             .iter()
             .chain(&self.instances[..start])

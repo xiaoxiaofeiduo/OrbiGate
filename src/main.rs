@@ -3,6 +3,7 @@ mod config;
 mod credentials;
 mod management;
 mod node_settings;
+mod operator_store;
 mod store;
 mod tenant_store;
 

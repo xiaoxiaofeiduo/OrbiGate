@@ -3,6 +3,7 @@ mod api;
 mod archive;
 mod observe;
 mod quota;
+mod recovery;
 mod resilience;
 mod routing;
 mod sse;
@@ -17,6 +18,7 @@ pub use observe::{
 pub use quota::{
     ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaRule, QuotaUsage, TenantAccess,
 };
+pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
 pub use traffic::ClientLimits;

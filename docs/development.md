@@ -57,7 +57,21 @@ api_key_env = "ORBIGATE_GATEWAY_API_KEY"
 models = ["shared-model", "model-a"]
 ```
 
-Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. Each model and protocol has its own round-robin counter. Requests use the selected model ID as supplied. A model with no instance for the requested protocol returns `404`. By default, a failed attempt is returned to the caller and the next request advances the counter normally.
+Chat Completions requests for `shared-model` alternate between the two instances in configuration order. Responses requests for the same model go to `inference-b`. A model with no instance for the requested protocol returns `404`. By default, a failed attempt is returned to the caller.
+
+### Configure model aliases and primary/backup instances
+
+In the console, open **Models and upstreams** to edit an instance. Enter the client model IDs and optionally set the upstream model ID for each. On each instance, set its priority to control the order in which it serves traffic. In TOML, the following fields belong to an existing `[upstream]` or `[[upstreams]]` entry.
+
+```toml
+models = ["shared-model"]
+model_aliases = { "shared-model" = "provider-model-v2" }
+priority = 0
+```
+
+Clients use `shared-model` for model discovery, access grants, pricing and quotas. The gateway forwards `provider-model-v2` in the request and records the actual upstream model in each attempt. Native JSON responses and SSE events keep the model IDs returned by the provider.
+
+Lower priority values receive traffic first. Set a higher value, such as `10`, on the backup. Instances at the same priority use round-robin for the requested model and protocol. An omitted priority defaults to `0`. Set `resilience.max_attempts` to allow fallback when a primary fails before streaming starts. Wait until all nodes run the upgraded version before publishing the new fields.
 
 ### Configure gateway clients
 
@@ -245,9 +259,9 @@ The prices above are illustrative. One currency unit equals one million micros. 
 
 Use `GET /v1/admin/usage?tenant=analytics&period=month` to read totals by model and currency. You can add `client`, `model`, or `at_ms` to narrow the query or select a historical window. Use `GET /v1/admin/quotas?tenant=analytics&client=service-a&model=deepseek-flash` to view current matching rules and their utilization.
 
-The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. Aggregate rows survive request log expiration and restarts. Pricing and coverage changes affect new observations.
+The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. New entries use the UTC day the request started, including delayed writes. Records without a request start timestamp use the database record date. Aggregate rows survive request log expiration and restarts. Pricing and coverage changes affect new observations.
 
-Enforcement checks committed usage before upstream forwarding. Requests admitted earlier can finish, so concurrent requests and pending writes can take a window above its threshold. For a tighter bound on in-flight work, use the existing client concurrency limits.
+Enforcement checks committed usage before upstream forwarding. Concurrent requests admitted before settlement can take a window above its threshold. Client concurrency limits apply on each node. A strict cap would require a cluster-wide reservation and a dependable upper bound on provider usage before forwarding.
 
 ## Verify
 
@@ -258,6 +272,17 @@ cargo test --locked --all-targets
 ```
 
 With `ORBIGATE_TEST_DATABASE_URL` set to a PostgreSQL test database, run `cargo test --locked --bin orbigate postgres_ -- --ignored`. Each test creates and removes its own schema. GitHub Actions runs these tests against PostgreSQL 16.
+
+To reproduce the browser checks, point `ORBIGATE_TEST_DATABASE_URL` at a fresh disposable PostgreSQL database and run:
+
+```bash
+npm ci --prefix scripts/console-browser
+(cd scripts/console-browser && npx playwright install chromium)
+cargo build --locked --bin orbigate
+python3 -B scripts/verify_console.py
+```
+
+The browser checks language choice after reload, configuration draft editing, publication and historical restore, archive lookup, and creating and signing in with a read-only operator key through the deployed console assets.
 
 ## Health check
 

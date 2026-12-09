@@ -32,18 +32,25 @@ impl Store {
         sqlx::query(
             "WITH logged AS (
                 INSERT INTO orbigate_request_logs (request_id, record) VALUES ($1, $2)
-                ON CONFLICT (request_id) DO NOTHING RETURNING recorded_at, record
+                ON CONFLICT (request_id) DO NOTHING RETURNING request_id, recorded_at, record
+             ), chargeable AS (
+                SELECT * FROM logged
+                WHERE record->>'tenant' IS NOT NULL AND record->>'client' IS NOT NULL AND record->>'model' IS NOT NULL
+                    AND CASE WHEN jsonb_typeof(record->'upstream_attempts') = 'array'
+                        THEN jsonb_array_length(record->'upstream_attempts') ELSE 0 END > 0
+             ), receipts AS (
+                INSERT INTO orbigate_usage_receipts (request_id)
+                SELECT request_id FROM chargeable ON CONFLICT DO NOTHING RETURNING request_id
              ), usage AS (
-                SELECT (recorded_at AT TIME ZONE 'UTC')::date AS day, record,
+                SELECT (COALESCE(to_timestamp((record->>'started_unix_ms')::double precision / 1000),
+                                 recorded_at) AT TIME ZONE 'UTC')::date AS day, record,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'input')::numeric END AS input,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'input_cache_hit')::numeric END AS cached,
                     CASE WHEN (record->>'usage_final')::boolean THEN (record->'usage'->>'output')::numeric END AS output,
                     (record->'price'->>'input_micros_per_million')::numeric AS input_rate,
                     (record->'price'->>'cached_input_micros_per_million')::numeric AS cache_rate,
                     (record->'price'->>'output_micros_per_million')::numeric AS output_rate
-                FROM logged
-                WHERE record->>'tenant' IS NOT NULL AND record->>'client' IS NOT NULL AND record->>'model' IS NOT NULL
-                    AND jsonb_array_length(record->'upstream_attempts') > 0
+                FROM chargeable JOIN receipts USING (request_id)
              ), billed AS (
                 SELECT *, input * input_rate + output * output_rate -
                     CASE

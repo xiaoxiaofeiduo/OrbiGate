@@ -1,0 +1,283 @@
+"""Verify shared quotas, mixed traffic, and recovery in an isolated two-node Docker lab."""
+
+import argparse
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from http.client import HTTPConnection
+import json
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from threading import Barrier
+from time import perf_counter
+from urllib.parse import urlencode
+from uuid import UUID, uuid4
+
+from benchmark_gateway import p95
+from verify_ha import CLIENT_KEY, Lab, PROTOCOLS, Stream, eventually, request
+
+
+QUOTA_MODELS = ["blue", "green"]
+CASES = [(path, streaming) for path in PROTOCOLS for streaming in (False, True)]
+
+
+def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=None):
+    payload, terminal = PROTOCOLS[path]
+    payload = deepcopy(payload)
+    if "input" in payload:
+        payload["input"] = "Gateway operations verification. " * 16
+    else:
+        payload["messages"][0]["content"] = "Gateway operations verification. " * 16
+    body = json.dumps(dict(payload, model=model, stream=streaming, verification_tag=uuid4().hex,
+                           fixture_delay=delay)).encode()
+    connection = HTTPConnection("127.0.0.1", port, timeout=12)
+    try:
+        if barrier:
+            barrier.wait(timeout=5)
+        started = perf_counter()
+        connection.request("POST", path, body, {"Authorization": f"Bearer {CLIENT_KEY}",
+                                                 "Content-Type": "application/json"})
+        response = connection.getresponse()
+        first_ms = None
+        if streaming and response.status == 200:
+            assert response.headers.get_content_type() == "text/event-stream"
+            assert response.readline().startswith(b"data: ")
+            assert response.readline() == b"\n"
+            first_ms = (perf_counter() - started) * 1000
+            data = response.read()
+            assert (data.endswith(terminal) if path != "/v1/responses"
+                    else b"event: response.completed\n" in data)
+        else:
+            data = json.loads(response.read())
+        return {
+            "status": response.status, "id": str(UUID(response.getheader("X-Request-Id"))),
+            "node": response.getheader("X-OrbiGate-Node"), "first_ms": first_ms,
+            "latency_ms": (perf_counter() - started) * 1000,
+            "retry_after": response.getheader("Retry-After"),
+            "error": data.get("error", {}).get("code") if isinstance(data, dict) else None,
+        }
+    finally:
+        connection.close()
+
+
+def publish(lab, edit):
+    code, _, active = lab.admin("a")
+    assert code == 200, active
+    edit(active["config"])
+    code, _, updated = lab.admin("a", method="PUT", data={
+        "expected_revision": active["revision"], "config": active["config"],
+    })
+    assert code == 200, updated
+    for node in "ab":
+        lab.wait_node(node, updated["revision"])
+
+
+def set_quotas(lab, *rules):
+    def edit(config):
+        models = QUOTA_MODELS + ["amber"]
+        config["upstream"].update(model=None, models=models)
+        access = config["access"]
+        access["clients"][0]["models"] = models
+        for model in models:
+            access["model_prices"][model] = access["model_prices"]["blue"]
+        access["tenants"]["verification"]["quotas"] = rules
+    publish(lab, edit)
+
+
+def usage(lab, node, *, period="day"):
+    query = urlencode({"tenant": "verification", "period": period})
+    code, _, body = lab.admin(node, "/usage?" + query)
+    assert code == 200, body
+    return {row["model"]: row for row in body["usage"]}
+
+
+def settled(lab, node, model, count):
+    return usage(lab, node).get(model, {}).get("requests", 0) == count
+
+
+def blocked(lab, node, model):
+    lab.only(node)
+    result = invoke(lab.proxy, CASES[0][0], model=model)
+    assert result["node"] == node and result["status"] == 429 and int(result["retry_after"]) > 0, result
+
+
+def verify_quotas(lab):
+    rule = {"period": "day", "mode": "enforce", "models": QUOTA_MODELS, "aggregation": "each", "tokens": 11}
+    set_quotas(lab, rule)
+    simultaneous = Barrier(4)
+    route = CASES[0][0]
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        results = list(workers.map(lambda _: invoke(lab.proxy, route, model="blue", delay=0.6,
+                                                  barrier=simultaneous), range(4)))
+    assert {row["node"] for row in results} == {"a", "b"}
+    assert all(row["status"] == 200 for row in results), results
+    eventually("four concurrently admitted requests in the shared ledger", lambda: settled(lab, "b", "blue", 4))
+    for node in "ab":
+        blocked(lab, node, "blue")
+    assert invoke(lab.proxy, route, model="green")["status"] == 200
+    eventually("independent green balance", lambda: settled(lab, "a", "green", 1))
+    for node in "ab":
+        blocked(lab, node, "green")
+
+    # Blue has already spent 52 µCNY and green 13 µCNY. The weekly cap must add them.
+    combined = {"period": "week", "mode": "enforce", "models": QUOTA_MODELS,
+                "aggregation": "total", "cost_micros": 65, "currency": "CNY"}
+    set_quotas(lab, combined)
+    for node in "ab":
+        for model in QUOTA_MODELS:
+            blocked(lab, node, model)
+    week = usage(lab, "a", period="week")
+    assert week == usage(lab, "b", period="week")
+    assert week["blue"]["input_tokens"] + week["blue"]["output_tokens"] == 44
+    assert week["blue"]["cost_micros"] + week["green"]["cost_micros"] == 65
+    print("Quota: 4 concurrent requests across both nodes used 44 tokens against an 11-token threshold. "
+          "Both nodes then enforced per-model token caps and the shared 65 µCNY weekly cap.", flush=True)
+
+
+def sql(lab, query):
+    return lab.compose("exec", "-T", "postgres", "psql", "-XAt", "-v", "ON_ERROR_STOP=1",
+                       "-U", "orbigate", "-d", "orbigate", command=query)
+
+
+def stored(lab, request_ids):
+    ids = ",".join("'" + str(UUID(value)) + "'" for value in request_ids)
+    result = sql(lab, """
+        SELECT count(*) FROM orbigate_request_logs l
+        JOIN orbigate_http_exchanges e USING (request_id)
+        JOIN orbigate_usage_receipts r USING (request_id)
+        WHERE l.request_id IN (""" + ids + """)
+            AND (l.record->>'usage_final')::boolean
+            AND l.record->'usage' = '{"input":8,"input_cache_hit":2,"output":3}'::jsonb
+            AND e.manifest->>'archive_state' = 'complete'
+            AND (SELECT count(DISTINCT leg) FROM orbigate_http_bodies b WHERE b.request_id = l.request_id) = 4;
+    """)
+    return int(result) == len(request_ids)
+
+
+def verify_mixed(lab, count, concurrency):
+    # High headroom keeps quota checks active on every timed call.
+    set_quotas(lab, {"period": "month", "mode": "enforce", "models": ["amber"],
+                     "cost_micros": (count + 100) * 13, "currency": "CNY"})
+    started = perf_counter()
+    with ThreadPoolExecutor(max_workers=concurrency) as workers:
+        tasks = [(case, workers.submit(invoke, lab.proxy, *case)) for case in
+                 [CASES[i % len(CASES)] for i in range(count)]]
+        results = [(case, future.result()) for case, future in tasks]
+    elapsed = perf_counter() - started
+    assert all(row["status"] == 200 for _, row in results)
+    nodes = Counter(row["node"] for _, row in results)
+    assert set(nodes) == {"a", "b"}, nodes
+    ids = {row["id"] for _, row in results}
+    persist_start = perf_counter()
+    eventually("every load sample has classified tokens, a receipt, and four archive bodies",
+               lambda: stored(lab, ids), seconds=90)
+    row = usage(lab, "b", period="month")["amber"]
+    assert [row[field] for field in ("requests", "input_tokens", "input_cache_hit_tokens",
+                                    "output_tokens", "cost_micros")] == [count, count * 8, count * 2, count * 3, count * 13]
+    summaries = []
+    for path, streaming in CASES:
+        samples = [row for case, row in results if case == (path, streaming)]
+        summaries.append({"path": path, "mode": "SSE" if streaming else "JSON",
+                          "requests": len(samples), "p95_ms": p95([row["latency_ms"] for row in samples]),
+                          "first_event_p95_ms": p95([row["first_ms"] for row in samples if streaming])})
+    print(json.dumps({"mixed_requests": count, "concurrency": concurrency, "elapsed_seconds": round(elapsed, 2),
+                      "nodes": nodes, "requests_per_second": round(count / elapsed, 2),
+                      "post_load_persistence_seconds": round(perf_counter() - persist_start, 2),
+                      "results": summaries},
+                     ensure_ascii=False), flush=True)
+
+
+def verify_failures(lab, count):
+    set_quotas(lab, {"period": "month", "mode": "enforce", "models": QUOTA_MODELS, "tokens": 1000})
+    route = "/v1/chat/completions"
+    streams = []
+    for node in "ab":
+        lab.only(node)
+        streams.append(Stream(lab.proxy, route, node, "amber", delay=5))
+    lab.state("a", "ready")
+    lab.compose("stop", "-t", "1", "postgres")
+    for item in streams:
+        code, _, state = request(lab.fixture, "/?tag=" + item.tag)
+        assert code == 200 and state == {"calls": 1, "finished": False}, state
+    for item in streams:
+        item.finish(True)
+    unrestricted = {}
+    for node in "ab":
+        lab.only(node)
+        unrestricted[node] = invoke(lab.proxy, route)
+        assert unrestricted[node]["status"] == 200, unrestricted[node]
+        enforced = invoke(lab.proxy, route, model="blue")
+        assert enforced["status"] == 503 and enforced["error"] == "quota_unavailable", enforced
+
+    def staged(node, ids):
+        pending = lab.compose("exec", "-T", "gateway-" + node, "ls", "/var/lib/orbigate/settings/orbigate-pending").splitlines()
+        return all(f"{kind}-{id}.pending" in pending for kind in ("log", "exchange") for id in ids)
+
+    for node, item in zip("ab", streams):
+        eventually(f"node {node} stages both requests during the outage",
+                   lambda: staged(node, [unrestricted[node]["id"], item.request_id]), seconds=35)
+    lab.compose("kill", "-s", "SIGKILL", "gateway-a", "gateway-b")
+    lab.compose("up", "-d", "--no-build", "--wait", "postgres", "gateway-a", "gateway-b")
+    code, _, active = lab.admin("a")
+    assert code == 200
+    for node in "ab":
+        lab.wait_node(node, active["revision"])
+    ids = [row["id"] for row in unrestricted.values()] + [item.request_id for item in streams]
+    eventually("the restarted nodes replay both logs and four-part archives", lambda: stored(lab, ids), seconds=45)
+    for node in "ab":
+        row = usage(lab, node, period="month")["amber"]
+        assert row["requests"] == count + 4 and row["cost_micros"] == (count + 4) * 13, row
+        metrics_port = lab.port("gateway-" + node, 9090)
+        code, _, metrics = request(metrics_port, "/metrics", raw=True)
+        assert code == 200
+        assert b"orbigate_persistence_recovery_bytes " in metrics
+        replayed = next(line for line in metrics.splitlines() if
+                        line.startswith(b'orbigate_persistence_records_total{outcome="replayed",queue="log"} '))
+        assert int(replayed.rsplit(b" ", 1)[1]) >= 2, replayed
+    print("PostgreSQL interruption: 2 in-flight SSE streams reached their terminal event, "
+          "2 paths without enforced quotas completed, and enforced paths on both nodes returned 503. "
+          "Both restarted nodes recovered all 4 exchanges and their charges exactly once.", flush=True)
+
+    lab.compose("stop", "-t", "1", "proxy")
+    stopped = False
+    try:
+        request(lab.proxy, "/v1/models")
+    except OSError:
+        stopped = True
+    assert stopped, "proxy still accepted traffic"
+    for node in "ab":
+        assert lab.compose("exec", "-T", "gateway-" + node, "curl", "-fsS",
+                           "http://127.0.0.1:8080/readyz")
+    lab.compose("start", "proxy")
+    lab.proxy = lab.port("proxy", 8080)
+    for node in "ab":
+        lab.wait_node(node, active["revision"])
+    assert request(lab.proxy, "/v1/models")[0] == 200
+    print("Proxy interruption: both gateways remained ready, ingress was unavailable until HAProxy returned.", flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--image", required=True)
+    parser.add_argument("--requests", type=int, default=360)
+    parser.add_argument("--concurrency", type=int, default=24)
+    args = parser.parse_args()
+    if args.requests < len(CASES) or not 0 < args.concurrency <= args.requests:
+        parser.error("provide at least six requests and 0 < concurrency <= requests")
+    with TemporaryDirectory(prefix="orbigate-operations-test-") as directory:
+        lab = Lab(Path(directory), args.image, args.image)
+        try:
+            lab.connect()
+            verify_quotas(lab)
+            verify_mixed(lab, args.requests, args.concurrency)
+            verify_failures(lab, args.requests)
+        except Exception:
+            print(lab.compose("logs", "--tail", "12"), file=sys.stderr)
+            raise
+        finally:
+            lab.compose("down", "-v")
+
+
+if __name__ == "__main__":
+    main()

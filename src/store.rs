@@ -1,6 +1,9 @@
-use std::{io, num::NonZeroU16, time::Duration};
+use std::{io, num::NonZeroU16, sync::Arc, time::Duration};
 
-use orbigate::{ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks};
+use orbigate::{
+    ArchiveConfig, ArchivedExchange, Observer, PendingWrite, PersistenceMetrics, PersistenceSinks,
+    RecoverySpool,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sqlx::{
@@ -345,12 +348,21 @@ impl Store {
     pub(crate) fn observer(
         &self,
         archive: Option<ArchiveConfig>,
+        recovery: Option<Arc<RecoverySpool>>,
     ) -> Result<Observer, prometheus::Error> {
         let (logs, log_queue) = mpsc::channel::<Value>(1024);
         let (exchanges, archive_queue) = mpsc::channel::<ArchivedExchange>(64);
-        let observer =
-            Observer::with_persistence(archive, Some(PersistenceSinks { logs, exchanges }))?;
-        self.start_writers(log_queue, archive_queue, observer.persistence_metrics());
+        let observer = Observer::with_recovery(
+            archive,
+            Some(PersistenceSinks { logs, exchanges }),
+            recovery.clone(),
+        )?;
+        self.start_writers(
+            log_queue,
+            archive_queue,
+            observer.persistence_metrics(),
+            recovery,
+        );
         Ok(observer)
     }
 
@@ -359,20 +371,48 @@ impl Store {
         mut log_queue: mpsc::Receiver<Value>,
         mut archive_queue: mpsc::Receiver<ArchivedExchange>,
         metrics: PersistenceMetrics,
+        recovery: Option<Arc<RecoverySpool>>,
     ) {
+        if let Some(spool) = &recovery {
+            self.start_replay(spool, metrics.clone());
+        }
         let store = self.clone();
         let log_metrics = metrics.clone();
+        let log_recovery = recovery.clone();
         tokio::spawn(async move {
+            let mut retry_at = tokio::time::Instant::now();
             while let Some(record) = log_queue.recv().await {
                 let Some(id) = record["request_id"].as_str() else {
                     log_metrics.record("log", "write_failed");
                     continue;
                 };
-                if let Err(error) = store.persist_log(id, &record).await {
-                    log_metrics.record("log", "write_failed");
-                    tracing::warn!(request_id = id, %error, "Failed to persist request log");
-                } else {
-                    log_metrics.record("log", "written");
+                if tokio::time::Instant::now() >= retry_at {
+                    match store.persist_log(id, &record).await {
+                        Ok(()) => {
+                            log_metrics.record("log", "written");
+                            continue;
+                        }
+                        Err(error) => {
+                            log_metrics.record("log", "write_failed");
+                            tracing::warn!(request_id = id, %error, "Failed to persist request log");
+                            if log_recovery.is_some() {
+                                retry_at = tokio::time::Instant::now() + Duration::from_secs(1);
+                            }
+                        }
+                    }
+                }
+                if let Some(spool) = log_recovery.clone() {
+                    let result = tokio::task::spawn_blocking(move || {
+                        spool.enqueue(&PendingWrite::Log(record))
+                    })
+                    .await;
+                    match result {
+                        Ok(Ok(())) => log_metrics.record("log", "deferred"),
+                        error => {
+                            log_metrics.record("log", "recovery_failed");
+                            tracing::error!(?error, "Could not stage request log for recovery");
+                        }
+                    }
                 }
             }
         });
@@ -384,7 +424,59 @@ impl Store {
                     metrics.record("exchange", "write_failed");
                     tracing::warn!(request_id = %exchange.request_id, %error, "Failed to persist HTTP exchange; the local archive was retained");
                 } else {
+                    if let Some(spool) = &recovery {
+                        acknowledge(spool, &metrics, "exchange", &exchange.request_id);
+                    }
                     metrics.record("exchange", "written");
+                }
+            }
+        });
+    }
+
+    fn start_replay(&self, spool: &Arc<RecoverySpool>, metrics: PersistenceMetrics) {
+        let recovery = Arc::downgrade(spool);
+        let store = self.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(spool) = recovery.upgrade() else {
+                    break;
+                };
+                let read = spool.clone();
+                let records = match tokio::task::spawn_blocking(move || read.records(64))
+                    .await
+                    .map_err(io::Error::other)
+                    .and_then(|records| records)
+                {
+                    Ok(records) => records,
+                    Err(error) => {
+                        tracing::error!(%error, "Could not read recovery records");
+                        continue;
+                    }
+                };
+                for entry in records {
+                    let (queue, id) = entry.identity();
+                    let id = id.expect("recovery records are validated when read");
+                    let result = match &entry {
+                        PendingWrite::Log(record) => {
+                            store.persist_log(id, record).await.map_err(Into::into)
+                        }
+                        PendingWrite::Exchange(exchange) => store.save_exchange(exchange).await,
+                    };
+                    if let Err(error) = result {
+                        if error.is::<sqlx::Error>() {
+                            tracing::warn!(%error, "Deferred persistence is waiting for PostgreSQL");
+                            break;
+                        }
+                        metrics.record(queue, "recovery_failed");
+                        tracing::error!(request_id = id, %error, "Invalid deferred archive retained for inspection");
+                        if let Err(error) = spool.quarantine(queue, id) {
+                            tracing::error!(request_id = id, %error, "Could not quarantine recovery record");
+                        }
+                        continue;
+                    }
+                    acknowledge(&spool, &metrics, queue, id);
+                    metrics.record(queue, "replayed");
                 }
             }
         });
@@ -481,17 +573,29 @@ impl Store {
         &self,
         exchange: &ArchivedExchange,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut tx = self.0.begin().await?;
+        let existing: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT FROM orbigate_http_exchanges WHERE request_id = $1)",
+        )
+        .bind(&exchange.request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if existing {
+            return Ok(());
+        }
         let manifest: Value =
             serde_json::from_slice(&fs::read(exchange.directory.join("exchange.json")).await?)?;
         if manifest["request_id"].as_str() != Some(&exchange.request_id) {
             return Err(io::Error::other("archive manifest request ID mismatch").into());
         }
-        let mut tx = self.0.begin().await?;
-        sqlx::query("INSERT INTO orbigate_http_exchanges (request_id, manifest) VALUES ($1, $2)")
+        let inserted = sqlx::query("INSERT INTO orbigate_http_exchanges (request_id, manifest) VALUES ($1, $2) ON CONFLICT DO NOTHING")
             .bind(&exchange.request_id)
             .bind(&manifest)
             .execute(&mut *tx)
             .await?;
+        if inserted.rows_affected() == 0 {
+            return Ok(());
+        }
         let mut entries = fs::read_dir(&exchange.directory).await?;
         let mut buffer = vec![0u8; 64 * 1024];
         while let Some(entry) = entries.next_entry().await? {
@@ -517,6 +621,13 @@ impl Store {
         }
         tx.commit().await?;
         Ok(())
+    }
+}
+
+fn acknowledge(spool: &RecoverySpool, metrics: &PersistenceMetrics, queue: &'static str, id: &str) {
+    if let Err(error) = spool.acknowledge(queue, id) {
+        metrics.record(queue, "recovery_failed");
+        tracing::error!(request_id = id, %error, "Could not remove a committed recovery record");
     }
 }
 
@@ -643,7 +754,12 @@ pub(crate) mod tests {
             let (logs, log_queue) = mpsc::channel(1);
             let (exchanges, exchange_queue) = mpsc::channel(1);
             let observer = Observer::new(None).unwrap();
-            store.start_writers(log_queue, exchange_queue, observer.persistence_metrics());
+            store.start_writers(
+                log_queue,
+                exchange_queue,
+                observer.persistence_metrics(),
+                None,
+            );
             let sinks = PersistenceSinks { logs, exchanges };
             sinks
                 .logs
@@ -749,7 +865,7 @@ pub(crate) mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4]);
+            assert_eq!(versions, [1, 2, 3, 4, 5]);
         })
         .await;
     }
@@ -906,6 +1022,46 @@ pub(crate) mod tests {
             let reopened = Store::connect(url.as_str()).await.unwrap();
             assert!(reopened.retry_after("team", "a", "m1", &quotas).await.unwrap().is_some());
             assert!(!store.quota_status("team", "a", "m2", &quotas[..1], false).await.unwrap()[0].exceeded);
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_replayed_usage_counts_once_in_the_original_request_day() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let id = "delayed-usage";
+            let record = json!({
+                "request_id": id, "started_unix_ms": 86_399_999_u64,
+                "tenant": "team", "client": "app", "model": "test", "upstream_attempts": [{}],
+                "stream": false, "usage_final": true, "outcome": "success",
+                "usage": {"input":8, "input_cache_hit":2, "output":3},
+                "price": {"currency":"CNY", "input_micros_per_million":1_000_000,
+                    "cached_input_micros_per_million":500_000, "output_micros_per_million":2_000_000},
+            });
+            store.persist_log(id, &record).await.unwrap();
+            let reopened = Store::connect(url.as_str()).await.unwrap();
+            sqlx::query("DELETE FROM orbigate_request_logs WHERE request_id = $1")
+                .bind(id).execute(&reopened.0).await.unwrap();
+            reopened.persist_log(id, &record).await.unwrap();
+
+            let query = |at_ms| UsageQuery {
+                tenant: "team".into(), client: None, model: None,
+                period: QuotaPeriod::Day, at_ms,
+            };
+            let original = reopened.tenant_usage(query(Some(0))).await.unwrap();
+            assert_eq!(original["window_start"], "1970-01-01");
+            let rows = original["usage"].as_array().unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0]["requests"], 1);
+            assert_eq!(rows[0]["input_tokens"], 8);
+            assert_eq!(rows[0]["input_cache_hit_tokens"], 2);
+            assert_eq!(rows[0]["output_tokens"], 3);
+            assert_eq!(rows[0]["cost_micros"].as_f64(), Some(13.0));
+            let later = reopened.tenant_usage(query(Some(86_400_000))).await.unwrap();
+            let insertion_day = reopened.tenant_usage(query(None)).await.unwrap();
+            assert_eq!(later["usage"], json!([]));
+            assert_eq!(insertion_day["usage"], json!([]));
         }).await;
     }
 

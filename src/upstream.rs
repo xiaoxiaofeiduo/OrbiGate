@@ -1,4 +1,9 @@
-use std::{collections::HashSet, error::Error, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    time::Duration,
+};
 
 use axum::body::Bytes;
 use reqwest::{
@@ -36,6 +41,8 @@ pub struct Upstream {
     api_key: Option<HeaderValue>,
     bearer: Option<HeaderValue>,
     models: Vec<String>,
+    model_aliases: BTreeMap<String, String>,
+    pub(crate) priority: u16,
     timeout: Duration,
 }
 
@@ -82,6 +89,8 @@ impl Upstream {
             api_key,
             bearer,
             models,
+            model_aliases: BTreeMap::new(),
+            priority: 0,
             timeout,
         })
     }
@@ -92,6 +101,32 @@ impl Upstream {
 
     pub fn models(&self) -> &[String] {
         &self.models
+    }
+
+    /// Maps the public model IDs in this instance to provider model IDs.
+    pub fn with_model_aliases(
+        mut self,
+        aliases: BTreeMap<String, String>,
+    ) -> Result<Self, Box<dyn Error>> {
+        for (public, provider) in &aliases {
+            if !self.models.contains(public) || provider.trim().is_empty() {
+                return Err(format!("model alias {public:?} must refer to an advertised model and a nonempty upstream model ID").into());
+            }
+        }
+        self.model_aliases = aliases;
+        Ok(self)
+    }
+
+    /// Lower values are preferred. Instances with the same priority share traffic.
+    pub fn with_priority(mut self, priority: u16) -> Self {
+        self.priority = priority;
+        self
+    }
+
+    fn provider_model<'a>(&'a self, public: &'a str) -> &'a str {
+        self.model_aliases
+            .get(public)
+            .map_or(public, String::as_str)
     }
 
     pub async fn probe(&self, protocol: Protocol) -> (Option<u16>, Option<&'static str>) {
@@ -137,11 +172,22 @@ impl Upstream {
         } else {
             "application/json"
         };
+        let public_model = request["model"]
+            .as_str()
+            .expect("forward requires a validated model");
+        let provider_model = self.provider_model(public_model);
+        let body = if provider_model == public_model {
+            Cow::Borrowed(request)
+        } else {
+            let mut mapped = request.clone();
+            mapped["model"] = Value::from(provider_model);
+            Cow::Owned(mapped)
+        };
         let mut outgoing = self
             .client
             .post(url.clone())
             .header(ACCEPT, accept)
-            .json(request);
+            .json(body.as_ref());
         if protocol == Protocol::Messages {
             if let Some(key) = &self.api_key {
                 outgoing = outgoing.header("x-api-key", key.clone());
@@ -164,7 +210,7 @@ impl Upstream {
         }
         let outgoing = outgoing.build()?;
         if let Some(observation) = observation {
-            let leg = Leg::UpstreamRequest(observation.begin_upstream());
+            let leg = Leg::UpstreamRequest(observation.begin_upstream(provider_model));
             if observation.capturing() {
                 observation.head(
                     leg,

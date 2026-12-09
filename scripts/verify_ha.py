@@ -1,11 +1,13 @@
-"""Exercise an isolated two-node Compose upgrade and SSE failover."""
+"""Exercise an isolated two-node Compose upgrade, SSE failover, and rollback."""
 
 import argparse
 import csv
 from http.client import HTTPConnection, HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from hashlib import sha256
 import json
 import os
+import socket
 from pathlib import Path
 import subprocess
 import sys
@@ -25,12 +27,33 @@ PROTOCOLS = {
     "/v1/responses": ({"input": "hello"}, b'event: response.completed\ndata: {"response":{"status":"completed"}}\n\n'),
     "/v1/messages": ({"messages": MESSAGES, "max_tokens": 32}, b'event: message_stop\ndata: {"type":"message_stop"}\n\n'),
 }
+USAGE = {
+    "/v1/chat/completions": {"prompt_tokens": 8, "prompt_tokens_details": {"cached_tokens": 2},
+                            "completion_tokens": 3},
+    "/v1/responses": {"input_tokens": 8, "input_tokens_details": {"cached_tokens": 2},
+                      "output_tokens": 3},
+    "/v1/messages": {"input_tokens": 6, "cache_read_input_tokens": 2, "cache_creation_input_tokens": 0,
+                     "output_tokens": 3},
+}
+REPLIES = {
+    "/v1/chat/completions": {"choices": [{"message": {"role": "assistant", "content": "hello"}}]},
+    "/v1/responses": {"output": [{"type": "message", "content": [{"type": "output_text", "text": "hello"}]}]},
+    "/v1/messages": {"type": "message", "content": [{"type": "text", "text": "hello"}]},
+}
+
+
+def event(name, data):
+    return (f"event: {name}\n" if name else "").encode() + b"data: " + json.dumps(data).encode() + b"\n\n"
+
+
+class FixtureServer(ThreadingHTTPServer):
+    request_queue_size = 128
 
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
         tag = parse_qs(urlsplit(self.path).query)["tag"][0]
-        body = json.dumps({"calls": self.server.calls.get(tag, 0)}).encode()
+        body = json.dumps({"calls": self.server.calls.get(tag, 0), "finished": tag in self.server.finished}).encode()
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.end_headers()
@@ -40,19 +63,43 @@ class Fixture(BaseHTTPRequestHandler):
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         tag = request["verification_tag"]
         self.server.calls[tag] = self.server.calls.get(tag, 0) + 1
+        if not request["stream"]:
+            sleep(request.get("fixture_delay", 0))
+            body = json.dumps(dict(REPLIES[self.path], usage=USAGE[self.path])).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         _, terminal = PROTOCOLS[self.path]
         first = json.dumps({"model": request["model"], "text": "first"}).encode()
+        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         try:
             self.wfile.write(b"data: " + first + b"\n\n")
-            for _ in range(28):
-                sleep(0.25)
-                self.wfile.write(b": waiting\n\n")
+            self.wfile.flush()
+            if "fixture_delay" in request:
+                sleep(request["fixture_delay"])
+                usage = USAGE[self.path]
+                if self.path == "/v1/chat/completions":
+                    self.wfile.write(event(None, {"choices": [], "usage": usage}))
+                elif self.path == "/v1/responses":
+                    terminal = event("response.completed", {"response": {"status": "completed", "usage": usage}})
+                else:
+                    self.wfile.write(event("message_start", {"type": "message_start", "message": {"usage": usage}}))
+                    self.wfile.write(event("message_delta", {"type": "message_delta", "usage": {"output_tokens": 3}}))
+            else:
+                for _ in range(28):
+                    sleep(0.25)
+                    self.wfile.write(b": waiting\n\n")
             self.wfile.write(terminal)
         except (BrokenPipeError, ConnectionResetError):
             pass
+        finally:
+            self.server.finished.add(tag)
 
     def log_message(self, *_args):
         pass
@@ -70,7 +117,7 @@ def eventually(description, check, seconds=20):
     raise AssertionError(f"Timed out waiting for {description}")
 
 
-def request(port, path, *, key=CLIENT_KEY, method="GET", data=None):
+def request(port, path, *, key=CLIENT_KEY, method="GET", data=None, raw=False):
     connection = HTTPConnection("127.0.0.1", port, timeout=5)
     headers = {"Authorization": f"Bearer {key}"}
     if data is not None:
@@ -79,22 +126,25 @@ def request(port, path, *, key=CLIENT_KEY, method="GET", data=None):
     try:
         connection.request(method, path, body=data, headers=headers)
         response = connection.getresponse()
-        return response.status, {name.lower(): value for name, value in response.getheaders()}, json.loads(response.read())
+        body = response.read()
+        return response.status, {name.lower(): value for name, value in response.getheaders()}, body if raw else json.loads(body)
     finally:
         connection.close()
 
 
 class Stream:
-    def __init__(self, port, path, node, model):
+    def __init__(self, port, path, node, model, delay=None):
         payload, self.terminal = PROTOCOLS[path]
         self.path = path
         self.tag = uuid4().hex
         self.model = model
         self.connection = HTTPConnection("127.0.0.1", port, timeout=12)
         try:
-            self.connection.request("POST", path, json.dumps(dict(
-                payload, model=model, stream=True, verification_tag=self.tag,
-            )), {"Authorization": f"Bearer {CLIENT_KEY}", "Content-Type": "application/json"})
+            data = dict(payload, model=model, stream=True, verification_tag=self.tag)
+            if delay is not None:
+                data["fixture_delay"] = delay
+            self.connection.request("POST", path, json.dumps(data),
+                                    {"Authorization": f"Bearer {CLIENT_KEY}", "Content-Type": "application/json"})
             self.response = self.connection.getresponse()
             assert self.response.status == 200, self.response.status
             assert self.response.getheader("X-OrbiGate-Node") == node, self.response.getheaders()
@@ -137,6 +187,13 @@ timeout_secs = 10
 name = "verification"
 api_key_env = "ORBIGATE_GATEWAY_API_KEY"
 models = ["blue"]
+tenant = "verification"
+[access.tenants.verification]
+[access.model_prices.blue]
+currency = "CNY"
+input_micros_per_million = 1000000
+cached_input_micros_per_million = 500000
+output_micros_per_million = 2000000
 [observability]
 metrics_listen = "0.0.0.0:9090"
 archive_dir = "/var/lib/orbigate"
@@ -160,6 +217,8 @@ listen = "0.0.0.0:9091"
                         ORBIGATE_HTTP_PORT="0", ORBIGATE_ADMIN_PORT_A="0", ORBIGATE_ADMIN_PORT_B="0",
                         ORBIGATE_METRICS_PORT_A="0", ORBIGATE_METRICS_PORT_B="0")
         self.env.pop("ORBIGATE_UPSTREAM_API_KEY", None)
+        self.env.pop("ORBIGATE_CREDENTIAL_KEY", None)
+        self.baseline = baseline
         self.candidate = candidate
 
     def compose(self, *args, command=None):
@@ -189,7 +248,8 @@ listen = "0.0.0.0:9091"
         return next(row for row in rows if row["pxname"] == "gateway" and row["svname"] == node)
 
     def admin(self, node, path="/config", **options):
-        return request(self.port("gateway-" + node, 9091), "/v1/admin" + path, key=ADMIN_KEY, **options)
+        options.setdefault("key", ADMIN_KEY)
+        return request(self.port("gateway-" + node, 9091), "/v1/admin" + path, **options)
 
     def wait_node(self, node, revision):
         def active():
@@ -205,8 +265,9 @@ listen = "0.0.0.0:9091"
         self.state("b" if node == "a" else "a", "drain")
 
     def probe(self, node, model):
-        code, headers, body = request(self.proxy, "/v1/models")
-        return code == 200 and headers.get("x-orbigate-node") == node and body["data"][0]["id"] == model
+        code, headers, body = request(self.proxy, "/v1/models", raw=True)
+        return (code == 200 and headers.get("x-orbigate-node") == node
+                and json.loads(body)["data"][0]["id"] == model)
 
     def arm(self, node, model):
         self.only(node)
@@ -224,24 +285,64 @@ listen = "0.0.0.0:9091"
         code, _, archive = self.admin(peer, f"/logs/{stream.request_id}/exchange")
         return code == 200 and log["model"] == stream.model and archive["archive_state"] == "complete"
 
-    def roll(self, node):
-        streams = self.arm(node, "blue")
+    def seed(self):
+        self.only("a")
+        code, headers, _ = request(self.proxy, "/v1/chat/completions", method="POST",
+                                   data={"messages": MESSAGES, "model": "blue", "stream": False,
+                                         "verification_tag": uuid4().hex})
+        assert code == 200, code
+        self.baseline_request = headers["x-request-id"]
+        path = f"/logs/{self.baseline_request}"
+        eventually("pre-upgrade log and archive", lambda:
+                   self.admin("a", path)[0] == self.admin("a", path + "/exchange")[0] == 200)
+        snapshot = self.snapshot("a")
+        assert snapshot["log"]["usage"] == {"input": 8, "input_cache_hit": 2, "output": 3}
+        assert snapshot["usage"] == (8, 2, 3, 13), snapshot["usage"]
+        return snapshot
+
+    def snapshot(self, node):
+        path = f"/logs/{self.baseline_request}"
+        code, _, log = self.admin(node, path)
+        assert code == 200, code
+        code, _, archive = self.admin(node, path + "/exchange")
+        assert code == 200 and archive["archive_state"] == "complete", archive
+        assert len(archive["stages"]) == 4, archive["stages"]
+        bodies = {}
+        for leg in archive["stages"]:
+            code, _, body = self.admin(node, path + "/bodies/" + leg, raw=True)
+            assert code == 200 and body, leg
+            bodies[leg] = sha256(body).hexdigest()
+        query = urlencode({"tenant": "verification", "client": "verification", "model": "blue",
+                           "period": "month", "at_ms": log["started_unix_ms"]})
+        code, _, usage = self.admin(node, "/usage?" + query)
+        assert code == 200 and len(usage["usage"]) == 1, usage
+        row = usage["usage"][0]
+        return {"log": log, "archive": archive, "bodies": bodies,
+                "usage": tuple(row[field] for field in
+                               ("input_tokens", "input_cache_hit_tokens", "output_tokens", "cost_micros"))}
+
+    def backup(self):
+        return self.compose("exec", "-T", "postgres", "pg_dump", "-U", "orbigate",
+                            "--no-owner", "--no-privileges", "orbigate")
+
+    def roll(self, node, image, model, revision):
+        streams = self.arm(node, model)
         peer = self.drain(node)
-        assert self.probe(peer, "blue")
+        assert self.probe(peer, model)
         assert int(self.stats(node)["scur"]) == len(streams)
         for stream in streams:
             stream.finish(True)
             eventually("completed stream log and archive", lambda: self.archive_visible(peer, stream))
         eventually(f"node {node} drained", lambda: self.stats(node)["scur"] == "0")
-        self.env[f"ORBIGATE_IMAGE_{node.upper()}"] = self.candidate
+        self.env[f"ORBIGATE_IMAGE_{node.upper()}"] = image
         stop = Event()
         probes = []
 
         def sample_peer():
             while not stop.is_set():
                 try:
-                    probes.append(self.probe(peer, "blue"))
-                except (OSError, HTTPException):
+                    probes.append(self.probe(peer, model))
+                except (OSError, HTTPException, ValueError, KeyError, IndexError):
                     probes.append(False)
                 stop.wait(0.2)
 
@@ -255,8 +356,39 @@ listen = "0.0.0.0:9091"
             stop.set()
             monitor.join()
         assert probes and all(probes), probes
-        self.wait_node(node, 1)
-        print(f"Update {node}: 3/3 established SSE completed with archives; {len(probes)}/{len(probes)} replacement probes succeeded on {peer}", flush=True)
+        self.wait_node(node, revision)
+        self.only(node)
+        assert self.probe(node, model)
+        print(f"{node} loaded {image}: 3/3 established SSE completed with archives; "
+              f"{len(probes)}/{len(probes)} replacement probes succeeded on {peer}", flush=True)
+
+    def restore_backup(self, backup):
+        database = "orbigate_rollback"
+        self.compose("exec", "-T", "postgres", "createdb", "-U", "orbigate", database)
+        self.compose("exec", "-T", "postgres", "psql", "-X", "-U", "orbigate", "-d", database,
+                     "-v", "ON_ERROR_STOP=1", "--single-transaction", command=backup + "\n")
+        streams = self.arm("a", "green")
+        self.state("a", "drain")
+        for stream in streams:
+            stream.finish(True)
+            eventually("candidate archive persisted before cutover", lambda: self.archive_visible("a", stream))
+        for node in "ab":
+            eventually(f"node {node} drained", lambda: self.stats(node)["scur"] == "0")
+
+        # Both gateways must stop serving before moving to a different database snapshot.
+        self.compose("stop", "gateway-a", "gateway-b")
+        self.env["ORBIGATE_DATABASE_URL"] = self.env["ORBIGATE_DATABASE_URL"].replace(
+            "/orbigate?", f"/{database}?", 1)
+        self.env.update(ORBIGATE_IMAGE_A=self.baseline, ORBIGATE_IMAGE_B=self.baseline)
+        self.compose("up", "-d", "--no-build", "--no-deps", "--wait", "gateway-a", "gateway-b")
+        for node in "ab":
+            self.wait_node(node, 1)
+            self.only(node)
+            assert self.probe(node, "blue")
+        original_revision = self.compose("exec", "-T", "postgres", "psql", "-X", "-U", "orbigate",
+                                         "-d", "orbigate", "-Atc", "SELECT MAX(revision) FROM orbigate_config_revisions")
+        assert original_revision == "2", "rollback changed the candidate database"
+        print("Database cutover: 3/3 established SSE completed before the switch to the restored backup.", flush=True)
 
     def sync(self):
         streams = self.arm("b", "blue")
@@ -264,6 +396,8 @@ listen = "0.0.0.0:9091"
         assert status == 200
         active["config"]["upstream"]["model"] = "green"
         active["config"]["access"]["clients"][0]["models"] = ["green"]
+        prices = active["config"]["access"]["model_prices"]
+        prices["green"] = prices.pop("blue")
         status, _, changed = self.admin("a", method="PUT",
                                         data={"expected_revision": active["revision"], "config": active["config"]})
         assert status == 200 and changed["revision"] == 2, changed
@@ -315,7 +449,7 @@ listen = "0.0.0.0:9091"
             stream.finish(True)
         for stream in [*streams, survivor, *fresh]:
             _, _, calls = request(self.fixture, "/count?" + urlencode({"tag": stream.tag}))
-            assert calls == {"calls": 1}, calls
+            assert calls["calls"] == 1, calls
         self.compose("start", "gateway-a")
         self.wait_node("a", 2)
         self.only("a")
@@ -329,16 +463,28 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--baseline", required=True, help="locally built pre-upgrade gateway image")
     parser.add_argument("--candidate", required=True, help="locally built replacement gateway image")
+    parser.add_argument("--restore-database-on-rollback", action="store_true",
+                        help="restore a pre-upgrade database for rollback across incompatible migrations")
     args = parser.parse_args()
     with TemporaryDirectory(prefix="orbigate-ha-test-") as directory:
         lab = Lab(Path(directory), args.baseline, args.candidate)
         try:
             lab.connect()
-            lab.roll("a")
-            lab.roll("b")
+            before = lab.seed()
+            backup = lab.backup() if args.restore_database_on_rollback else None
+            for node in "ab":
+                lab.roll(node, lab.candidate, "blue", 1)
+            assert lab.snapshot("b") == before, "pre-upgrade data changed after upgrade"
             lab.sync()
             lab.graceful()
             lab.failover()
+            if backup is not None:
+                lab.restore_backup(backup)
+            else:
+                for node in "ab":
+                    lab.roll(node, lab.baseline, "green", 2)
+            assert lab.snapshot("b") == before, "pre-upgrade data changed after rollback"
+            print("Verified the pre-upgrade log, four archive bodies, token categories, and cost on both images.", flush=True)
         except Exception:
             print(lab.compose("logs", "--tail", "20"), file=sys.stderr)
             raise
@@ -348,8 +494,9 @@ def main():
 
 if __name__ == "__main__":
     if sys.argv[1:] == ["--fixture"]:
-        with ThreadingHTTPServer(("0.0.0.0", 8000), Fixture) as fixture:
+        with FixtureServer(("0.0.0.0", 8000), Fixture) as fixture:
             fixture.calls = {}
+            fixture.finished = set()
             fixture.serve_forever()
     else:
         main()

@@ -6,6 +6,13 @@ const states = {complete: "complete", partial: "partial", not_attempted: "notAtt
   queued: "archiveQueued", metadata_only: "metadataOnly", failed: "archiveFailed"};
 const baseLegs = ["client_request", "upstream_request", "upstream_response", "client_response"];
 const legNames = ["clientRequest", "upstreamRequest", "upstreamResponse", "clientResponse"];
+const roles = [["viewer", "roleViewer"], ["editor", "roleEditor"], ["archive", "roleArchive"], ["credentials", "roleCredentials"]];
+const auditActions = {
+  "operator.create": "addOperator", "operator.revoke": "revokeOperator", "config.publish": "publishNewRevision",
+  "credential.create": "addCredential", "credential.revoke": "retireCredential", "archive.manifest": "readArchiveManifest",
+  "archive.body": "readArchiveBody", "node.stage": "saveNodeSettings", "node.discard": "discardPendingSettings",
+  "upstream.probe": "upstreamProbe",
+};
 const protocolName = (name) => ({chat_completions: "Chat Completions", responses: "Responses", messages: "Messages"}[name] || name);
 const outcomes = {
   success: "success", upstream_timeout: "upstreamTimeout",
@@ -165,10 +172,10 @@ export function operationPages(ctx) {
     const path = requestPath(id);
     const [record, manifest] = await Promise.all([
       ctx.api(path),
-      ctx.api(path + "/exchange").catch((error) => {
+      ctx.can("archive") ? ctx.api(path + "/exchange").catch((error) => {
         if (error.status === 404) return null;
         throw error;
-      }),
+      }) : null,
     ]);
     if (!view.current()) return;
     const usage = record.usage || {};
@@ -181,9 +188,9 @@ export function operationPages(ctx) {
       [t("inputCacheHit"), num(usage.input_cache_hit)], [t("output"), num(usage.output)]]),
     el("p", (record.usage_final ? t("finalUsage") : t("missingFinalUsage")) +
       (record.usage_event_limit ? " " + t("usageEventLimit") : ""), "muted")),
-    tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
+    tokenDistribution(usage), card(t("upstreamAttempts"), grid([t("attempt"), t("instance"), t("providerModelId"), t("httpStatus"), t("upstreamHeaderTime"), t("outcome")],
       (record.upstream_attempts || []).map((item, index) =>
-        [index + 1, item.upstream, item.status, duration(item.header_seconds), outcomeName(item.outcome)]))));
+        [index + 1, item.upstream, item.upstream_model, item.status, duration(item.header_seconds), outcomeName(item.outcome)]))));
     if (!manifest) {
       view.main.append(card(t("httpArchive"), el("p", t("archiveStatus", {state: archiveState(record.archive_state)}), "muted")));
       return;
@@ -338,7 +345,10 @@ export function operationPages(ctx) {
 
   async function system(view) {
     view.heading(t("systemAndNodes"), refresh());
-    const [nodes, settings] = await Promise.all([ctx.refreshNodes(), ctx.api("/system")]);
+    const owner = ctx.can("owner");
+    const [nodes, settings, operators, audit] = await Promise.all([
+      ctx.refreshNodes(), ctx.api("/system"), owner ? ctx.api("/operators") : null, owner ? ctx.api("/audit") : null,
+    ]);
     if (!view.current()) return;
     const edit = button(t("editNodeSettings"), () => settingsEditor(settings.pending || settings.active), "primary");
     edit.disabled = !settings.editable;
@@ -348,12 +358,49 @@ export function operationPages(ctx) {
         ctx.closeDrawer();
         await ctx.navigate();
       }, {label: t("confirmDiscard")})) : null;
-    view.main.append(card(t("clusterNodes"), nodeGrid(nodes)), card(null, cardHead(t("currentNodeSettings"), edit, discard),
+    view.main.append(card(t("clusterNodes"), nodeGrid(nodes)), card(null, cardHead(t("currentNodeSettings"), owner ? edit : null, owner ? discard : null),
       settings.failure ? el("p", t("nodeSettingsStartFailed"), "notice error") : null,
       settings.pending ? el("p", t("settingsAwaitRestart"), "notice") : null,
       settings.editable ? null : el("p", t("settingsStorageRequired"), "muted"),
       grid([t("setting"), t("activeValue"), t("pendingRestart")], Object.entries(settingsLabels).map(([key, label]) =>
         [t(label), settings.active[key], settings.pending?.[key]]))));
+    if (owner) {
+      view.main.append(card(null, cardHead(t("operatorAccounts"), button(t("addOperator"), addOperator, "primary")),
+        grid([t("name"), t("operatorRole"), t("status"), t("actions")], operators.operators.map((operator) => [
+          operator.name, t(roles.find(([role]) => role === operator.role)[1]),
+          tag(operator.disabled ? t("retired") : t("available"), operator.disabled ? "" : "ok"),
+          operator.disabled ? null : button(t("revokeOperator"), () => ctx.drawer(t("revokeOperator"),
+            [el("p", t("revokeOperatorHelp", {name: operator.name}))], async () => {
+              await ctx.request("/operators/" + encodeURIComponent(operator.id), {method: "DELETE"});
+              ctx.closeDrawer();
+              await ctx.navigate();
+            }, {label: t("revokeOperator")}), "text-button danger"),
+        ]))),
+        card(t("adminAudit"), grid([t("time"), t("operator"), t("actions"), t("auditSubject"), t("httpStatus")],
+          audit.events.map((event) => [
+            time(Date.parse(event.occurred_at)), event.actor,
+            Object.hasOwn(auditActions, event.action) ? t(auditActions[event.action]) : event.action,
+            event.subject, event.status ?? t("auditPending"),
+          ]))));
+    }
+  }
+
+  function addOperator() {
+    ctx.drawer(t("addOperator"), [
+      field("name", t("name"), {required: true}),
+      field("role", t("operatorRole"), {choices: roles.map(([role, label]) => [role, t(label)]), required: true}),
+      el("p", t("operatorRolesHelp"), "muted"),
+    ], async (form, feedback, body) => {
+      const input = read(form);
+      const {key} = await ctx.api("/operators", {method: "POST", data: {name: input.get("name"), role: input.get("role")}});
+      form.querySelector('button[type="submit"]').remove();
+      body.replaceChildren(feedback, el("p", t("operatorKeyHelp")), el("pre", key, "code"),
+        button(t("copyKey"), async () => {
+          try { await navigator.clipboard.writeText(key); ctx.notify(t("keyCopied"), false, feedback); }
+          catch { ctx.notify(t("copyFailed"), true, feedback); }
+        }),
+        button(t("done"), () => { ctx.closeDrawer(); ctx.navigate(); }, "primary"));
+    }, {label: t("addOperator")});
   }
 
   return {overview, requests, usage, system};
