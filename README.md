@@ -1,0 +1,176 @@
+# OrbiGate
+
+<div align="center">
+  <img src="assets/orbigate-logo.svg" alt="OrbiGate logo" width="180" />
+  <h1>OrbiGate</h1>
+  <p><strong>One Gateway. Many Models. Unified Control.</strong></p>
+  <p>一个网关，连接多种模型，统一管理 AI 服务。</p>
+</div>
+
+[English](#english) | [简体中文](#简体中文)
+
+---
+
+## English
+
+OrbiGate is an open-source, Rust-based AI Gateway and management platform. It aims to provide a unified entry point for model providers and self-hosted inference services, with routing, access control, traffic governance, and observability.
+
+> **Project status:** Early development. The capabilities below describe the intended direction; they are not all implemented yet.
+
+### Goals
+
+- Provide a consistent API for AI applications.
+- Route requests across model providers and inference instances.
+- Support API-key authentication and tenant-aware access control.
+- Add resilience controls such as timeouts, retries, fallbacks, and circuit breaking.
+- Expose operational metrics and structured traces.
+- Keep the core small, modular, and maintainable.
+
+### Planned capabilities
+
+| Area | Planned capabilities | Status |
+|---|---|---|
+| Gateway API | OpenAI-compatible chat and model endpoints; streaming | Planned |
+| Providers | Hosted providers and self-hosted inference endpoints | Planned |
+| Routing | Model selection, load balancing, health-aware routing | Planned |
+| Resilience | Timeouts, retries, fallback, circuit breaking | Planned |
+| Access | API keys, tenants, quotas, rate limits | Planned |
+| Observability | Prometheus metrics, tracing, usage records | Planned |
+| Management | Provider, model, route, and tenant management APIs | Planned |
+
+### Initial technology direction
+
+- Rust (stable toolchain)
+- Tokio
+- Axum / Hyper
+- Serde
+- PostgreSQL (planned for persistent configuration and usage data)
+- Prometheus and `tracing` (planned for observability)
+
+Dependencies will be introduced when the corresponding feature is implemented. Avoid adding infrastructure before it is needed.
+
+### Quick start
+
+Requirements: a current stable Rust toolchain.
+
+```bash
+cargo run
+```
+
+The initial scaffold exposes:
+
+- `GET /healthz` — process health check
+
+The default listen address is `127.0.0.1:8080`. Set `ORBIGATE_LISTEN` to override it, for example:
+
+```bash
+ORBIGATE_LISTEN=0.0.0.0:8080 cargo run
+```
+
+### Development
+
+```bash
+cargo fmt --check
+cargo check
+cargo test
+```
+
+See [Development](docs/development.md) and [Architecture](docs/architecture.md).
+
+### Roadmap
+
+1. Establish the HTTP server, health endpoint, and configuration loading.
+2. Implement an OpenAI-compatible API and streaming response path.
+3. Add provider adapters and model-instance routing.
+4. Add authentication, tenant isolation, and traffic controls.
+5. Add persistence, metrics, tracing, and management APIs.
+6. Evaluate advanced routing, including consistent hashing for prefix-cache affinity.
+
+### Contributing
+
+Issues and pull requests are welcome. Please keep changes focused, include tests for behavior changes, and run formatting, checks, and tests before opening a pull request.
+
+### License
+
+License selection is pending. No license grant is made by this initial scaffold.
+
+---
+
+## 简体中文
+
+OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平台，目标是为托管模型供应商和自部署推理服务提供统一接入入口，并逐步提供模型路由、访问控制、流量治理和可观测能力。
+
+> **项目状态：** 初始开发阶段。下列能力是项目规划，不代表已经实现。
+
+### 项目目标
+
+- 为 AI 应用提供统一的模型访问 API。
+- 在不同模型供应商和推理实例之间进行请求路由。
+- 支持 API Key 认证及租户级访问控制。
+- 提供超时、重试、故障转移和熔断等可靠性能力。
+- 暴露运行指标和结构化追踪信息。
+- 保持核心实现简洁、模块化、易维护。
+
+### 规划能力
+
+| 领域 | 规划能力 | 状态 |
+|---|---|---|
+| 网关 API | OpenAI 兼容接口、流式响应 | 规划中 |
+| Provider | 云端供应商及自部署推理服务适配 | 规划中 |
+| 路由 | 模型选择、负载均衡、健康路由 | 规划中 |
+| 可靠性 | 超时、重试、Fallback、熔断 | 规划中 |
+| 访问控制 | API Key、租户、配额、限流 | 规划中 |
+| 可观测性 | Prometheus 指标、Tracing、用量记录 | 规划中 |
+| 管理能力 | 供应商、模型、路由和租户管理 API | 规划中 |
+
+### 初始技术方向
+
+- Rust Stable
+- Tokio
+- Axum / Hyper
+- Serde
+- PostgreSQL（规划用于持久化配置和用量数据）
+- Prometheus 与 `tracing`（规划用于可观测性）
+
+按功能实际需要逐步引入依赖，避免提前增加不必要的基础设施。
+
+### 快速开始
+
+需要安装当前稳定版 Rust 工具链。
+
+```bash
+cargo run
+```
+
+初始脚手架提供：
+
+- `GET /healthz`：进程健康检查
+
+默认监听地址为 `127.0.0.1:8080`，可通过 `ORBIGATE_LISTEN` 环境变量覆盖。
+
+### 开发检查
+
+```bash
+cargo fmt --check
+cargo check
+cargo test
+```
+
+详见 [开发指南](docs/development.md) 和 [架构说明](docs/architecture.md)。
+
+### 开发路线
+
+1. 建立 HTTP 服务、健康检查和配置加载。
+2. 实现 OpenAI 兼容 API 及流式响应。
+3. 增加 Provider 适配与模型实例路由。
+4. 增加认证、租户隔离和流量治理。
+5. 增加持久化、指标、Tracing 和管理 API。
+6. 评估一致性哈希等高级路由能力，用于 Prefix Cache 亲和性。
+
+### 贡献
+
+欢迎提交 Issue 和 Pull Request。请保持改动聚焦，为行为变更补充测试，并在提交 PR 前运行格式检查、编译检查和测试。
+
+### 许可证
+
+许可证尚待项目维护者确认。本初始脚手架不授予任何额外许可。
