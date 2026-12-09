@@ -24,6 +24,9 @@ services:
       ORBIGATE_ADMIN_API_KEY: ${ORBIGATE_ADMIN_API_KEY:?Set ORBIGATE_ADMIN_API_KEY}
       ORBIGATE_GATEWAY_API_KEY: ${ORBIGATE_GATEWAY_API_KEY:?Set ORBIGATE_GATEWAY_API_KEY}
       ORBIGATE_UPSTREAM_API_KEY:
+      ORBIGATE_CREDENTIAL_KEY:
+      ORBIGATE_NODE_ID: gateway
+      ORBIGATE_NODE_STATE_DIR: /var/lib/orbigate/settings
     volumes:
       - ${ORBIGATE_CONFIG_FILE:-./config/container.toml}:/etc/orbigate/config.toml:ro
       - archive:/var/lib/orbigate

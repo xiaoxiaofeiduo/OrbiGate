@@ -20,7 +20,9 @@ use sha2::{Digest, Sha256};
 use tracing_subscriber::EnvFilter;
 use url::Url;
 
-#[derive(Default, Deserialize)]
+use crate::credentials::Kind;
+
+#[derive(Clone, Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct Config {
     pub(crate) server: ServerConfig,
@@ -33,7 +35,7 @@ pub(crate) struct Config {
     pub(crate) management: Option<ManagementConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ManagementConfig {
     pub(crate) listen: SocketAddr,
@@ -61,10 +63,12 @@ impl Default for ManagementConfig {
     }
 }
 
+#[derive(Clone)]
 pub(crate) struct CredentialScope {
     upstream: HashSet<String>,
     clients: HashSet<String>,
     admin_digest: [u8; 32],
+    pub(crate) managed: BTreeMap<String, (Kind, String)>,
 }
 
 impl ManagementConfig {
@@ -94,12 +98,14 @@ impl ManagementConfig {
                 .access
                 .clients
                 .iter()
-                .map(|client| client.api_key_env.clone()),
+                .filter_map(|client| client.api_key_env.clone()),
         );
         if self.database_url_env == self.api_key_env
-            || upstream
-                .union(&clients)
-                .any(|name| name == &self.database_url_env || name == &self.api_key_env)
+            || upstream.union(&clients).any(|name| {
+                name == &self.database_url_env
+                    || name == &self.api_key_env
+                    || name == "ORBIGATE_CREDENTIAL_KEY"
+            })
             || !upstream.is_disjoint(&clients)
         {
             return Err("management, PostgreSQL, upstream, and gateway clients require separate credential references".into());
@@ -108,11 +114,33 @@ impl ManagementConfig {
             upstream,
             clients,
             admin_digest: Sha256::digest(admin_key.as_bytes()).into(),
+            managed: BTreeMap::new(),
         })
     }
 }
 
 impl CredentialScope {
+    pub(crate) fn environment(&self, kind: Kind) -> Vec<serde_json::Value> {
+        let mut names: Vec<_> = match kind {
+            Kind::Upstream => &self.upstream,
+            Kind::Client => &self.clients,
+        }
+        .iter()
+        .collect();
+        names.sort();
+        names.into_iter().map(|name| serde_json::json!({
+            "name": name, "configured": std::env::var(name).is_ok_and(|value| !value.is_empty()),
+        })).collect()
+    }
+
+    fn managed_key(&self, id: &str, kind: Kind) -> Result<String, String> {
+        self.managed
+            .get(id)
+            .filter(|(role, _)| *role == kind)
+            .map(|(_, value)| value.clone())
+            .ok_or_else(|| format!("credential {id} is unavailable for {}", kind.as_str()))
+    }
+
     fn check(&self, name: &str, upstream: bool) -> Result<(), String> {
         let allowed = if upstream {
             &self.upstream
@@ -127,7 +155,7 @@ impl CredentialScope {
         Ok(())
     }
 
-    fn check_value(&self, value: &str) -> Result<(), String> {
+    pub(crate) fn check_value(&self, value: &str) -> Result<(), String> {
         if self.admin_digest == <[u8; 32]>::from(Sha256::digest(value.as_bytes())) {
             return Err(
                 "gateway and upstream credentials must be separate from the management key".into(),
@@ -164,7 +192,7 @@ impl Default for ResilienceConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ObservabilityConfig {
     pub(crate) metrics_listen: Option<SocketAddr>,
@@ -225,7 +253,9 @@ struct TenantConfig {
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
     name: String,
-    api_key_env: String,
+    api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_id: Option<String>,
     models: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tenant: Option<String>,
@@ -244,15 +274,26 @@ impl AccessConfig {
         let tenants = self.load_tenants(pool, quota_usage)?;
         let mut clients = Vec::with_capacity(self.clients.len());
         for client in &self.clients {
-            if let Some(scope) = scope {
-                scope.check(&client.api_key_env, false)?;
-            }
-            let key = optional_env(&client.api_key_env)?.ok_or_else(|| {
-                format!(
-                    "{} must be set for gateway client {}",
-                    client.api_key_env, client.name
-                )
-            })?;
+            let key = match (&client.api_key_env, &client.credential_id) {
+                (Some(env), None) => {
+                    if let Some(scope) = scope {
+                        scope.check(env, false)?;
+                    }
+                    optional_env(env)?.ok_or_else(|| {
+                        format!("{env} must be set for gateway client {}", client.name)
+                    })?
+                }
+                (None, Some(id)) => scope
+                    .ok_or("managed credentials require PostgreSQL management")?
+                    .managed_key(id, Kind::Client)?,
+                _ => {
+                    return Err(format!(
+                        "gateway client {} needs exactly one credential",
+                        client.name
+                    )
+                    .into())
+                }
+            };
             if let Some(scope) = scope {
                 scope.check_value(&key)?;
             }
@@ -382,7 +423,7 @@ fn valid_currency(currency: &str) -> bool {
     currency.len() == 3 && currency.bytes().all(|byte| byte.is_ascii_uppercase())
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub(crate) struct ServerConfig {
     pub(crate) listen: SocketAddr,
@@ -398,10 +439,62 @@ impl Default for ServerConfig {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct LoggingConfig {
     level: String,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NodeSettings {
+    listen: SocketAddr,
+    admin_listen: SocketAddr,
+    metrics_listen: Option<SocketAddr>,
+    log_level: String,
+    shutdown_timeout_secs: NonZeroU16,
+    archive_dir: Option<PathBuf>,
+    archive_retention_days: NonZeroU64,
+    archive_max_bytes: NonZeroU64,
+    log_retention_days: Option<NonZeroU16>,
+    body_retention_days: Option<NonZeroU16>,
+    config_sync_interval_secs: NonZeroU16,
+}
+
+impl NodeSettings {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if [
+            Some(self.listen),
+            Some(self.admin_listen),
+            self.metrics_listen,
+        ]
+        .into_iter()
+        .flatten()
+        .any(|addr| addr.port() == 0)
+        {
+            return Err("node listeners must use nonzero ports".into());
+        }
+        if self.listen == self.admin_listen
+            || self
+                .metrics_listen
+                .is_some_and(|addr| addr == self.listen || addr == self.admin_listen)
+        {
+            return Err("node listeners must use distinct socket addresses".into());
+        }
+        EnvFilter::try_new(&self.log_level)
+            .map_err(|error| format!("invalid logging.level: {error}"))?;
+        self.observability().archive()?;
+        Ok(())
+    }
+
+    fn observability(&self) -> ObservabilityConfig {
+        ObservabilityConfig {
+            metrics_listen: self.metrics_listen,
+            archive_dir: self.archive_dir.clone(),
+            archive_retention_days: self.archive_retention_days,
+            archive_max_bytes: self.archive_max_bytes,
+        }
+    }
 }
 
 impl Default for LoggingConfig {
@@ -414,7 +507,7 @@ impl Default for LoggingConfig {
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct UpstreamConfig {
+pub(crate) struct UpstreamConfig {
     name: Option<String>,
     base_url: Url,
     anthropic_base_url: Option<Url>,
@@ -424,6 +517,10 @@ struct UpstreamConfig {
     protocols: Option<Vec<Protocol>>,
     timeout_secs: NonZeroU64,
     api_key_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    without_credential: bool,
     #[serde(skip)]
     api_key: Option<String>,
 }
@@ -447,16 +544,30 @@ impl UpstreamConfig {
         {
             return Err("upstream models must not be blank".into());
         }
+        if self.protocols.as_ref().is_some_and(|protocols| {
+            protocols.is_empty()
+                || protocols.len() > Protocol::ALL.len()
+                || protocols.iter().collect::<HashSet<_>>().len() != protocols.len()
+        }) {
+            return Err("upstream protocols must be nonempty and unique".into());
+        }
         Ok(())
     }
 
-    fn build(
+    pub(crate) fn build(
         self,
         scope: Option<&CredentialScope>,
     ) -> Result<(UpstreamInstance, Option<String>), Box<dyn Error>> {
+        self.validate()?;
         let name = self.name.unwrap_or_else(|| "default".into());
-        let key = match self.api_key_env {
-            Some(env) => {
+        if self.without_credential && (self.api_key_env.is_some() || self.credential_id.is_some()) {
+            return Err("an upstream without credentials cannot also specify a credential".into());
+        }
+        let key = match (self.api_key_env, self.credential_id) {
+            (Some(_), Some(_)) => {
+                return Err("an upstream can reference only one credential".into())
+            }
+            (Some(env), None) => {
                 if let Some(scope) = scope {
                     scope.check(&env, true)?;
                 }
@@ -465,7 +576,12 @@ impl UpstreamConfig {
                 validate_key(&env, &key)?;
                 Some(key)
             }
-            None => self.api_key,
+            (None, Some(id)) => Some(
+                scope
+                    .ok_or("managed credentials require PostgreSQL management")?
+                    .managed_key(&id, Kind::Upstream)?,
+            ),
+            (None, None) => self.api_key,
         };
         if let (Some(scope), Some(key)) = (scope, key.as_deref()) {
             scope.check_value(key)?;
@@ -496,6 +612,36 @@ impl UpstreamConfig {
 }
 
 impl Config {
+    pub(crate) fn node_settings(&self) -> Option<NodeSettings> {
+        let management = self.management.as_ref()?;
+        Some(NodeSettings {
+            listen: self.server.listen,
+            admin_listen: management.listen,
+            metrics_listen: self.observability.metrics_listen,
+            log_level: self.logging.level.clone(),
+            shutdown_timeout_secs: self.server.shutdown_timeout_secs,
+            archive_dir: self.observability.archive_dir.clone(),
+            archive_retention_days: self.observability.archive_retention_days,
+            archive_max_bytes: self.observability.archive_max_bytes,
+            log_retention_days: management.log_retention_days,
+            body_retention_days: management.body_retention_days,
+            config_sync_interval_secs: management.config_sync_interval_secs,
+        })
+    }
+
+    pub(crate) fn apply_node_settings(&mut self, settings: &NodeSettings) {
+        if let Some(management) = self.management.as_mut() {
+            self.server.listen = settings.listen;
+            self.server.shutdown_timeout_secs = settings.shutdown_timeout_secs;
+            self.logging.level = settings.log_level.clone();
+            self.observability = settings.observability();
+            management.listen = settings.admin_listen;
+            management.log_retention_days = settings.log_retention_days;
+            management.body_retention_days = settings.body_retention_days;
+            management.config_sync_interval_secs = settings.config_sync_interval_secs;
+        }
+    }
+
     pub(crate) fn load() -> Result<Self, Box<dyn Error>> {
         let listen = optional_env("ORBIGATE_LISTEN")?;
         let api_key = optional_env("ORBIGATE_UPSTREAM_API_KEY")?;
@@ -530,7 +676,10 @@ impl Config {
 
         validate_sources(config.upstream.as_ref(), &config.upstreams)?;
         if let Some(upstream) = &mut config.upstream {
-            if upstream.api_key_env.is_none() {
+            if upstream.api_key_env.is_none()
+                && upstream.credential_id.is_none()
+                && !upstream.without_credential
+            {
                 if let Some(key) = &api_key {
                     validate_key("ORBIGATE_UPSTREAM_API_KEY", key)?;
                 }
@@ -564,6 +713,21 @@ impl Config {
 }
 
 impl RoutingConfig {
+    pub(crate) fn credential_ids(&self) -> Vec<String> {
+        self.upstream
+            .iter()
+            .chain(&self.upstreams)
+            .filter_map(|source| source.credential_id.as_ref())
+            .chain(
+                self.access
+                    .clients
+                    .iter()
+                    .filter_map(|client| client.credential_id.as_ref()),
+            )
+            .cloned()
+            .collect()
+    }
+
     pub(crate) fn build(
         self,
         scope: Option<&CredentialScope>,
@@ -571,7 +735,12 @@ impl RoutingConfig {
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
         validate_sources(self.upstream.as_ref(), &self.upstreams)?;
         let sources = match self.upstream {
-            Some(mut upstream) if scope.is_some() && upstream.api_key_env.is_none() => {
+            Some(mut upstream)
+                if scope.is_some()
+                    && upstream.api_key_env.is_none()
+                    && upstream.credential_id.is_none()
+                    && !upstream.without_credential =>
+            {
                 if let Some(key) = optional_env("ORBIGATE_UPSTREAM_API_KEY")? {
                     if let Some(scope) = scope {
                         scope.check("ORBIGATE_UPSTREAM_API_KEY", true)?;

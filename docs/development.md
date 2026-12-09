@@ -178,15 +178,16 @@ To update settings, retrieve the active revision, edit its `config` object, and 
 
 Open `http://127.0.0.1:9091/admin/` on the default management listener and enter the management key. The page keeps the key in memory for the current session. The API and report bodies require the key.
 
-- **Configuration and revisions** — Compare the draft or a historical revision with the active configuration. Edit model prices or the full JSON draft, validate it, then publish. To restore a historical configuration, load it into the draft, validate, and publish it as a new revision.
-- **Request investigation** — Open a recent log or enter an `x-request-id`. Review upstream attempts and preview the first 64 KiB of an archived body. The per-leg API serves the full body.
-- **Usage and cost** — Query token categories, costs, and unpriced requests by tenant and calendar period.
+- **Configuration and revisions** — Edit upstreams, routing, client access, tenant quotas, and per-model prices through forms. Test an upstream before publishing. Review the draft diff, validate, and publish it. To restore a revision, load it into the draft, validate, and publish it as a new revision.
+- **Request investigation** — Filter the request list or enter an `x-request-id`. Review classified Token usage, upstream attempts, and each archived HTTP leg. Preview the first 64 KiB or download the original archived bytes.
+- **Usage and cost** — Query Token categories, pricing coverage, costs by currency, and interrupted streams by tenant, client, model, and UTC calendar period.
+- **System and nodes** — Review node heartbeats and revisions. Stage listener, logging, shutdown, synchronization, and retention settings for the current node, then restart it using the deployment procedure.
 
-The startup TOML's client and upstream credential references define which environment variables the management API may use. Add pre-provisioned references via `management.client_key_envs` and `management.upstream_key_envs` if they are needed after startup. PostgreSQL stores the references and configuration revisions. The gateway resolves their values from the environment when it validates a revision.
+The startup TOML's credential references define which environment variables the management API may use. Additional pre-provisioned references can be listed in `management.client_key_envs` and `management.upstream_key_envs`. To create, generate, and rotate credentials in the console, provision a shared `ORBIGATE_CREDENTIAL_KEY` (generate with `openssl rand -hex 32`). PostgreSQL stores encrypted credentials and the revisions reference them by ID. Use the same encryption key on every node and keep it with your deployment secrets. A generated client key is shown only at creation. Publish the replacement reference before retiring the old credential. Historical revisions that reference a retired credential need a replacement before they can be published.
 
 ### Filter and page request logs
 
-Use `GET /v1/admin/logs?client=local-client&from_ms=1796774400000&to_ms=1796860800000&limit=25`. All parameters are optional. The time bounds are Unix milliseconds applied to PostgreSQL's record time. The lower bound is inclusive and the upper bound is exclusive. `client` matches the configured client name. `limit` defaults to 50 and accepts 1 through 200.
+Use `GET /v1/admin/logs?client=local-client&from_ms=1796774400000&to_ms=1796860800000&limit=25`. All parameters are optional. The time bounds are Unix milliseconds applied to PostgreSQL's record time. The lower bound is inclusive and the upper bound is exclusive. The `client`, `tenant`, and `model` filters match names exactly. Use `outcome=success` for successful requests or `outcome=failed` for all recorded failures. `limit` defaults to 50 and accepts 1 through 200.
 
 When the response includes `next_cursor`, pass it as the URL-encoded `cursor` parameter and keep the same filters and limit. The cursor uses the record timestamp and request ID, so newer arrivals do not shift the next page. Use the per-ID routes to read the log, exchange manifest, and individual bodies.
 

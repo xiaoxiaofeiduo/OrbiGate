@@ -1,68 +1,107 @@
 mod admin_ui;
 mod config;
+mod credentials;
 mod management;
+mod node_settings;
 mod store;
 mod tenant_store;
 
-use std::{io, net::SocketAddr, time::Duration};
+use std::{error::Error, io, path::Path, time::Duration};
 
 use axum::Router;
-use config::Config;
+use config::{Config, NodeSettings};
+use node_settings::{NodeControl, SavedSettings};
 use orbigate::{app, routed_app, Observer};
-use tokio::{signal, sync::watch, time::timeout};
-use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+use tokio::{
+    net::TcpListener,
+    signal,
+    sync::{watch, Mutex},
+    time::timeout,
+};
+use tracing_subscriber::{layer::SubscriberExt, reload, util::SubscriberInitExt};
+
+type Service = (TcpListener, Router);
+
+struct Servers {
+    gateway: Service,
+    metrics: Option<Service>,
+    admin: Option<Service>,
+    tasks: Option<management::ManagementTasks>,
+}
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let mut config = Config::load()?;
+async fn main() -> Result<(), Box<dyn Error>> {
+    let mut baseline = Config::load()?;
+    let path = baseline
+        .management
+        .as_ref()
+        .and_then(|_| NodeControl::path());
+    let mut saved = path
+        .as_deref()
+        .map(NodeControl::read)
+        .transpose()?
+        .unwrap_or_default();
+    if let Some(settings) = &saved.active {
+        baseline.apply_node_settings(settings);
+    }
+
+    let (filter, log_handle) = reload::Layer::new(baseline.log_filter()?);
     tracing_subscriber::registry()
-        .with(config.log_filter()?)
+        .with(filter)
         .with(tracing_subscriber::fmt::layer())
         .init();
 
-    let archive = config.observability.archive()?;
-    let routing = config.take_routing();
-    let (gateway, observer, admin) = if let Some(settings) = config.management.take() {
-        let managed = management::start(settings, routing, archive).await?;
-        (
-            managed.gateway,
-            managed.observer,
-            Some((managed.listen, managed.admin)),
-        )
-    } else {
-        let observer = Observer::new(archive)?;
-        let gateway = match routing.build(None, None)? {
-            Some((pool, access)) => routed_app(pool, access, observer.clone()),
-            None => app(),
+    let (config, servers) = if let Some((path, pending)) = path.as_deref().zip(saved.pending.take())
+    {
+        let mut candidate = baseline.clone();
+        candidate.apply_node_settings(&pending);
+        let next = SavedSettings {
+            active: Some(pending.clone()),
+            pending: None,
+            failure: None,
         };
-        (gateway, observer, None)
+        match activate_settings(&candidate, path, pending, &next).await {
+            Ok(servers) => {
+                tracing::info!("Pending node settings activated");
+                (candidate, servers)
+            }
+            Err(error) => {
+                tracing::warn!(%error, "Could not activate pending node settings; trying the previous settings");
+                saved.failure =
+                    Some("上次待重启设置启动失败，已恢复此前的设置。请查看该节点日志。".into());
+                if let Err(error) = NodeControl::write(path, &saved) {
+                    tracing::warn!(%error, "Could not persist the settings fallback");
+                }
+                let servers = prepare(&baseline, Some(path), saved).await?;
+                (baseline, servers)
+            }
+        }
+    } else {
+        let servers = prepare(&baseline, path.as_deref(), saved).await?;
+        (baseline, servers)
     };
+    log_handle.reload(config.log_filter()?)?;
+    if let Some(tasks) = servers.tasks {
+        tasks.start();
+    }
 
-    let listener = tokio::net::TcpListener::bind(config.server.listen).await?;
-    let addr = listener.local_addr()?;
-    tracing::info!(%addr, "OrbiGate is listening");
-    let metrics = config
-        .observability
-        .metrics_listen
-        .map(|addr| (addr, observer.metrics_router()));
     let (shutdown, receiver) = watch::channel(false);
-    let servers = async {
+    let server_tasks = async {
         tokio::try_join!(
-            axum::serve(listener, gateway)
-                .with_graceful_shutdown(shutdown_requested(receiver.clone())),
-            serve_auxiliary(metrics, "Prometheus metrics", receiver.clone()),
-            serve_auxiliary(admin, "Management API", receiver),
+            serve(Some(servers.gateway), "OrbiGate", receiver.clone()),
+            serve(servers.metrics, "Prometheus metrics", receiver.clone()),
+            serve(servers.admin, "Management API", receiver),
         )
     };
-    tokio::pin!(servers);
+    tokio::pin!(server_tasks);
     tokio::select! {
-        result = &mut servers => { result?; }
+        result = &mut server_tasks => { result?; }
         result = stop_signal() => {
             result?;
             tracing::info!("Shutdown requested; draining active HTTP requests");
             shutdown.send_replace(true);
             let deadline = Duration::from_secs(config.server.shutdown_timeout_secs.get().into());
-            match timeout(deadline, &mut servers).await {
+            match timeout(deadline, &mut server_tasks).await {
                 Ok(result) => { result?; }
                 Err(_) => tracing::warn!("Graceful shutdown deadline reached; closing remaining connections"),
             }
@@ -71,16 +110,87 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn serve_auxiliary(
-    service: Option<(SocketAddr, Router)>,
+async fn activate_settings(
+    config: &Config,
+    path: &Path,
+    pending: NodeSettings,
+    next: &SavedSettings,
+) -> Result<Servers, Box<dyn Error>> {
+    pending.validate()?;
+    if let Some(archive) = config.observability.archive()? {
+        // Verify that the next archive directory accepts files before changing the live settings.
+        use tokio::fs;
+        fs::create_dir_all(&archive.directory).await?;
+        let probe = archive
+            .directory
+            .join(format!(".write-check-{}", uuid::Uuid::new_v4()));
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&probe)
+            .await?;
+        fs::remove_file(probe).await?;
+    }
+    let servers = prepare(config, Some(path), next.clone()).await?;
+    NodeControl::write(path, next)?;
+    Ok(servers)
+}
+
+async fn prepare(
+    config: &Config,
+    path: Option<&Path>,
+    saved: SavedSettings,
+) -> Result<Servers, Box<dyn Error>> {
+    let mut config = config.clone();
+    let admin_listener = match config.management.as_ref() {
+        Some(management) => Some(TcpListener::bind(management.listen).await?),
+        None => None,
+    };
+    let metrics_listener = match config.observability.metrics_listen {
+        Some(addr) => Some(TcpListener::bind(addr).await?),
+        None => None,
+    };
+    let listener = TcpListener::bind(config.server.listen).await?;
+    let archive = config.observability.archive()?;
+    let routing = config.take_routing();
+    let control = config.node_settings().map(|effective| NodeControl {
+        path: path.map(Path::to_path_buf),
+        effective,
+        saved: Mutex::new(saved),
+    });
+    let (gateway, observer, admin, tasks) = if let Some(settings) = config.management.take() {
+        let managed = management::start(settings, routing, archive, control).await?;
+        (
+            managed.gateway,
+            managed.observer,
+            Some(managed.admin),
+            Some(managed.tasks),
+        )
+    } else {
+        let observer = Observer::new(archive)?;
+        let gateway = match routing.build(None, None)? {
+            Some((pool, access)) => routed_app(pool, access, observer.clone()),
+            None => app(),
+        };
+        (gateway, observer, None, None)
+    };
+    Ok(Servers {
+        gateway: (listener, gateway),
+        metrics: metrics_listener.map(|listener| (listener, observer.metrics_router())),
+        admin: admin_listener.zip(admin),
+        tasks,
+    })
+}
+
+async fn serve(
+    service: Option<Service>,
     name: &'static str,
     shutdown: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let Some((listen, router)) = service else {
+    let Some((listener, router)) = service else {
         return Ok(());
     };
-    let listener = tokio::net::TcpListener::bind(listen).await?;
-    tracing::info!(service = name, addr = %listener.local_addr()?, "Auxiliary listener ready");
+    tracing::info!(service = name, addr = %listener.local_addr()?, "Listener ready");
     axum::serve(listener, router)
         .with_graceful_shutdown(shutdown_requested(shutdown))
         .await

@@ -26,6 +26,18 @@ pub(crate) fn router() -> Router {
             }),
         )
         .route(
+            "/admin/components.js",
+            get(|| async { javascript(include_str!("admin_ui/components.js")) }),
+        )
+        .route(
+            "/admin/resources.js",
+            get(|| async { javascript(include_str!("admin_ui/resources.js")) }),
+        )
+        .route(
+            "/admin/operations.js",
+            get(|| async { javascript(include_str!("admin_ui/operations.js")) }),
+        )
+        .route(
             "/admin/logo.png",
             get(|| async {
                 (
@@ -34,6 +46,10 @@ pub(crate) fn router() -> Router {
                 )
             }),
         )
+}
+
+fn javascript(content: &'static str) -> impl IntoResponse {
+    asset("text/javascript; charset=utf-8", content)
 }
 
 async fn index() -> impl IntoResponse {

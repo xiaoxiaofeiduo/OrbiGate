@@ -1145,8 +1145,10 @@ checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 name = "orbigate"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "axum",
  "futures-util",
+ "hex",
  "http-body",
  "http-body-util",
  "prometheus",

@@ -1,9 +1,8 @@
 use std::{
     error::Error,
     io,
-    net::SocketAddr,
     sync::{Arc, RwLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{
@@ -33,7 +32,12 @@ use uuid::Uuid;
 
 use crate::{
     admin_ui,
-    config::{required_env, CredentialScope, ManagementConfig, RoutingConfig},
+    config::{
+        required_env, CredentialScope, ManagementConfig, NodeSettings, RoutingConfig,
+        UpstreamConfig,
+    },
+    credentials::{self, Kind, Vault},
+    node_settings::{NodeControl, SavedSettings},
     store::{LogPage, LogQuery, Revision, Store},
     tenant_store::UsageQuery,
 };
@@ -41,8 +45,27 @@ use crate::{
 pub(crate) struct ManagedGateway {
     pub(crate) gateway: Router,
     pub(crate) admin: Router,
-    pub(crate) listen: SocketAddr,
     pub(crate) observer: Observer,
+    pub(crate) tasks: ManagementTasks,
+}
+
+pub(crate) struct ManagementTasks {
+    state: Arc<Management>,
+    config: ManagementConfig,
+}
+
+impl ManagementTasks {
+    pub(crate) fn start(self) {
+        let config = self.config;
+        self.state
+            .store
+            .start_retention(config.log_retention_days, config.body_retention_days);
+        start_config_sync(
+            &self.state,
+            Duration::from_secs(config.config_sync_interval_secs.get().into()),
+        );
+        start_heartbeat(&self.state);
+    }
 }
 
 struct Management {
@@ -52,6 +75,9 @@ struct Management {
     credentials: CredentialScope,
     admin_digest: [u8; 32],
     observer: Observer,
+    vault: Option<Vault>,
+    node_id: String,
+    control: Option<NodeControl>,
 }
 
 struct Active {
@@ -64,6 +90,7 @@ pub(crate) async fn start(
     config: ManagementConfig,
     bootstrap: RoutingConfig,
     archive: Option<ArchiveConfig>,
+    control: Option<NodeControl>,
 ) -> Result<ManagedGateway, Box<dyn Error>> {
     let database_url = required_env(&config.database_url_env)?;
     let admin_key = required_env(&config.api_key_env)?;
@@ -73,6 +100,12 @@ pub(crate) async fn start(
         );
     }
     let credentials = config.credential_scope(&bootstrap, &admin_key)?;
+    let vault = Vault::load()?;
+    let node_id = std::env::var("ORBIGATE_NODE_ID")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .ok()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| "local".into());
     let admin_digest = Sha256::digest(admin_key.as_bytes()).into();
     let store = Store::connect(&database_url).await.map_err(|_| {
         format!(
@@ -83,10 +116,24 @@ pub(crate) async fn start(
     let observer = store.observer(archive)?;
 
     let active = if let Some(revision) = store.latest().await? {
-        let gateway = build(&revision.config, &credentials, observer.clone(), &store)?;
+        let gateway = build(
+            &revision.config,
+            &credentials,
+            observer.clone(),
+            &store,
+            vault.as_ref(),
+        )
+        .await?;
         (revision, gateway)
     } else {
-        let gateway = build(&bootstrap, &credentials, observer.clone(), &store)?;
+        let gateway = build(
+            &bootstrap,
+            &credentials,
+            observer.clone(),
+            &store,
+            vault.as_ref(),
+        )
+        .await?;
         if let Some(revision) = store.replace(0, "bootstrap", &bootstrap).await? {
             (revision, gateway)
         } else {
@@ -94,7 +141,14 @@ pub(crate) async fn start(
                 .latest()
                 .await?
                 .ok_or("PostgreSQL configuration revision disappeared")?;
-            let gateway = build(&revision.config, &credentials, observer.clone(), &store)?;
+            let gateway = build(
+                &revision.config,
+                &credentials,
+                observer.clone(),
+                &store,
+                vault.as_ref(),
+            )
+            .await?;
             (revision, gateway)
         }
     };
@@ -103,7 +157,6 @@ pub(crate) async fn start(
         revision = active.0.metadata.revision,
         "Loaded gateway configuration from PostgreSQL"
     );
-    store.start_retention(config.log_retention_days, config.body_retention_days);
     let (revision, router) = active;
     let state = Arc::new(Management {
         store,
@@ -116,22 +169,47 @@ pub(crate) async fn start(
         credentials,
         admin_digest,
         observer: observer.clone(),
+        vault,
+        node_id,
+        control,
     });
-    start_config_sync(
-        &state,
-        Duration::from_secs(config.config_sync_interval_secs.get().into()),
-    );
     let gateway = Router::new()
         .route("/readyz", get(readiness))
         .fallback(dispatch)
         .with_state(state.clone());
-    let admin = admin_router(state).merge(admin_ui::router());
+    let admin = admin_router(state.clone()).merge(admin_ui::router());
     Ok(ManagedGateway {
         gateway,
         admin,
-        listen: config.listen,
         observer,
+        tasks: ManagementTasks { state, config },
     })
+}
+
+async fn heartbeat(state: &Management) -> Result<(), sqlx::Error> {
+    let (revision, blocked) = {
+        let active = state.active.read().unwrap();
+        (active.revision.metadata.revision, active.blocked_revision)
+    };
+    state
+        .store
+        .heartbeat(&state.node_id, revision, blocked)
+        .await
+}
+
+fn start_heartbeat(state: &Arc<Management>) {
+    let state = Arc::downgrade(state);
+    tokio::spawn(async move {
+        let mut timer = interval(Duration::from_secs(5));
+        timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            timer.tick().await;
+            let Some(state) = state.upgrade() else { break };
+            if let Err(error) = heartbeat(&state).await {
+                tracing::warn!(%error, "Could not update the node heartbeat");
+            }
+        }
+    });
 }
 
 fn start_config_sync(state: &Arc<Management>, period: Duration) {
@@ -170,13 +248,20 @@ async fn sync_config(state: &Management) -> Result<(), sqlx::Error> {
         &state.credentials,
         state.observer.clone(),
         &state.store,
-    ) {
+        state.vault.as_ref(),
+    )
+    .await
+    {
         Ok(router) => activate(state, revision, router),
-        Err(error) => {
-            state.active.write().unwrap().blocked_revision = Some(target);
-            tracing::error!(revision = target, %error, "Shared configuration is incompatible with this node");
-        }
+        Err(error) => match error.downcast::<sqlx::Error>() {
+            Ok(error) => return Err(*error),
+            Err(error) => {
+                state.active.write().unwrap().blocked_revision = Some(target);
+                tracing::error!(revision = target, %error, "Shared configuration is incompatible with this node");
+            }
+        },
     }
+    heartbeat(state).await?;
     Ok(())
 }
 
@@ -201,6 +286,22 @@ fn admin_router(state: Arc<Management>) -> Router {
         .route("/v1/admin/config/revisions", get(history))
         .route("/v1/admin/config/revisions/{revision}", get(revision))
         .route("/v1/admin/logs", get(logs))
+        .route("/v1/admin/overview", get(overview))
+        .route("/v1/admin/nodes", get(nodes))
+        .route("/v1/admin/system", get(system).put(stage_system))
+        .route(
+            "/v1/admin/system/pending",
+            axum::routing::delete(discard_system),
+        )
+        .route(
+            "/v1/admin/credentials",
+            get(credential_list).post(create_credential),
+        )
+        .route(
+            "/v1/admin/credentials/{id}",
+            axum::routing::delete(retire_credential),
+        )
+        .route("/v1/admin/upstreams/probe", post(probe_upstream))
         .route("/v1/admin/usage", get(usage))
         .route("/v1/admin/quotas", get(quotas))
         .route("/v1/admin/logs/{request_id}", get(log))
@@ -210,12 +311,21 @@ fn admin_router(state: Arc<Management>) -> Router {
         .with_state(state)
 }
 
-fn build(
+async fn build(
     config: &RoutingConfig,
     scope: &CredentialScope,
     observer: Observer,
     store: &Store,
+    vault: Option<&Vault>,
 ) -> Result<Router, Box<dyn Error>> {
+    let ids = config.credential_ids();
+    let managed;
+    let scope = if ids.is_empty() {
+        scope
+    } else {
+        managed = scope_with_credentials(scope, store, vault, &ids).await?;
+        &managed
+    };
     Ok(
         match config
             .clone()
@@ -225,6 +335,28 @@ fn build(
             None => app(),
         },
     )
+}
+
+async fn scope_with_credentials(
+    scope: &CredentialScope,
+    store: &Store,
+    vault: Option<&Vault>,
+    ids: &[String],
+) -> Result<CredentialScope, Box<dyn Error>> {
+    let vault = vault.ok_or("ORBIGATE_CREDENTIAL_KEY is required for managed credentials")?;
+    let mut result = scope.clone();
+    for (id, kind, mut ciphertext) in store.credential_values(ids).await? {
+        let value = vault
+            .open(&credentials::context(&id, &kind), &mut ciphertext)
+            .map_err(|_| format!("cannot decrypt managed credential {id}"))?;
+        let role = match kind.as_str() {
+            "upstream" => Kind::Upstream,
+            "client" => Kind::Client,
+            _ => return Err("unknown managed credential kind".into()),
+        };
+        result.managed.insert(id, (role, value));
+    }
+    Ok(result)
 }
 
 async fn dispatch(State(state): State<Arc<Management>>, request: Request) -> Response {
@@ -307,6 +439,15 @@ impl From<sqlx::Error> for AdminError {
     }
 }
 
+impl AdminError {
+    fn configuration(error: Box<dyn Error>) -> Self {
+        match error.downcast::<sqlx::Error>() {
+            Ok(error) => Self::from(*error),
+            Err(error) => Self::BadRequest(error.to_string()),
+        }
+    }
+}
+
 impl IntoResponse for AdminError {
     fn into_response(self) -> Response {
         match self {
@@ -339,7 +480,7 @@ struct Update {
     config: RoutingConfig,
 }
 
-fn validate_update(state: &Management, update: &Update, current: i64) -> AdminResult<Router> {
+async fn validate_update(state: &Management, update: &Update, current: i64) -> AdminResult<Router> {
     if update.expected_revision != current {
         return Err(AdminError::Conflict(current));
     }
@@ -348,8 +489,10 @@ fn validate_update(state: &Management, update: &Update, current: i64) -> AdminRe
         &state.credentials,
         state.observer.clone(),
         &state.store,
+        state.vault.as_ref(),
     )
-    .map_err(|error| AdminError::BadRequest(error.to_string()))
+    .await
+    .map_err(AdminError::configuration)
 }
 
 async fn validate(
@@ -357,7 +500,7 @@ async fn validate(
     Json(update): Json<Update>,
 ) -> AdminResult<Json<Value>> {
     let current = state.active.read().unwrap().revision.metadata.revision;
-    drop(validate_update(&state, &update, current)?);
+    drop(validate_update(&state, &update, current).await?);
     Ok(Json(json!({"valid": true, "revision": current})))
 }
 
@@ -369,16 +512,22 @@ async fn replace(
     tokio::spawn(async move {
         let _update = state.updates.lock().await;
         let current = state.active.read().unwrap().revision.metadata.revision;
-        let router = validate_update(&state, &update, current)?;
+        let router = validate_update(&state, &update, current).await?;
         let Some(revision) = state
             .store
             .replace(current, "management", &update.config)
             .await?
         else {
             let latest = state.store.latest().await?.ok_or(AdminError::Database)?;
+            if latest.metadata.revision == current {
+                return Err(AdminError::BadRequest("a referenced credential was retired; select a valid credential and validate again".into()));
+            }
             return Err(AdminError::Conflict(latest.metadata.revision));
         };
         activate(&state, revision.clone(), router);
+        if let Err(error) = heartbeat(&state).await {
+            tracing::warn!(%error, "Could not update node heartbeat after publication");
+        }
         Ok(Json(revision))
     })
     .await
@@ -475,12 +624,14 @@ async fn logs(
             "expected valid Unix milliseconds with from_ms earlier than to_ms".into(),
         ));
     }
-    if query
-        .client
-        .as_ref()
-        .is_some_and(|name| name.trim().is_empty())
+    if [&query.client, &query.tenant, &query.model, &query.outcome]
+        .into_iter()
+        .flatten()
+        .any(|value| value.trim().is_empty())
     {
-        return Err(AdminError::BadRequest("client must not be blank".into()));
+        return Err(AdminError::BadRequest(
+            "log filters must not be blank".into(),
+        ));
     }
     let cursor = query
         .cursor
@@ -497,6 +648,185 @@ async fn logs(
         })
         .transpose()?;
     Ok(Json(state.store.logs(query, limit, cursor).await?))
+}
+
+async fn overview(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    Ok(Json(state.store.overview().await?))
+}
+
+async fn nodes(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    Ok(Json(
+        json!({"current": state.node_id, "nodes": state.store.nodes().await?}),
+    ))
+}
+
+async fn system(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    let control = state.control.as_ref().ok_or(AdminError::NotFound)?;
+    let saved = control.saved.lock().await;
+    Ok(Json(
+        json!({"editable": control.path.is_some(), "active": control.effective,
+        "pending": saved.pending, "failure": saved.failure}),
+    ))
+}
+
+async fn update_system(
+    state: Arc<Management>,
+    pending: Option<NodeSettings>,
+) -> AdminResult<StatusCode> {
+    tokio::spawn(async move { persist_system(&state, pending).await })
+        .await
+        .map_err(|_| AdminError::Database)?
+}
+
+async fn persist_system(
+    state: &Management,
+    pending: Option<NodeSettings>,
+) -> AdminResult<StatusCode> {
+    let control = state.control.as_ref().ok_or(AdminError::NotFound)?;
+    let path = control.path.clone().ok_or_else(|| {
+        AdminError::BadRequest("ORBIGATE_NODE_STATE_DIR is required to save node settings".into())
+    })?;
+    let mut saved = control.saved.lock().await;
+    let next = SavedSettings {
+        active: saved.active.clone(),
+        pending,
+        failure: None,
+    };
+    let persisted = next.clone();
+    tokio::task::spawn_blocking(move || NodeControl::write(&path, &persisted))
+        .await
+        .map_err(|_| AdminError::Database)?
+        .map_err(|error| {
+            tracing::error!(%error, "Could not write node settings");
+            AdminError::BadRequest("node settings could not be saved to the state directory".into())
+        })?;
+    *saved = next;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn stage_system(
+    State(state): State<Arc<Management>>,
+    Json(settings): Json<NodeSettings>,
+) -> AdminResult<StatusCode> {
+    settings.validate().map_err(AdminError::configuration)?;
+    update_system(state, Some(settings)).await
+}
+
+async fn discard_system(State(state): State<Arc<Management>>) -> AdminResult<StatusCode> {
+    update_system(state, None).await
+}
+
+async fn credential_list(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
+    Ok(Json(
+        json!({"enabled": state.vault.is_some(), "credentials": state.store.credential_list().await?,
+        "environment": {"upstream": state.credentials.environment(Kind::Upstream), "client": state.credentials.environment(Kind::Client)}}),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewCredential {
+    name: String,
+    kind: Kind,
+    secret: Option<String>,
+}
+
+async fn create_credential(
+    State(state): State<Arc<Management>>,
+    Json(input): Json<NewCredential>,
+) -> AdminResult<(StatusCode, Json<Value>)> {
+    let vault = state.vault.as_ref().ok_or_else(|| {
+        AdminError::BadRequest("managed credentials are disabled on this node".into())
+    })?;
+    let name = input.name.trim();
+    if name.is_empty() || name.chars().count() > 100 || name.chars().any(char::is_control) {
+        return Err(AdminError::BadRequest(
+            "credential name must have 1–100 visible characters".into(),
+        ));
+    }
+    let generated = input.kind == Kind::Client && input.secret.is_none();
+    let secret = if generated {
+        Vault::client_key().map_err(|_| AdminError::Database)?
+    } else {
+        input.secret.unwrap_or_default()
+    };
+    if secret.is_empty()
+        || secret.len() > 4096
+        || !secret.bytes().all(|byte| byte.is_ascii_graphic())
+    {
+        return Err(AdminError::BadRequest(
+            "credential must have 1–4096 visible ASCII characters".into(),
+        ));
+    }
+    state
+        .credentials
+        .check_value(&secret)
+        .map_err(AdminError::BadRequest)?;
+    let id = Uuid::new_v4().to_string();
+    let kind = input.kind.as_str();
+    let ciphertext = vault
+        .seal(&credentials::context(&id, kind), &secret)
+        .map_err(|_| AdminError::Database)?;
+    state
+        .store
+        .add_credential(&id, name, kind, ciphertext)
+        .await?;
+    let mut result = json!({"id": id, "name": name, "kind": kind, "disabled": false});
+    if generated {
+        result["secret"] = json!(secret);
+    }
+    Ok((StatusCode::CREATED, Json(result)))
+}
+
+async fn retire_credential(
+    State(state): State<Arc<Management>>,
+    Path(id): Path<String>,
+) -> AdminResult<StatusCode> {
+    match state.store.retire_credential(&request_id(&id)?).await? {
+        Some(true) => Ok(StatusCode::NO_CONTENT),
+        Some(false) => Err(AdminError::BadRequest(
+            "publish a configuration without this credential before retiring it".into(),
+        )),
+        None => Err(AdminError::NotFound),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ProbeUpstream {
+    upstream: UpstreamConfig,
+}
+
+async fn probe_upstream(
+    State(state): State<Arc<Management>>,
+    Json(input): Json<ProbeUpstream>,
+) -> AdminResult<Json<Value>> {
+    let managed;
+    let scope = if let Some(id) = &input.upstream.credential_id {
+        managed = scope_with_credentials(
+            &state.credentials,
+            &state.store,
+            state.vault.as_ref(),
+            std::slice::from_ref(id),
+        )
+        .await
+        .map_err(|error| AdminError::BadRequest(error.to_string()))?;
+        &managed
+    } else {
+        &state.credentials
+    };
+    let (target, _) = input
+        .upstream
+        .build(Some(scope))
+        .map_err(|error| AdminError::BadRequest(error.to_string()))?;
+    let upstream = &target.upstream;
+    let results = futures_util::future::join_all(target.protocols.iter().copied().map(|protocol| async move {
+        let started = Instant::now();
+        let (status, error) = upstream.probe(protocol).await;
+        json!({"protocol": protocol, "ok": status.is_some_and(|status| (200..300).contains(&status)),
+            "status": status, "message": error, "elapsed_ms": started.elapsed().as_millis()})
+    })).await;
+    Ok(Json(json!({"results": results})))
 }
 
 fn request_id(value: &str) -> AdminResult<String> {
@@ -587,6 +917,9 @@ mod tests {
                     .unwrap(),
                 admin_digest: [0; 32],
                 observer: Observer::new(None).unwrap(),
+                vault: None,
+                node_id: "test".into(),
+                control: None,
             });
             let incompatible: RoutingConfig = serde_json::from_value(json!({
                 "upstream":{"base_url":"file:///tmp/model","model":"test","timeout_secs":1}
@@ -658,6 +991,9 @@ mod tests {
                 credentials: ManagementConfig::default().credential_scope(&first, key).unwrap(),
                 admin_digest: Sha256::digest(key.as_bytes()).into(),
                 observer,
+                vault: None,
+                node_id: "test".into(),
+                control: None,
             }));
             let send = |method, path, payload: Value| {
                 let router = router.clone();

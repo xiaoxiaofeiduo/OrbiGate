@@ -19,6 +19,9 @@ const RETENTION_BATCH: i64 = 500;
 #[serde(deny_unknown_fields)]
 pub(crate) struct LogQuery {
     pub(crate) client: Option<String>,
+    pub(crate) tenant: Option<String>,
+    pub(crate) model: Option<String>,
+    pub(crate) outcome: Option<String>,
     pub(crate) from_ms: Option<i64>,
     pub(crate) to_ms: Option<i64>,
     pub(crate) limit: Option<u16>,
@@ -127,6 +130,17 @@ impl Store {
         actor: &str,
         config: &RoutingConfig,
     ) -> Result<Option<Revision>, sqlx::Error> {
+        let mut tx = self.configuration_change().await?;
+        let ids = config.credential_ids();
+        if !ids.is_empty() {
+            let missing: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM unnest($1::text[]) AS refs(id)
+                    WHERE NOT EXISTS (SELECT 1 FROM orbigate_credentials c WHERE c.id = refs.id AND NOT c.disabled))",
+            ).bind(&ids).fetch_one(&mut *tx).await?;
+            if missing {
+                return Ok(None);
+            }
+        }
         let row = sqlx::query_as::<_, (i64, String, String, Json<RoutingConfig>)>(
             "INSERT INTO orbigate_config_revisions (revision, activated_by, config)
              SELECT $1::bigint + 1, $2, $3
@@ -137,9 +151,103 @@ impl Store {
         .bind(expected)
         .bind(actor)
         .bind(Json(config))
-        .fetch_optional(&self.0)
+        .fetch_optional(&mut *tx)
         .await?;
+        tx.commit().await?;
         Ok(row.map(Revision::from))
+    }
+
+    async fn configuration_change(&self) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+        let mut tx = self.0.begin().await?;
+        // Keep credential retirement and configuration publication atomic across nodes.
+        sqlx::query("SELECT pg_advisory_xact_lock(687931218361549601)")
+            .execute(&mut *tx)
+            .await?;
+        Ok(tx)
+    }
+
+    pub(crate) async fn credential_list(&self) -> Result<Vec<Value>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('id', id, 'name', name, 'kind', kind, 'disabled', disabled)
+             FROM orbigate_credentials ORDER BY name, id",
+        )
+        .fetch_all(&self.0)
+        .await
+    }
+
+    pub(crate) async fn credential_values(
+        &self,
+        ids: &[String],
+    ) -> Result<Vec<(String, String, Vec<u8>)>, sqlx::Error> {
+        sqlx::query_as("SELECT id, kind, ciphertext FROM orbigate_credentials WHERE id = ANY($1) AND NOT disabled")
+            .bind(ids).fetch_all(&self.0).await
+    }
+
+    pub(crate) async fn add_credential(
+        &self,
+        id: &str,
+        name: &str,
+        kind: &str,
+        ciphertext: Vec<u8>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO orbigate_credentials (id, name, kind, ciphertext) VALUES ($1, $2, $3, $4)",
+        )
+        .bind(id)
+        .bind(name)
+        .bind(kind)
+        .bind(ciphertext)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn retire_credential(&self, id: &str) -> Result<Option<bool>, sqlx::Error> {
+        let mut tx = self.configuration_change().await?;
+        let config: Option<Json<RoutingConfig>> = sqlx::query_scalar(
+            "SELECT config FROM orbigate_config_revisions ORDER BY revision DESC LIMIT 1",
+        )
+        .fetch_optional(&mut *tx)
+        .await?;
+        if config
+            .is_some_and(|Json(config)| config.credential_ids().iter().any(|value| value == id))
+        {
+            return Ok(Some(false));
+        }
+        let changes = sqlx::query("UPDATE orbigate_credentials SET disabled = true WHERE id = $1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok((changes.rows_affected() > 0).then_some(true))
+    }
+
+    pub(crate) async fn heartbeat(
+        &self,
+        id: &str,
+        revision: i64,
+        blocked: Option<i64>,
+    ) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "INSERT INTO orbigate_nodes (id, revision, blocked_revision) VALUES ($1, $2, $3)
+             ON CONFLICT (id) DO UPDATE SET revision = EXCLUDED.revision,
+               blocked_revision = EXCLUDED.blocked_revision, last_seen = now()",
+        )
+        .bind(id)
+        .bind(revision)
+        .bind(blocked)
+        .execute(&self.0)
+        .await?;
+        Ok(())
+    }
+
+    pub(crate) async fn nodes(&self) -> Result<Vec<Value>, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('id', id, 'revision', revision, 'blocked_revision', blocked_revision,
+                'online', last_seen > now() - interval '20 seconds',
+                'last_seen_ms', (extract(epoch FROM last_seen) * 1000)::bigint)
+             FROM orbigate_nodes WHERE last_seen > now() - interval '7 days' ORDER BY id",
+        ).fetch_all(&self.0).await
     }
 
     pub(crate) async fn logs(
@@ -156,6 +264,10 @@ impl Store {
                AND ($2::interval IS NULL OR recorded_at >= TIMESTAMPTZ 'epoch' + $2)
                AND ($3::interval IS NULL OR recorded_at < TIMESTAMPTZ 'epoch' + $3)
                AND ($4::interval IS NULL OR (recorded_at, request_id) < (TIMESTAMPTZ 'epoch' + $4, $5::text))
+               AND ($7::text IS NULL OR record->>'tenant' = $7)
+               AND ($8::text IS NULL OR record->>'model' = $8)
+               AND ($9::text IS NULL OR CASE WHEN $9 = 'failed'
+                    THEN record->>'outcome' <> 'success' ELSE record->>'outcome' = $9 END)
              ORDER BY recorded_at DESC, request_id DESC LIMIT $6",
         )
         .bind(query.client)
@@ -164,6 +276,9 @@ impl Store {
         .bind(before_time.map(epoch_interval))
         .bind(before_id)
         .bind(i64::from(limit) + 1)
+        .bind(query.tenant)
+        .bind(query.model)
+        .bind(query.outcome)
         .fetch_all(&self.0)
         .await?;
         let next_cursor = if rows.len() > usize::from(limit) {
@@ -176,6 +291,18 @@ impl Store {
             logs: rows.into_iter().map(|(record, _, _)| record).collect(),
             next_cursor,
         })
+    }
+
+    pub(crate) async fn overview(&self) -> Result<Value, sqlx::Error> {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('requests', count(*),
+                'success', count(*) FILTER (WHERE record->>'outcome' = 'success'),
+                'first_event_p95', percentile_cont(0.95) WITHIN GROUP
+                    (ORDER BY (record->>'sse_first_event_seconds')::double precision))
+             FROM orbigate_request_logs WHERE recorded_at >= now() - interval '24 hours'",
+        )
+        .fetch_one(&self.0)
+        .await
     }
 
     pub(crate) async fn log(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
@@ -429,6 +556,58 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_credentials_cannot_be_retired_while_referenced_or_published_after_retirement()
+    {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let id = "test-credential";
+            let ciphertext = vec![1, 2, 3];
+            store
+                .add_credential(id, "test key", "upstream", ciphertext.clone())
+                .await
+                .unwrap();
+            let config = serde_json::from_value(json!({
+                "upstream": {
+                    "base_url": "https://example.org", "model": "test", "timeout_secs": 1,
+                    "credential_id": id,
+                }
+            }))
+            .unwrap();
+            assert!(store
+                .replace(0, "management", &config)
+                .await
+                .unwrap()
+                .is_some());
+            assert_eq!(store.retire_credential(id).await.unwrap(), Some(false));
+            let keys = store.credential_values(&[id.into()]).await.unwrap();
+            assert_eq!(keys, [(id.into(), "upstream".into(), ciphertext)]);
+            assert_eq!(
+                store.credential_list().await.unwrap(),
+                [json!({"id": id, "name": "test key", "kind": "upstream", "disabled": false})]
+            );
+            store
+                .replace(1, "management", &RoutingConfig::default())
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(store.retire_credential(id).await.unwrap(), Some(true));
+            assert!(store
+                .credential_values(&[id.into()])
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(store
+                .replace(2, "management", &config)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(store.latest().await.unwrap().unwrap().metadata.revision, 2);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
     async fn postgres_preserves_revisions_request_logs_and_archive_chunks() {
         with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
@@ -570,7 +749,7 @@ pub(crate) mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2, 3]);
+            assert_eq!(versions, [1, 2, 3, 4]);
         })
         .await;
     }
@@ -606,6 +785,9 @@ pub(crate) mod tests {
             }
             let filter = || LogQuery {
                 client: Some("team".into()),
+                tenant: None,
+                model: None,
+                outcome: None,
                 from_ms: Some(timestamp),
                 to_ms: Some(timestamp + 2),
                 limit: None,

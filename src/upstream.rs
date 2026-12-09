@@ -94,6 +94,31 @@ impl Upstream {
         &self.models
     }
 
+    pub async fn probe(&self, protocol: Protocol) -> (Option<u16>, Option<&'static str>) {
+        use serde_json::json;
+        let model = self.model();
+        let messages = json!([{"role": "user", "content": "Reply with OK."}]);
+        let body = match protocol {
+            Protocol::ChatCompletions | Protocol::Messages => json!({
+                "model": model, "messages": messages, "max_tokens": 16, "stream": false,
+            }),
+            Protocol::Responses => json!({
+                "model": model, "input": "Reply with OK.", "max_output_tokens": 16, "stream": false,
+            }),
+        };
+        match timeout(
+            Duration::from_secs(8),
+            self.forward(protocol, &body, None, false, None),
+        )
+        .await
+        {
+            Ok(Ok(UpstreamResponse::Json(status, _))) => (Some(status.as_u16()), None),
+            Err(_) | Ok(Err(UpstreamError::Timeout)) => (None, Some("timeout")),
+            Ok(Err(UpstreamError::Connect)) => (None, Some("connection_failed")),
+            _ => (None, Some("invalid_upstream_response")),
+        }
+    }
+
     pub(crate) async fn forward(
         &self,
         protocol: Protocol,

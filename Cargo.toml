@@ -7,8 +7,10 @@ license = "Apache-2.0"
 readme = "README.md"
 
 [dependencies]
+aws-lc-rs = { version = "1", default-features = false, features = ["alloc", "non-fips"] }
 axum = "0.8"
 futures-util = { version = "0.3", default-features = false, features = ["std"] }
+hex = "0.4"
 http-body = "1"
 http-body-util = "0.1"
 prometheus = { version = "0.14", default-features = false }

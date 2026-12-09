@@ -43,6 +43,8 @@ pub enum QuotaAggregation {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct QuotaRule {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub period: QuotaPeriod,
     #[serde(default)]
     pub mode: QuotaMode,

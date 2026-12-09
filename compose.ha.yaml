@@ -3,12 +3,14 @@ x-gateway: &gateway
     postgres:
       condition: service_healthy
   stop_grace_period: 40s
-  environment:
+  environment: &gateway-env
     ORBIGATE_CONFIG: /etc/orbigate/config.toml
     ORBIGATE_DATABASE_URL: ${ORBIGATE_DATABASE_URL:?Set ORBIGATE_DATABASE_URL}
     ORBIGATE_ADMIN_API_KEY: ${ORBIGATE_ADMIN_API_KEY:?Set ORBIGATE_ADMIN_API_KEY}
     ORBIGATE_GATEWAY_API_KEY: ${ORBIGATE_GATEWAY_API_KEY:?Set ORBIGATE_GATEWAY_API_KEY}
     ORBIGATE_UPSTREAM_API_KEY:
+    ORBIGATE_CREDENTIAL_KEY:
+    ORBIGATE_NODE_STATE_DIR: /var/lib/orbigate/settings
   healthcheck:
     test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/healthz"]
     interval: 2s
@@ -33,6 +35,9 @@ services:
   gateway-a:
     <<: *gateway
     image: ${ORBIGATE_IMAGE_A:-orbigate:local}
+    environment:
+      <<: *gateway-env
+      ORBIGATE_NODE_ID: gateway-a
     volumes:
       - ${ORBIGATE_CONFIG_FILE_A:-./config/container.toml}:/etc/orbigate/config.toml:ro
       - archive-a:/var/lib/orbigate
@@ -43,6 +48,9 @@ services:
   gateway-b:
     <<: *gateway
     image: ${ORBIGATE_IMAGE_B:-orbigate:local}
+    environment:
+      <<: *gateway-env
+      ORBIGATE_NODE_ID: gateway-b
     volumes:
       - ${ORBIGATE_CONFIG_FILE_B:-./config/container.toml}:/etc/orbigate/config.toml:ro
       - archive-b:/var/lib/orbigate
