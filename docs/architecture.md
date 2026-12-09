@@ -2,7 +2,7 @@
 
 ## Current scaffold
 
-The executable is a single Rust application. The Axum server exposes `GET /healthz`. With an upstream configured, it also lists the configured model and forwards native Chat Completions, Responses, and Anthropic Messages requests through a shared HTTP client. Forwarding currently supports non-streaming requests.
+The executable is a single Rust application. The Axum server exposes `GET /healthz`. With an upstream configured, it also lists the configured model and forwards native Chat Completions, Responses, and Anthropic Messages requests through a shared HTTP client. Streaming responses are read as clients consume them, and dropping the downstream response cancels the upstream body.
 
 ## Intended logical boundaries
 

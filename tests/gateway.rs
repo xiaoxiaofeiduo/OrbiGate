@@ -1,25 +1,33 @@
-use std::{future::pending, time::Duration};
+use std::{convert::Infallible, future::pending, net::SocketAddr, time::Duration};
 
 use axum::{
-    body::{to_bytes, Body},
+    body::{to_bytes, Body, Bytes},
     http::{header, HeaderMap, Request, StatusCode},
     response::{Redirect, Response},
     routing::post,
     Json, Router,
 };
+use futures_util::{stream, StreamExt};
 use orbigate::{app_with_upstream, Upstream};
 use serde_json::{json, Value};
+use tokio::{sync::mpsc, time::timeout};
 use tower::ServiceExt;
 
 const CHAT: &str = "/v1/chat/completions";
 const RESPONSES: &str = "/v1/responses";
 const MESSAGES: &str = "/v1/messages";
 const MODEL: &str = "test-model";
+const FIRST_CHAT_EVENT: &str = "data: {\"choices\":[{\"delta\":{\"content\":\"Hi\"}}]}\n\n";
 
-async fn gateway(mock: Router, timeout: Duration, api_key: Option<&str>) -> Router {
+async fn serve(router: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    address
+}
+
+async fn gateway(mock: Router, timeout: Duration, api_key: Option<&str>) -> Router {
+    let address = serve(mock).await;
     app_with_upstream(
         Upstream::new(
             format!("http://{address}/v1/").parse().unwrap(),
@@ -48,6 +56,29 @@ fn payload() -> Value {
         "messages": [{ "role": "user", "content": "Hello" }],
         "temperature": 0.3
     })
+}
+
+fn streaming_payload(path: &str) -> Value {
+    if path == RESPONSES {
+        json!({"model": MODEL, "input": "Hello", "stream": true})
+    } else {
+        json!({"model": MODEL, "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32, "stream": true})
+    }
+}
+
+fn streaming_request(path: &str) -> Request<Body> {
+    generation_request(path)
+        .body(Body::from(streaming_payload(path).to_string()))
+        .unwrap()
+}
+
+fn event_stream(body: impl Into<Body>) -> Response {
+    use axum::response::IntoResponse;
+    (
+        [(header::CONTENT_TYPE, "text/event-stream; charset=utf-8")],
+        body.into(),
+    )
+        .into_response()
 }
 
 async fn response_json(response: Response) -> Value {
@@ -120,16 +151,15 @@ async fn preserves_upstream_json_error_status_and_body() {
 #[tokio::test]
 async fn maps_upstream_timeout_to_gateway_timeout() {
     let mock = Router::new().route(CHAT, post(pending::<Json<Value>>));
-    let response = gateway(mock, Duration::from_millis(100), None)
-        .await
-        .oneshot(chat_request(payload().to_string()))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert_eq!(
-        response_json(response).await["error"]["code"],
-        "upstream_timeout"
-    );
+    let gateway = gateway(mock, Duration::from_millis(100), None).await;
+    for request in [chat_request(payload().to_string()), streaming_request(CHAT)] {
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response_json(response).await["error"]["code"],
+            "upstream_timeout"
+        );
+    }
 }
 
 #[tokio::test]
@@ -138,8 +168,8 @@ async fn rejects_invalid_requests_before_forwarding() {
 
     let mut unknown_model = payload();
     unknown_model["model"] = json!("other-model");
-    let mut streaming = payload();
-    streaming["stream"] = json!(true);
+    let mut invalid_stream = payload();
+    invalid_stream["stream"] = json!("true");
     let mut empty_messages = payload();
     empty_messages["messages"] = json!([]);
 
@@ -150,9 +180,9 @@ async fn rejects_invalid_requests_before_forwarding() {
             "model_not_found",
         ),
         (
-            streaming.to_string(),
+            invalid_stream.to_string(),
             StatusCode::BAD_REQUEST,
-            "streaming_not_supported",
+            "invalid_stream",
         ),
         (
             empty_messages.to_string(),
@@ -280,4 +310,192 @@ async fn returns_anthropic_error_for_invalid_messages_request() {
     let body = response_json(response).await;
     assert_eq!(body["type"], "error");
     assert_eq!(body["error"]["type"], "invalid_request_error");
+}
+
+#[tokio::test]
+async fn forwards_native_sse_for_all_routes() {
+    for (route, upstream_route, wire) in [
+        (CHAT, CHAT, "data: {\"chunk\":1}\n\ndata: [DONE]\n\n"),
+        (
+            RESPONSES,
+            RESPONSES,
+            "event: response.created\ndata: {}\n\nevent: response.completed\ndata: {}\n\n",
+        ),
+        (
+            MESSAGES,
+            "/anthropic/v1/messages",
+            "event: message_start\r\ndata: {}\r\n\r\nevent: message_stop\r\ndata: {}\r\n\r\n",
+        ),
+    ] {
+        let mock = Router::new().route(
+            upstream_route,
+            post(
+                move |headers: HeaderMap, Json(request): Json<Value>| async move {
+                    assert_eq!(
+                        headers[header::ACCEPT],
+                        "text/event-stream, application/json"
+                    );
+                    assert_eq!(request, streaming_payload(route));
+                    event_stream(wire)
+                },
+            ),
+        );
+        let response = gateway(mock, Duration::from_secs(2), None)
+            .await
+            .oneshot(streaming_request(route))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream; charset=utf-8"
+        );
+        assert_eq!(to_bytes(response.into_body(), 4096).await.unwrap(), wire);
+    }
+}
+
+#[tokio::test]
+async fn sends_first_event_while_upstream_is_open_and_cancels_on_client_disconnect() {
+    struct OnDrop(mpsc::UnboundedSender<()>);
+
+    impl Drop for OnDrop {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+
+    let (dropped, mut disconnect) = mpsc::unbounded_channel();
+    let mock = Router::new().route(
+        CHAT,
+        post(move || async move {
+            let guard = OnDrop(dropped);
+            let tail = async move {
+                let _guard = guard;
+                pending::<Result<Bytes, Infallible>>().await
+            };
+            let chunks = stream::iter([Ok::<_, Infallible>(Bytes::from_static(
+                FIRST_CHAT_EVENT.as_bytes(),
+            ))])
+            .chain(stream::once(tail));
+            event_stream(Body::from_stream(chunks))
+        }),
+    );
+    let gateway = gateway(mock, Duration::from_secs(10), None).await;
+    let address = serve(gateway).await;
+    let client = reqwest::Client::new();
+    let mut response = client
+        .post(format!("http://{address}{CHAT}"))
+        .json(&streaming_payload(CHAT))
+        .timeout(Duration::from_secs(2))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.chunk().await.unwrap().unwrap(), FIRST_CHAT_EVENT);
+    drop(response);
+    assert_eq!(
+        timeout(Duration::from_secs(2), disconnect.recv())
+            .await
+            .unwrap(),
+        Some(())
+    );
+}
+
+#[tokio::test]
+async fn reports_early_upstream_eof_after_forwarding_available_events() {
+    let mock = Router::new().route(CHAT, post(|| async { event_stream(FIRST_CHAT_EVENT) }));
+    let response = gateway(mock, Duration::from_secs(2), None)
+        .await
+        .oneshot(streaming_request(CHAT))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), FIRST_CHAT_EVENT);
+    assert!(body
+        .next()
+        .await
+        .unwrap()
+        .unwrap_err()
+        .to_string()
+        .contains("before a terminal event"));
+}
+
+#[tokio::test]
+async fn times_out_an_idle_sse_body() {
+    let mock = Router::new().route(
+        CHAT,
+        post(|| async {
+            let chunks = stream::iter([Ok::<_, Infallible>(Bytes::from_static(
+                FIRST_CHAT_EVENT.as_bytes(),
+            ))])
+            .chain(stream::pending());
+            event_stream(Body::from_stream(chunks))
+        }),
+    );
+    let response = gateway(mock, Duration::from_millis(250), None)
+        .await
+        .oneshot(streaming_request(CHAT))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    assert_eq!(body.next().await.unwrap().unwrap(), FIRST_CHAT_EVENT);
+    let failure = timeout(Duration::from_secs(2), body.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(failure.to_string().contains("SSE read timed out"));
+}
+
+#[tokio::test]
+async fn active_sse_can_outlast_the_configured_read_timeout() {
+    const EVENTS: [&str; 3] = [FIRST_CHAT_EVENT, ": heartbeat\n\n", "data: [DONE]\n\n"];
+    let mock = Router::new().route(
+        CHAT,
+        post(|| async {
+            let chunks =
+                stream::iter(EVENTS.into_iter().enumerate()).then(|(index, event)| async move {
+                    if index > 0 {
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                    }
+                    Ok::<_, Infallible>(Bytes::from_static(event.as_bytes()))
+                });
+            event_stream(Body::from_stream(chunks))
+        }),
+    );
+    let response = gateway(mock, Duration::from_millis(500), None)
+        .await
+        .oneshot(streaming_request(CHAT))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 4096).await.unwrap(),
+        EVENTS.concat()
+    );
+}
+
+#[tokio::test]
+async fn preserves_json_errors_before_an_sse_response_starts() {
+    let mock = Router::new().route(
+        CHAT,
+        post(|| async {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                Json(json!({"error": {"code": "rate_limit_exceeded"}})),
+            )
+        }),
+    );
+    let response = gateway(mock, Duration::from_secs(2), None)
+        .await
+        .oneshot(streaming_request(CHAT))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "rate_limit_exceeded"
+    );
 }

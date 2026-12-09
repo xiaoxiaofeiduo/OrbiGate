@@ -47,7 +47,19 @@ curl http://127.0.0.1:8080/v1/messages \
   -d '{"model":"deepseek-flash","max_tokens":32,"messages":[{"role":"user","content":"Hello"}]}'
 ```
 
-Use the configured model ID on each route. Each route forwards its native request fields and passes through upstream JSON responses and their status codes. Timeouts return `504`. Redirects, invalid JSON, and responses above 16 MiB return `502`. Requests with `stream: true` return `400` until SSE support is implemented.
+Use the configured model ID on each route. Each route forwards its native request fields and passes through upstream JSON responses and their status codes. Redirects, invalid JSON, and JSON response bodies above 16 MiB return `502`.
+
+### Stream responses
+
+Set `stream: true` on any of the three generation routes. With `curl`, use `-N` to see SSE events as they arrive.
+
+```bash
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"deepseek-flash","input":"Hello","stream":true}'
+```
+
+`timeout_secs` caps the full upstream request for JSON responses. For SSE, it caps the wait for response headers and each upstream read. A timeout before streaming starts returns `504`. If the stream stalls or ends before its protocol's terminal event, the response body fails. Disconnecting the client releases the upstream response.
 
 ## Verify
 

@@ -1,4 +1,5 @@
 mod api;
+mod sse;
 mod upstream;
 
 pub use upstream::Upstream;

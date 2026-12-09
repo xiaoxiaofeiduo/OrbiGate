@@ -8,7 +8,8 @@ use axum::{
 use serde_json::{json, Value};
 
 use crate::{
-    upstream::{Protocol, UpstreamError},
+    sse,
+    upstream::{Protocol, UpstreamError, UpstreamResponse},
     Upstream,
 };
 
@@ -109,16 +110,9 @@ async fn forward(
             "messages must be a nonempty array",
         );
     }
-    match request.get("stream") {
-        None | Some(Value::Null | Value::Bool(false)) => {}
-        Some(Value::Bool(true)) => {
-            return api_error(
-                protocol,
-                StatusCode::BAD_REQUEST,
-                "streaming_not_supported",
-                "Streaming is not supported yet",
-            );
-        }
+    let stream = match request.get("stream") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(stream)) => *stream,
         _ => {
             return api_error(
                 protocol,
@@ -127,10 +121,22 @@ async fn forward(
                 "stream must be a boolean",
             )
         }
-    }
+    };
 
-    match upstream.forward(protocol, &request, headers).await {
-        Ok((status, body)) => (status, [(CONTENT_TYPE, "application/json")], body).into_response(),
+    match upstream.forward(protocol, &request, headers, stream).await {
+        Ok(UpstreamResponse::Json(status, body)) => {
+            (status, [(CONTENT_TYPE, "application/json")], body).into_response()
+        }
+        Ok(UpstreamResponse::Events {
+            response,
+            content_type,
+            read_timeout,
+        }) => (
+            response.status(),
+            [(CONTENT_TYPE, content_type)],
+            sse::body(response, protocol, read_timeout),
+        )
+            .into_response(),
         Err(UpstreamError::Timeout) => api_error(
             protocol,
             StatusCode::GATEWAY_TIMEOUT,
@@ -141,7 +147,7 @@ async fn forward(
             protocol,
             StatusCode::BAD_GATEWAY,
             "upstream_error",
-            "The upstream did not return a usable JSON response",
+            "The upstream did not return a usable response",
         ),
     }
 }
