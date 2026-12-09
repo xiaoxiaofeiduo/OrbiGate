@@ -1,7 +1,7 @@
 # OrbiGate
 
 <div align="center">
-  <img src="assets/orbigate-logo.svg" alt="OrbiGate logo" width="180" />
+  <img src="assets/orbigate-logo.png" alt="OrbiGate logo" width="180" />
   <h1>OrbiGate</h1>
   <p><strong>One Gateway. Many Models. Unified Control.</strong></p>
   <p>一个网关，连接多种模型，统一管理 AI 服务。</p>
