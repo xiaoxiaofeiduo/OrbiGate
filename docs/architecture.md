@@ -1,0 +1,42 @@
+# Architecture
+
+## Current scaffold
+
+The initial executable is a single Rust application. It exposes a small Axum HTTP server and a `GET /healthz` endpoint. This is intentionally minimal: establish a working, testable core before adding provider, routing, storage, or management subsystems.
+
+## Intended logical boundaries
+
+- **API:** HTTP routes, request/response types, and streaming protocol boundaries.
+- **Domain:** Provider, model, instance, route, tenant, and usage concepts.
+- **Provider adapters:** Translate the gateway's internal request model to upstream provider protocols.
+- **Routing:** Select a provider/model instance based on policy and health.
+- **Authentication:** Validate API keys and establish tenant context.
+- **Traffic controls:** Rate limits, quotas, timeouts, retries, and fallback.
+- **Storage:** Persist configuration and usage data.
+- **Observability:** Metrics, tracing, and structured operational events.
+
+## Deployment shape
+
+Start with a modular monolith: Data Plane and Control Plane are logical boundaries, not separate deployable services in the first release. Split them only when independent scaling, security boundaries, or operational requirements justify the added complexity.
+
+## Request flow (target)
+
+```text
+Client
+  -> HTTP API
+  -> Authentication / tenant context
+  -> Request validation and traffic controls
+  -> Model and route resolution
+  -> Provider adapter
+  -> Upstream model service
+  -> Response / SSE stream
+  -> Usage record and telemetry
+```
+
+## Design constraints
+
+- Keep provider-specific protocol code out of routing policy.
+- Keep request-path work bounded and avoid unnecessary allocations.
+- Preserve streaming semantics and cancellation.
+- Do not introduce Redis, a message broker, or microservices until a concrete requirement needs them.
+- Treat all listed future capabilities as unimplemented until covered by code and tests.
