@@ -1,4 +1,5 @@
 mod admin_ui;
+mod cluster_traffic_store;
 mod config;
 mod credentials;
 mod management;
@@ -168,7 +169,7 @@ async fn prepare(
         )
     } else {
         let observer = Observer::new(archive)?;
-        let gateway = match routing.build(None, None)? {
+        let gateway = match routing.build(None, None, None)? {
             Some((pool, access)) => routed_app(pool, access, observer.clone()),
             None => app(),
         };

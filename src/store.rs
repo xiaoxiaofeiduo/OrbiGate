@@ -865,7 +865,7 @@ pub(crate) mod tests {
             .fetch_all(&store.0)
             .await
             .unwrap();
-            assert_eq!(versions, [1, 2, 3, 4, 5]);
+            assert_eq!(versions, [1, 2, 3, 4, 5, 6]);
         })
         .await;
     }

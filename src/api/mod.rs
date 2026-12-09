@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use crate::{
     observe::{self, Observation},
     sse,
-    traffic::{self, Denied},
+    traffic::{self, Permits, TrafficDenied, TRAFFIC_STATE_UNAVAILABLE},
     upstream::{service_unavailable, Protocol, UpstreamError, UpstreamResponse},
     AccessControl, ClientAccess, UpstreamPool,
 };
@@ -308,40 +308,43 @@ async fn forward(
             return api_error(protocol, StatusCode::BAD_REQUEST, code, message);
         }
     }
-    let permit = match client
-        .as_ref()
-        .map(|Extension(client)| client.admit(model))
-        .transpose()
-    {
+    let admission = match &client {
+        Some(Extension(client)) => client.admit(model).await.map(Some),
+        None => Ok(None),
+    };
+    let mut permit = match admission {
         Ok(permit) => permit,
         Err(denied) => {
             let (outcome, code, message) = match denied {
-                Denied::Rate => (
+                TrafficDenied::Rate => (
                     "rate_limited",
                     "rate_limit_exceeded",
                     "This gateway client has reached its request rate limit",
                 ),
-                Denied::Concurrency => (
+                TrafficDenied::Concurrency => (
                     "concurrency_limited",
                     "concurrency_limit_exceeded",
                     "This gateway client has reached its concurrent request limit",
                 ),
-                Denied::ModelRate => (
+                TrafficDenied::ModelRate => (
                     "model_rate_limited",
                     "model_rate_limit_exceeded",
                     "This gateway client has reached its request rate limit for this model",
                 ),
-                Denied::ModelConcurrency => (
+                TrafficDenied::ModelConcurrency => (
                     "model_concurrency_limited",
                     "model_concurrency_limit_exceeded",
                     "This gateway client has reached its concurrent request limit for this model",
                 ),
+                TrafficDenied::Unavailable => {
+                    return traffic_unavailable(protocol, observation.as_ref());
+                }
             };
             if let Some(observation) = &observation {
                 observation.outcome(outcome);
             }
             let response = api_error(protocol, StatusCode::TOO_MANY_REQUESTS, code, message);
-            return if matches!(denied, Denied::Rate | Denied::ModelRate) {
+            return if matches!(denied, TrafficDenied::Rate | TrafficDenied::ModelRate) {
                 ([(RETRY_AFTER, "1")], response).into_response()
             } else {
                 response
@@ -398,11 +401,20 @@ async fn forward(
         if let Some(observation) = &observation {
             observation.select_upstream(&instance.config.name);
         }
-        let result = instance
-            .config
-            .upstream
-            .forward(protocol, &request, headers, stream, observation.as_deref())
-            .await;
+        let forward = instance.config.upstream.forward(
+            protocol,
+            &request,
+            headers,
+            stream,
+            observation.as_deref(),
+        );
+        let result = tokio::select! {
+            biased;
+            _ = Permits::expired(&mut permit) => {
+                return traffic_unavailable(protocol, observation.as_ref());
+            }
+            result = forward => result,
+        };
         let (response, outcome, healthy, fallback) = match result {
             Ok(UpstreamResponse::Events {
                 response,
@@ -412,10 +424,16 @@ async fn forward(
                 let response = (
                     response.status(),
                     [(CONTENT_TYPE, content_type)],
-                    sse::body(response, protocol, read_timeout, observation, attempt),
+                    sse::body(
+                        response,
+                        protocol,
+                        read_timeout,
+                        observation.clone(),
+                        attempt,
+                    ),
                 )
                     .into_response();
-                return traffic::hold(response, permit);
+                return traffic::hold(response, permit, observation);
             }
             Ok(UpstreamResponse::Json(status, body)) => {
                 let outcome = match status.as_u16() {
@@ -461,7 +479,7 @@ async fn forward(
             observation.outcome(outcome);
         }
         if !fallback {
-            return traffic::hold(response, permit);
+            return traffic::hold(response, permit, observation);
         }
         last_response = Some(response);
     }
@@ -476,7 +494,19 @@ async fn forward(
             "All upstreams for this model and protocol are temporarily unavailable",
         )
     });
-    traffic::hold(response, permit)
+    traffic::hold(response, permit, observation)
+}
+
+fn traffic_unavailable(protocol: Protocol, observation: Option<&Observation>) -> Response {
+    if let Some(observation) = observation {
+        observation.outcome(TRAFFIC_STATE_UNAVAILABLE);
+    }
+    api_error(
+        protocol,
+        StatusCode::SERVICE_UNAVAILABLE,
+        TRAFFIC_STATE_UNAVAILABLE,
+        "The gateway cannot verify this client's shared traffic limit",
+    )
 }
 
 fn validate_output_tokens(

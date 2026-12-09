@@ -288,6 +288,10 @@ export function resourcePages(ctx) {
       field("credential", t("clientCredential"), {choices: preserveChoice(credentialOptions(inventory, "client"), ref(item)), value: ref(item), required: true}),
       field("tenant", t("assignedTenant"), {choices: [["", t("noTenant")], ...tenantNames()], value: item.tenant || ""}),
       modelChoices,
+      field("traffic_scope", t("trafficLimitScope"), {
+        choices: translatedOptions([["node", "trafficScopeNode"], ["cluster", "trafficScopeCluster"]]),
+        value: item.traffic_scope ?? "node", help: t("trafficScopeHelp"),
+      }),
       box("field-row", digits("rate", t("requestsPerSecond"), item.requests_per_second, false, t("blankUnlimited")),
         digits("concurrency", t("concurrencyLimit"), item.max_concurrent_requests, false, t("blankUnlimited"))),
       box("field-row", digits("body_size", t("requestBodyBytesLimit"), item.max_request_body_bytes, false, t("requestBodyLimitHelp")),
@@ -300,6 +304,7 @@ export function resourcePages(ctx) {
       const value = {name: validName(input.get("name"), t("clientName")), ...reference(input.get("credential")),
         tenant: input.get("tenant") || undefined, models: input.all("model"),
         requests_per_second: integer(input.get("rate")), max_concurrent_requests: integer(input.get("concurrency")),
+        traffic_scope: input.get("traffic_scope") === "cluster" ? "cluster" : undefined,
         max_request_body_bytes: integer(input.get("body_size")) ?? undefined,
         max_output_tokens: integer(input.get("output_limit")) ?? undefined};
       const outputLimits = [];
@@ -398,6 +403,7 @@ export function resourcePages(ctx) {
     view.heading(t("client"), ctx.can("editor") ? button(t("addClient"), () => clientEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null);
     const rows = (ctx.draft.access?.clients || []).map((value, index) => [
       value.name, value.tenant, value.models?.length ? formatList(value.models) : t("none"), value.credential_id ? names.get(value.credential_id) || t("retiredCredential") : value.api_key_env,
+      t(value.traffic_scope === "cluster" ? "trafficScopeCluster" : "trafficScopeNode"),
       value.requests_per_second, value.max_concurrent_requests,
       value.max_request_body_bytes || value.max_output_tokens || value.model_output_limits || value.model_traffic ? box("stack",
         value.max_request_body_bytes ? el("span", t("clientBodyLimitSummary", {count: formatNumber(value.max_request_body_bytes)})) : null,
@@ -409,7 +415,7 @@ export function resourcePages(ctx) {
         button(t("remove"), () => remove(t("removeClient"), t("removeClientHelp", {name: value.name}),
           (next) => access(next).clients.splice(index, 1)), "text-button")) : null,
     ]);
-    view.main.append(listFilter(t("clientAccess"), [t("client"), t("tenant"), t("model"), t("credential"), t("requestRateShort"),
+    view.main.append(listFilter(t("clientAccess"), [t("client"), t("tenant"), t("model"), t("credential"), t("trafficLimitScope"), t("requestRateShort"),
       t("concurrency"), t("perRequestLimits"), t("actions")], rows));
     const addKey = button(t("addClientCredential"), () => createCredential("client"));
     const addUpstream = button(t("addUpstreamCredential"), () => createCredential("upstream"));

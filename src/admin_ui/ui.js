@@ -202,6 +202,7 @@ function changes(prior, edit) {
     model_aliases: t("modelAliases"), priority: t("upstreamPriority"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
     tenant: t("tenant"), requests_per_second: t("requestsPerSecond"), max_concurrent_requests: t("concurrencyLimit"),
+    traffic_scope: t("trafficLimitScope"),
     max_request_body_bytes: t("requestBodyBytesLimit"), max_output_tokens: t("requestOutputTokenLimit"),
     model_output_limits: t("modelOutputLimits"),
     model_traffic: t("modelTrafficPolicies"),
@@ -211,6 +212,7 @@ function changes(prior, edit) {
   };
   const rows = [];
   const display = (value, key) => {
+    if (key === "traffic_scope") return t(value === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
     if (value == null) return t("notSet");
     if (key === "quotas") return value.map((rule, index) => [
       rule.name || t("numberedRule", {number: index + 1}), {day: t("day"), week: t("week"), month: t("month"), quarter: t("quarter")}[rule.period],

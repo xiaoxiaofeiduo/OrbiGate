@@ -81,7 +81,7 @@ Send the gateway client key as `Authorization: Bearer <key>`. Messages also acce
 
 ### Traffic limits and upstream resilience
 
-Set optional `requests_per_second` and `max_concurrent_requests` on each `[[access.clients]]` entry. Limits apply to authorized generation requests and reset with the gateway process. Rate admission uses a one-second window. An excess request receives `429`, with `Retry-After: 1` for rate limiting. A generation request holds its concurrency slot until the response ends or the client disconnects, including for SSE.
+Set optional `requests_per_second` and `max_concurrent_requests` on each `[[access.clients]]` entry. Limits apply to authorized generation requests. Rate admission uses a one-second window. An excess request receives `429`, with `Retry-After: 1` for rate limiting. A generation request holds its concurrency slot until the response ends or the client disconnects, including for SSE.
 
 In **Clients**, edit a client to set per-request limits. In TOML, add the following fields to that client's existing `[[access.clients]]` entry.
 
@@ -101,9 +101,11 @@ Under an allowed model in **Clients**, expand its traffic policy to restrict pro
 model_traffic = { "shared-model" = { protocols = ["chat_completions", "responses"], requests_per_second = 2, max_concurrent_requests = 1 } }
 ```
 
-A client without a model policy retains its existing access and limits. Set at least one unique protocol when restricting a model. A disallowed protocol returns `403`. Client-wide and model-specific limits both apply on each node. Requests for the same model share its rate and concurrency limits across protocols. A request rejected by either scope consumes no rate allowance from the other. SSE releases both concurrency slots on completion or disconnect. Upgrade all nodes before publishing a revision that uses `model_traffic`.
+A client without a model policy retains its existing access and limits. Set at least one unique protocol when restricting a model. A disallowed protocol returns `403`. Requests for the same model share its rate and concurrency limits across protocols. A rate or concurrency rejection consumes no rate allowance. SSE releases both concurrency slots on completion or disconnect. Upgrade all nodes before publishing a revision that uses `model_traffic`.
 
-When a configuration revision changes on a node, the rate window and active request counts for the same client and public model carry over. The new limits apply to new requests. If the new concurrency limit is at or below the active request count, new requests receive `429` until enough responses finish or disconnect. This includes existing responses that started when concurrency was unlimited.
+In **Clients → Traffic limit scope**, choose **Per node** (the default) or **Shared across nodes**. Per-node counters reset with the gateway process. Shared counters require PostgreSQL management and use the database clock for fixed one-second windows. Shared mode applies to both the client total and its per-model rates and concurrency. Set `traffic_scope = "cluster"` on the existing client entry for a TOML bootstrap. Upgrade every node and drain the client's active requests before switching scopes. Resume traffic once all nodes have applied the new revision.
+
+Within the same scope, counters for a client and public model carry over across configuration revisions. A lower concurrency limit rejects new requests until the active count falls below it, including requests admitted while concurrency was unlimited. In shared mode, PostgreSQL atomically checks both limits. Each request has a 30-second lease renewed every 10 seconds during normal operation. Node failure leaves the slot reserved until its last lease expires. A stale configuration or unavailable database returns `503` for new requests in shared mode. A stream that loses its lease closes and records `traffic_state_unavailable`.
 
 Use `[resilience]` to control attempts and instance ejection.
 
@@ -285,7 +287,7 @@ Use `GET /v1/admin/usage?tenant=analytics&period=month` to read totals by model 
 
 The gateway totals final provider-reported input and output tokens. Cached input is already part of input tokens. It reports missing categories, unpriced requests, and interrupted streams separately. Fee calculation uses configured prices and preserves fractional micros in PostgreSQL. New entries use the UTC day the request started, including delayed writes. Records without a request start timestamp use the database record date. Aggregate rows survive request log expiration and restarts. Pricing and coverage changes affect new observations.
 
-Enforcement checks committed usage before upstream forwarding. Concurrent requests admitted before settlement can take a window above its threshold. Client concurrency limits apply on each node. A strict cap would require a cluster-wide reservation and a dependable upper bound on provider usage before forwarding.
+Enforcement checks committed usage before upstream forwarding. Concurrent requests admitted before settlement can take a window above its threshold. Shared concurrency can reduce the exposure. A strict Token or cost cap requires a usage reservation and a dependable upper bound on provider usage before forwarding.
 
 ## Verify
 

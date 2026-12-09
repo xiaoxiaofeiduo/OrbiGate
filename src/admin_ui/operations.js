@@ -31,11 +31,12 @@ const outcomes = {
   model_protocol_denied: "modelProtocolDenied",
   model_rate_limited: "modelRateLimited",
   model_concurrency_limited: "modelConcurrencyLimited",
+  traffic_state_unavailable: "trafficStateUnavailable",
 };
 const outcomeName = (name) => Object.hasOwn(outcomes, name) ? t(outcomes[name]) : name;
 const limitOutcomes = ["request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
   "output_token_limit_exceeded", "rate_limited", "concurrency_limited", "quota_limited", "model_protocol_denied",
-  "model_rate_limited", "model_concurrency_limited"];
+  "model_rate_limited", "model_concurrency_limited", "traffic_state_unavailable"];
 const total = (usage) => usage?.input == null || usage.output == null ? null : BigInt(usage.input) + BigInt(usage.output);
 const archiveState = (state) => Object.hasOwn(states, state) ? t(states[state]) : state || "—";
 const requestPath = (id) => "/logs/" + encodeURIComponent(id);

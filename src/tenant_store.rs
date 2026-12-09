@@ -66,7 +66,7 @@ impl Store {
              SELECT day, record->>'tenant', record->>'client', record->>'model', COALESCE(record->'price'->>'currency', ''),
                 1, (input IS NOT NULL)::int, (cached IS NOT NULL)::int, (output IS NOT NULL)::int,
                 COALESCE((record->>'stream')::boolean AND record->>'outcome' IN
-                    ('client_cancelled', 'stream_truncated', 'stream_timeout', 'upstream_stream_error', 'upstream_incomplete'), false)::int,
+                    ('client_cancelled', 'stream_truncated', 'stream_timeout', 'upstream_stream_error', 'upstream_incomplete', 'traffic_state_unavailable'), false)::int,
                 (cost_picos IS NOT NULL)::int, COALESCE(input, 0), COALESCE(cached, 0), COALESCE(output, 0), COALESCE(cost_picos, 0)
              FROM billed
              ON CONFLICT (tenant, day, client, model, currency) DO UPDATE SET

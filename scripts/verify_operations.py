@@ -10,7 +10,7 @@ from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
 from threading import Barrier
-from time import perf_counter
+from time import perf_counter, sleep
 from urllib.parse import urlencode
 from uuid import UUID, uuid4
 
@@ -343,6 +343,117 @@ def verify_hot_reload_limits(lab):
           "accepted new requests after those streams completed.", flush=True)
 
 
+def verify_cluster_traffic(lab):
+    def configure(config):
+        client = config["access"]["clients"][0]
+        client.update(traffic_scope="cluster", max_concurrent_requests=2)
+        client["model_traffic"]["amber"]["max_concurrent_requests"] = 1
+
+    publish(lab, configure)
+    route = "/v1/chat/completions"
+
+    def generate(model="amber", delay=0):
+        return invoke(lab.proxy, route, model=model, delay=delay, output_tokens=32)
+
+    def assert_rejected(node, reason, model="amber", status=429):
+        row = generate(model)
+        assert (row["node"], row["status"], row["error"]) == (node, status, reason), row
+
+    def database(statement):
+        return lab.compose("exec", "-T", "postgres", "psql", "-U", "orbigate", "-d", "orbigate", "-tAc", statement)
+
+    def wait_release():
+        eventually("the amber concurrency slot is free", lambda: database(
+            "SELECT count(*) FROM orbigate_traffic_leases WHERE client = 'verification' "
+            "AND model = 'amber' AND expires_at > now()"
+        ) == "0")
+
+    lab.only("a")
+    started = perf_counter()
+    amber = Stream(lab.proxy, route, "a", "amber", delay=35, output_tokens=32)
+    try:
+        lab.only("b")
+        assert_rejected("b", "model_concurrency_limit_exceeded")
+        green = Stream(lab.proxy, route, "b", "green", delay=4, output_tokens=32)
+        try:
+            assert_rejected("b", "concurrency_limit_exceeded", "blue")
+            green.finish(True)
+        finally:
+            green.connection.close()
+
+        sleep(max(0, 31 - (perf_counter() - started)))
+        assert_rejected("b", "model_concurrency_limit_exceeded")
+        amber.finish(True)
+    finally:
+        amber.connection.close()
+    eventually("the peer admits new traffic after the stream ends", lambda: generate()["status"] == 200)
+
+    # A short database outage denies new admissions. Existing leases can recover.
+    wait_release()
+    amber = Stream(lab.proxy, route, "b", "amber", delay=7, output_tokens=32)
+    try:
+        lab.compose("pause", "postgres")
+        try:
+            assert_rejected("b", "traffic_state_unavailable", status=503)
+        finally:
+            lab.compose("unpause", "postgres")
+        amber.finish(True)
+    finally:
+        amber.connection.close()
+
+    wait_release()
+    revoked = Stream(lab.proxy, route, "b", "amber", delay=20, output_tokens=32)
+    try:
+        removed = database("DELETE FROM orbigate_traffic_leases WHERE client = 'verification' "
+                           "AND model = 'amber' AND expires_at > now()")
+        assert removed == "DELETE 1", removed
+        revoked.finish(False)
+
+        def logged_lease_loss():
+            code, _, log = lab.admin("b", f"/logs/{revoked.request_id}")
+            return code == 200 and log["outcome"] == "traffic_state_unavailable"
+
+        eventually("the interrupted SSE is logged as a lost lease", logged_lease_loss)
+    finally:
+        revoked.connection.close()
+
+    lab.only("a")
+    lost = Stream(lab.proxy, route, "a", "amber", delay=35, output_tokens=32)
+    try:
+        lab.only("b")
+        lab.compose("kill", "-s", "SIGKILL", "gateway-a")
+        lost.finish(False)
+        assert_rejected("b", "model_concurrency_limit_exceeded")
+        eventually("the peer recovers the failed node's expired lease", lambda: generate()["status"] == 200,
+                   seconds=36)
+        code, _, upstream = request(lab.fixture, "/?tag=" + lost.tag)
+        assert code == 200 and upstream["calls"] == 1, upstream
+    finally:
+        lost.connection.close()
+    lab.compose("up", "-d", "--no-build", "--wait", "gateway-a")
+
+    def set_rate(config):
+        client = config["access"]["clients"][0]
+        client.pop("max_concurrent_requests")
+        amber = client["model_traffic"]["amber"]
+        amber.pop("max_concurrent_requests")
+        amber["requests_per_second"] = 1
+
+    publish(lab, set_rate)
+    gate = Barrier(16)
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = list(pool.map(lambda _: invoke(lab.proxy, route, barrier=gate, delay=0, output_tokens=32), range(16)))
+    passed = [row for row in results if row["status"] == 200]
+    rejected = [row for row in results if row["status"] == 429]
+    assert 1 <= len(passed) <= 2 and len(passed) + len(rejected) == 16, results
+    assert {row["node"] for row in rejected} == {"a", "b"}, results
+    assert all(row["error"] == "model_rate_limit_exceeded" and row["retry_after"] == "1" for row in rejected), results
+    print("Cluster limits: both nodes shared model and client concurrency, renewed a 35-second SSE, "
+          "denied new work during PostgreSQL loss, closed SSE after lease loss, reclaimed a killed node's lease, "
+          "and enforced one model rate.",
+          flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -360,6 +471,7 @@ def main():
             verify_failures(lab, args.requests)
             verify_request_limits(lab)
             verify_hot_reload_limits(lab)
+            verify_cluster_traffic(lab)
         except Exception:
             print(lab.compose("logs", "--tail", "12"), file=sys.stderr)
             raise

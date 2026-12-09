@@ -1,6 +1,7 @@
 mod access;
 mod api;
 mod archive;
+mod cluster_traffic;
 mod observe;
 mod quota;
 mod recovery;
@@ -12,6 +13,7 @@ mod upstream;
 mod usage;
 
 pub use access::{AccessControl, ClientAccess, ModelTrafficPolicy};
+pub use cluster_traffic::{ClusterAdmission, ClusterTrafficStore, CLUSTER_LEASE_SECONDS};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
 };
@@ -21,7 +23,7 @@ pub use quota::{
 pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
-pub use traffic::{ClientLimits, TrafficRegistry};
+pub use traffic::{ClientLimits, TrafficDenied, TrafficRegistry};
 pub use upstream::{Protocol, Upstream};
 
 pub fn app() -> axum::Router {

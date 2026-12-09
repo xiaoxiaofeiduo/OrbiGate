@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::traffic::{ClientLimits, Denied, LocalPermits, Traffic, TrafficRegistry};
+use crate::{
+    cluster_traffic::{ClusterAdmission, ClusterPermit, ClusterTrafficStore},
+    traffic::{ClientLimits, Permits, Traffic, TrafficDenied, TrafficRegistry},
+};
 use crate::{Protocol, TenantAccess};
 
 const DEFAULT_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
@@ -39,6 +42,8 @@ pub struct ClientAccess {
     pub(crate) max_request_body_bytes: Option<NonZeroUsize>,
     max_output_tokens: Option<NonZeroU64>,
     model_output_limits: BTreeMap<String, NonZeroU64>,
+    cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
+    revision: i64,
     tenant: Option<Arc<TenantAccess>>,
 }
 
@@ -62,6 +67,8 @@ impl ClientAccess {
             max_request_body_bytes: None,
             max_output_tokens: None,
             model_output_limits: BTreeMap::new(),
+            cluster_traffic: None,
+            revision: 0,
             tenant: None,
         })
     }
@@ -136,13 +143,35 @@ impl ClientAccess {
         self
     }
 
+    pub fn with_cluster_traffic(mut self, store: Arc<dyn ClusterTrafficStore>) -> Self {
+        self.cluster_traffic = Some(store);
+        self
+    }
+
     pub(crate) fn tenant(&self) -> Option<&TenantAccess> {
         self.tenant.as_deref()
     }
 
-    pub(crate) fn admit(&self, model: &str) -> Result<LocalPermits, Denied> {
-        self.traffic
-            .enter(self.model_traffic.get(model).map(|policy| &policy.traffic))
+    pub(crate) async fn admit(&self, model: &str) -> Result<Permits, TrafficDenied> {
+        let traffic = self.model_traffic.get(model).map(|policy| &policy.traffic);
+        if let Some(store) = &self.cluster_traffic {
+            let permit = ClusterPermit::acquire(
+                store,
+                ClusterAdmission {
+                    id: uuid::Uuid::new_v4(),
+                    client: &self.name,
+                    model,
+                    revision: self.revision,
+                    client_limits: self.traffic.limits(),
+                    model_limits: traffic.map(Traffic::limits),
+                },
+            )
+            .await?;
+            Ok(Permits::Cluster(permit))
+        } else {
+            let permits = self.traffic.enter(traffic)?;
+            Ok(Permits::Local { _permits: permits })
+        }
     }
 
     pub(crate) fn allows_protocol(&self, model: &str, protocol: Protocol) -> bool {
@@ -198,6 +227,13 @@ impl AccessControl {
             for (model, policy) in &mut client.model_traffic {
                 registry.attach(&client.name, Some(model), &mut policy.traffic);
             }
+        }
+        self
+    }
+
+    pub fn with_revision(mut self, revision: i64) -> Self {
+        for client in &mut self.clients {
+            Arc::make_mut(client).revision = revision;
         }
         self
     }

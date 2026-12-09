@@ -65,6 +65,7 @@ impl ManagementTasks {
         self.state
             .store
             .start_retention(config.log_retention_days, config.body_retention_days);
+        self.state.store.start_traffic_cleanup();
         start_config_sync(
             &self.state,
             Duration::from_secs(config.config_sync_interval_secs.get().into()),
@@ -160,7 +161,12 @@ pub(crate) async fn start(
     );
     let (revision, routing) = active;
     let mut traffic = TrafficRegistry::default();
-    let router = build_router(routing, observer.clone(), &mut traffic);
+    let router = build_router(
+        routing,
+        revision.metadata.revision,
+        observer.clone(),
+        &mut traffic,
+    );
     let state = Arc::new(Management {
         store,
         active: RwLock::new(Active {
@@ -275,7 +281,12 @@ fn activate(state: &Management, revision: Revision, config: GatewayConfig) {
         previous_revision = active.revision.metadata.revision,
         "Gateway configuration activated"
     );
-    active.router = build_router(config, state.observer.clone(), &mut active.traffic);
+    active.router = build_router(
+        config,
+        revision.metadata.revision,
+        state.observer.clone(),
+        &mut active.traffic,
+    );
     active.revision = revision;
     active.blocked_revision = None;
 }
@@ -333,18 +344,26 @@ async fn build(
         managed = scope_with_credentials(scope, store, vault, &ids).await?;
         &managed
     };
+    let store = Arc::new(store.clone());
     config
         .clone()
-        .build(Some(scope), Some(Arc::new(store.clone())))
+        .build(Some(scope), Some(store.clone()), Some(store))
 }
 
 fn build_router(
     config: GatewayConfig,
+    revision: i64,
     observer: Observer,
     traffic: &mut TrafficRegistry,
 ) -> Router {
     match config {
-        Some((pool, access)) => routed_app(pool, access.with_traffic_registry(traffic), observer),
+        Some((pool, access)) => routed_app(
+            pool,
+            access
+                .with_traffic_registry(traffic)
+                .with_revision(revision),
+            observer,
+        ),
         None => app(),
     }
 }

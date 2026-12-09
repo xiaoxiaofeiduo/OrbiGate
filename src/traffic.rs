@@ -14,6 +14,10 @@ use axum::{
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use tokio::sync::Semaphore;
 
+use crate::{cluster_traffic::ClusterPermit, observe::Observation};
+
+pub(crate) const TRAFFIC_STATE_UNAVAILABLE: &str = "traffic_state_unavailable";
+
 #[derive(Clone, Default)]
 pub struct ClientLimits {
     pub requests_per_second: Option<NonZeroU32>,
@@ -43,16 +47,23 @@ struct Window {
     used: u64,
 }
 
-pub(crate) enum Denied {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrafficDenied {
     Rate,
     Concurrency,
     ModelRate,
     ModelConcurrency,
+    Unavailable,
 }
 
 pub(crate) struct LocalPermits {
     client: Arc<Mutex<Counters>>,
     model: Option<Arc<Mutex<Counters>>>,
+}
+
+pub(crate) enum Permits {
+    Local { _permits: LocalPermits },
+    Cluster(ClusterPermit),
 }
 
 impl TrafficRegistry {
@@ -87,25 +98,29 @@ impl Traffic {
         })
     }
 
-    pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, Denied> {
+    pub(crate) fn limits(&self) -> &ClientLimits {
+        &self.limits
+    }
+
+    pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, TrafficDenied> {
         // Keep the lock order client then model. Charge both scopes only after both pass.
         let mut client_counts = self.counters.lock().unwrap();
         let mut model_counts = model.map(|traffic| traffic.counters.lock().unwrap());
         let now = Instant::now();
         if client_counts.at_concurrency_limit(&self.limits) {
-            return Err(Denied::Concurrency);
+            return Err(TrafficDenied::Concurrency);
         }
         if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
             if counts.at_concurrency_limit(&model.limits) {
-                return Err(Denied::ModelConcurrency);
+                return Err(TrafficDenied::ModelConcurrency);
             }
         }
         if client_counts.at_rate_limit(&self.limits, now) {
-            return Err(Denied::Rate);
+            return Err(TrafficDenied::Rate);
         }
         if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
             if counts.at_rate_limit(&model.limits, now) {
-                return Err(Denied::ModelRate);
+                return Err(TrafficDenied::ModelRate);
             }
         }
         client_counts.record_admission(now);
@@ -165,7 +180,11 @@ impl Drop for LocalPermits {
     }
 }
 
-pub(crate) fn hold(response: Response, permits: Option<LocalPermits>) -> Response {
+pub(crate) fn hold(
+    response: Response,
+    permits: Option<Permits>,
+    observation: Option<Observation>,
+) -> Response {
     let Some(permits) = permits else {
         return response;
     };
@@ -178,13 +197,15 @@ pub(crate) fn hold(response: Response, permits: Option<LocalPermits>) -> Respons
         Body::new(PermittedBody {
             body,
             permits: Some(permits),
+            observation,
         }),
     )
 }
 
 struct PermittedBody {
     body: Body,
-    permits: Option<LocalPermits>,
+    permits: Option<Permits>,
+    observation: Option<Observation>,
 }
 
 impl HttpBody for PermittedBody {
@@ -195,6 +216,18 @@ impl HttpBody for PermittedBody {
         mut self: Pin<&mut Self>,
         context: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
+        if let Some(Permits::Cluster(lease)) = &mut self.permits {
+            if lease.poll_expired(context).is_ready() {
+                if let Some(observation) = &self.observation {
+                    observation.outcome(TRAFFIC_STATE_UNAVAILABLE);
+                }
+                self.body = Body::empty();
+                self.permits.take();
+                return Poll::Ready(Some(Err(axum::Error::new(std::io::Error::other(
+                    "cluster traffic lease expired",
+                )))));
+            }
+        }
         let frame = Pin::new(&mut self.body).poll_frame(context);
         if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
             self.permits.take();
@@ -208,6 +241,15 @@ impl HttpBody for PermittedBody {
 
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
+    }
+}
+
+impl Permits {
+    pub(crate) async fn expired(permits: &mut Option<Self>) {
+        match permits {
+            Some(Self::Cluster(permit)) => std::future::poll_fn(|cx| permit.poll_expired(cx)).await,
+            _ => std::future::pending::<()>().await,
+        }
     }
 }
 
@@ -242,12 +284,12 @@ mod tests {
         registry.attach("app", Some("chat"), &mut model);
         assert!(matches!(
             client.enter(Some(&model)),
-            Err(Denied::Concurrency)
+            Err(TrafficDenied::Concurrency)
         ));
         drop(first);
         assert!(matches!(
             client.enter(Some(&model)),
-            Err(Denied::ModelConcurrency)
+            Err(TrafficDenied::ModelConcurrency)
         ));
         drop(second);
         assert!(client.enter(Some(&model)).is_ok());
@@ -276,9 +318,9 @@ mod tests {
         registry.attach("app", Some("chat"), &mut new_model);
         assert!(matches!(
             new_client.enter(Some(&new_model)),
-            Err(Denied::ModelRate)
+            Err(TrafficDenied::ModelRate)
         ));
         assert!(new_client.enter(None).is_ok());
-        assert!(matches!(new_client.enter(None), Err(Denied::Rate)));
+        assert!(matches!(new_client.enter(None), Err(TrafficDenied::Rate)));
     }
 }

@@ -57,6 +57,7 @@ try {
   await link("Clients").click();
   await button("Edit").click();
   await heading("Edit client");
+  await page.locator('select[name="traffic_scope"]').selectOption("cluster");
   await page.getByRole("textbox", {name: /^Request body limit/}).fill("512");
   await page.getByRole("textbox", {name: /^Output tokens per request When set/}).fill("128");
   const summary = page.getByText(`Traffic policy for ${model}`, {exact: true});
@@ -68,6 +69,7 @@ try {
   await policy.getByRole("checkbox", {name: "Messages", exact: true}).uncheck();
   await button("Save draft").click();
   await page.getByText(`${model} ≤ 64 tokens`, {exact: true}).waitFor();
+  await cell("Shared across nodes").waitFor();
 
   await link("Model pricing").click();
   await heading("Model pricing");
@@ -93,6 +95,7 @@ try {
   assert.equal(config.upstream.model_aliases[model], providerModel);
   assert.equal(config.upstream.priority, 10);
   const client = config.access.clients[0];
+  assert.equal(client.traffic_scope, "cluster");
   assert.equal(client.max_request_body_bytes, 512);
   assert.equal(client.max_output_tokens, 128);
   assert.equal(client.model_output_limits[model], 64);
@@ -146,6 +149,7 @@ try {
   assert.equal(restoredConfig.access.clients[0].max_output_tokens, undefined);
   assert.equal(restoredConfig.access.clients[0].model_output_limits, undefined);
   assert.equal(restoredConfig.access.clients[0].model_traffic, undefined);
+  assert.equal(restoredConfig.access.clients[0].traffic_scope, undefined);
   assert.equal((await complete({})).status(), 200);
   await link("Model pricing").click();
   const prices = page.getByRole("row").filter({has: cell(model)});
@@ -190,7 +194,7 @@ try {
   await page.reload();
   await heading("Connect to the admin console");
   assert.equal(await page.locator("html").getAttribute("lang"), "en");
-  console.log("Console verified: aliases, priority, model traffic, request limits, language preference, publishing, restore, archives, operators, and read-only access.");
+  console.log("Console verified: aliases, priority, traffic scope, model traffic, request limits, language preference, publishing, restore, archives, operators, and read-only access.");
 } finally {
   await browser.close();
 }

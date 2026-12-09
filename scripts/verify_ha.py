@@ -82,7 +82,13 @@ class Fixture(BaseHTTPRequestHandler):
             self.wfile.write(b"data: " + first + b"\n\n")
             self.wfile.flush()
             if "fixture_delay" in request:
-                sleep(request["fixture_delay"])
+                remaining = request["fixture_delay"]
+                while remaining > 2:
+                    sleep(2)
+                    self.wfile.write(b": waiting\n\n")
+                    self.wfile.flush()
+                    remaining -= 2
+                sleep(remaining)
                 usage = USAGE[self.path]
                 if self.path == "/v1/chat/completions":
                     self.wfile.write(event(None, {"choices": [], "usage": usage}))

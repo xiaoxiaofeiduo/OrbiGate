@@ -11,9 +11,9 @@ use std::{
 };
 
 use orbigate::{
-    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ModelPrice, ModelTrafficPolicy,
-    Protocol, QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess,
-    Upstream, UpstreamInstance, UpstreamPool,
+    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ClusterTrafficStore, ModelPrice,
+    ModelTrafficPolicy, Protocol, QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage,
+    ResiliencePolicy, TenantAccess, Upstream, UpstreamInstance, UpstreamPool,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -255,6 +255,20 @@ struct TenantConfig {
     quotas: Vec<QuotaRule>,
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum TrafficScope {
+    #[default]
+    Node,
+    Cluster,
+}
+
+impl TrafficScope {
+    fn is_node(&self) -> bool {
+        matches!(self, Self::Node)
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct ClientConfig {
@@ -267,6 +281,8 @@ struct ClientConfig {
     tenant: Option<String>,
     requests_per_second: Option<NonZeroU32>,
     max_concurrent_requests: Option<NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "TrafficScope::is_node")]
+    traffic_scope: TrafficScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_request_body_bytes: Option<NonZeroUsize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -284,6 +300,7 @@ impl AccessConfig {
         scope: Option<&CredentialScope>,
         pool: &UpstreamPool,
         quota_usage: Option<Arc<dyn QuotaUsage>>,
+        cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
     ) -> Result<AccessControl, Box<dyn Error>> {
         let tenants = self.load_tenants(pool, quota_usage)?;
         let mut clients = Vec::with_capacity(self.clients.len());
@@ -330,6 +347,13 @@ impl AccessConfig {
                 )
                 .and_then(|access| access.with_model_traffic(client.model_traffic.clone()))
                 .map_err(|error| format!("gateway client {}: {error}", client.name))?;
+            if matches!(client.traffic_scope, TrafficScope::Cluster) {
+                access = access.with_cluster_traffic(
+                    cluster_traffic
+                        .clone()
+                        .ok_or("cluster traffic limits require PostgreSQL management")?,
+                );
+            }
             if let Some(tenant) = &client.tenant {
                 let tenant = tenants.get(tenant).ok_or_else(|| {
                     format!(
@@ -729,7 +753,7 @@ impl Config {
     pub(crate) fn take_routes(
         &mut self,
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
-        self.take_routing().build(None, None)
+        self.take_routing().build(None, None, None)
     }
 
     pub(crate) fn log_filter(&self) -> Result<EnvFilter, Box<dyn Error>> {
@@ -759,6 +783,7 @@ impl RoutingConfig {
         self,
         scope: Option<&CredentialScope>,
         quota_usage: Option<Arc<dyn QuotaUsage>>,
+        cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
     ) -> Result<Option<(UpstreamPool, AccessControl)>, Box<dyn Error>> {
         validate_sources(self.upstream.as_ref(), &self.upstreams)?;
         let sources = match self.upstream {
@@ -795,7 +820,9 @@ impl RoutingConfig {
             consecutive_failures: self.resilience.consecutive_failures,
             cooldown: Duration::from_secs(self.resilience.cooldown_secs.get()),
         });
-        let access = self.access.load(&keys, scope, &pool, quota_usage)?;
+        let access = self
+            .access
+            .load(&keys, scope, &pool, quota_usage, cluster_traffic)?;
         Ok(Some((pool, access)))
     }
 
