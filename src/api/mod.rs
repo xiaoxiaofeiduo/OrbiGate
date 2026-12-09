@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{rejection::JsonRejection, Request, State},
+    extract::{rejection::JsonRejection, DefaultBodyLimit, Request, State},
     http::{
         header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, WWW_AUTHENTICATE},
         HeaderMap, StatusCode,
@@ -82,6 +82,9 @@ async fn authenticate(
             client.tenant().map(|tenant| tenant.name.as_str()),
         );
     }
+    if let Some(limit) = client.max_request_body_bytes {
+        DefaultBodyLimit::max(limit.get()).apply(&mut request);
+    }
     request.extensions_mut().insert(client);
     next.run(request).await
 }
@@ -97,9 +100,15 @@ async fn models(
     let data: Vec<_> = pool
         .models()
         .filter(|model| {
-            client
-                .as_ref()
-                .is_none_or(|Extension(client)| client.allows(model))
+            client.as_ref().is_none_or(|Extension(client)| {
+                client.allows(model)
+                    && pool.routes_for(model).is_some_and(|routes| {
+                        Protocol::ALL.iter().any(|protocol| {
+                            !routes[*protocol as usize].is_empty()
+                                && client.allows_protocol(model, *protocol)
+                        })
+                    })
+            })
         })
         .map(|model| {
             json!({
@@ -176,6 +185,22 @@ async fn forward(
     let observation = observation.map(|Extension(observation)| observation);
     let Json(request) = match request {
         Ok(payload) => payload,
+        Err(error)
+            if error.status() == StatusCode::PAYLOAD_TOO_LARGE
+                && client
+                    .as_ref()
+                    .is_some_and(|Extension(client)| client.max_request_body_bytes.is_some()) =>
+        {
+            if let Some(observation) = &observation {
+                observation.outcome("request_body_limit_exceeded");
+            }
+            return api_error(
+                protocol,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request_body_limit_exceeded",
+                "The request body exceeds this gateway client's size limit",
+            );
+        }
         Err(error) => {
             return api_error(protocol, error.status(), "invalid_json", &error.body_text())
         }
@@ -217,6 +242,23 @@ async fn forward(
             "The requested model is unavailable",
         );
     };
+    if let Some(observation) = &observation {
+        observation.requested_model(model);
+    }
+    if client
+        .as_ref()
+        .is_some_and(|Extension(client)| !client.allows_protocol(model, protocol))
+    {
+        if let Some(observation) = &observation {
+            observation.outcome("model_protocol_denied");
+        }
+        return api_error(
+            protocol,
+            StatusCode::FORBIDDEN,
+            "model_protocol_denied",
+            "This gateway API key cannot use the requested protocol for this model",
+        );
+    }
     if protocol != Protocol::Responses
         && !request
             .get("messages")
@@ -255,12 +297,23 @@ async fn forward(
     if let Some(observation) = &observation {
         observation.stream_requested(stream);
     }
+    if let Some(limit) = client
+        .as_ref()
+        .and_then(|Extension(client)| client.output_limit(model))
+    {
+        if let Err((code, message)) = validate_output_tokens(protocol, &request, limit.get()) {
+            if let Some(observation) = &observation {
+                observation.outcome(code);
+            }
+            return api_error(protocol, StatusCode::BAD_REQUEST, code, message);
+        }
+    }
     let permit = match client
         .as_ref()
-        .map(|Extension(client)| client.admit())
+        .map(|Extension(client)| client.admit(model))
         .transpose()
     {
-        Ok(permit) => permit.flatten(),
+        Ok(permit) => permit,
         Err(denied) => {
             let (outcome, code, message) = match denied {
                 Denied::Rate => (
@@ -273,12 +326,22 @@ async fn forward(
                     "concurrency_limit_exceeded",
                     "This gateway client has reached its concurrent request limit",
                 ),
+                Denied::ModelRate => (
+                    "model_rate_limited",
+                    "model_rate_limit_exceeded",
+                    "This gateway client has reached its request rate limit for this model",
+                ),
+                Denied::ModelConcurrency => (
+                    "model_concurrency_limited",
+                    "model_concurrency_limit_exceeded",
+                    "This gateway client has reached its concurrent request limit for this model",
+                ),
             };
             if let Some(observation) = &observation {
                 observation.outcome(outcome);
             }
             let response = api_error(protocol, StatusCode::TOO_MANY_REQUESTS, code, message);
-            return if matches!(denied, Denied::Rate) {
+            return if matches!(denied, Denied::Rate | Denied::ModelRate) {
                 ([(RETRY_AFTER, "1")], response).into_response()
             } else {
                 response
@@ -288,7 +351,7 @@ async fn forward(
     if let Some(Extension(client)) = &client {
         if let Some(tenant) = client.tenant() {
             if let Some(observation) = &observation {
-                observation.quota_model(model, tenant.prices.get(model));
+                observation.model_price(tenant.prices.get(model));
             }
             match tenant.retry_after(client.name(), model).await {
                 Ok(Some(seconds)) => {
@@ -333,7 +396,7 @@ async fn forward(
         .take(pool.policy.max_attempts.get())
     {
         if let Some(observation) = &observation {
-            observation.configure(model, &instance.config.name, stream);
+            observation.select_upstream(&instance.config.name);
         }
         let result = instance
             .config
@@ -414,6 +477,61 @@ async fn forward(
         )
     });
     traffic::hold(response, permit)
+}
+
+fn validate_output_tokens(
+    protocol: Protocol,
+    request: &Value,
+    limit: u64,
+) -> Result<(), (&'static str, &'static str)> {
+    let (field, missing) = match protocol {
+        Protocol::ChatCompletions => (
+            "max_tokens",
+            "Supply max_tokens or max_completion_tokens for this gateway client",
+        ),
+        Protocol::Responses => (
+            "max_output_tokens",
+            "Supply max_output_tokens for this gateway client",
+        ),
+        Protocol::Messages => ("max_tokens", "Supply max_tokens for this gateway client"),
+    };
+    let token_value = request.get(field).filter(|value| !value.is_null());
+    let (token_value, choices) = if protocol == Protocol::ChatCompletions {
+        let completion = request
+            .get("max_completion_tokens")
+            .filter(|value| !value.is_null());
+        if completion.is_some() && token_value.is_some() {
+            return Err((
+                "invalid_output_token_limit",
+                "Supply only one of max_tokens and max_completion_tokens",
+            ));
+        }
+        let choices = match request.get("n").filter(|value| !value.is_null()) {
+            Some(value) => value
+                .as_u64()
+                .filter(|count| *count > 0)
+                .ok_or(("invalid_output_token_limit", "n must be a positive integer"))?,
+            None => 1,
+        };
+        (completion.or(token_value), choices)
+    } else {
+        (token_value, 1)
+    };
+    let tokens = token_value
+        .ok_or(("output_token_limit_required", missing))?
+        .as_u64()
+        .filter(|tokens| *tokens > 0)
+        .ok_or((
+            "invalid_output_token_limit",
+            "The output token limit must be a positive integer",
+        ))?;
+    if tokens > limit / choices {
+        return Err((
+            "output_token_limit_exceeded",
+            "The requested output token limit exceeds this gateway client's allowance",
+        ));
+    }
+    Ok(())
 }
 
 fn api_error(protocol: Protocol, status: StatusCode, code: &str, message: &str) -> Response {

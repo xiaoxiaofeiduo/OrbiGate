@@ -515,17 +515,17 @@ fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) ->
 }
 
 impl Exchange {
-    pub(crate) fn quota_model(&self, model: &str, price: Option<&ModelPrice>) {
-        let mut data = self.data.lock().unwrap();
-        data.model = Some(model.to_owned());
-        data.price = price.cloned();
+    pub(crate) fn requested_model(&self, model: &str) {
+        self.data.lock().unwrap().model = Some(model.to_owned());
     }
 
-    pub(crate) fn configure(&self, model: &str, upstream: &str, stream: bool) {
+    pub(crate) fn model_price(&self, price: Option<&ModelPrice>) {
+        self.data.lock().unwrap().price = price.cloned();
+    }
+
+    pub(crate) fn select_upstream(&self, upstream: &str) {
         let mut data = self.data.lock().unwrap();
-        data.model = Some(model.to_owned());
         data.upstream = Some(upstream.to_owned());
-        data.stream = Some(stream);
         data.outcome = None;
     }
 

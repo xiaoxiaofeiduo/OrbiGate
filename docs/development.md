@@ -83,6 +83,30 @@ Send the gateway client key as `Authorization: Bearer <key>`. Messages also acce
 
 Set optional `requests_per_second` and `max_concurrent_requests` on each `[[access.clients]]` entry. Limits apply to authorized generation requests and reset with the gateway process. Rate admission uses a one-second window. An excess request receives `429`, with `Retry-After: 1` for rate limiting. A generation request holds its concurrency slot until the response ends or the client disconnects, including for SSE.
 
+In **Clients**, edit a client to set per-request limits. In TOML, add the following fields to that client's existing `[[access.clients]]` entry.
+
+```toml
+max_request_body_bytes = 524288
+max_output_tokens = 2048
+model_output_limits = { "shared-model" = 512 }
+```
+
+The body limit accepts 1 through 2,097,152 bytes and returns `413` for a larger body, including chunked uploads. Omit it to keep the 2 MiB default. The output limit uses the lower of the client-wide and model-specific values when both apply. Model-specific limits use the public model ID granted to that client.
+
+When an output limit applies, the caller must supply the upstream-compatible token field. For Chat Completions, accept one of `max_tokens` or `max_completion_tokens` and account for all `n` requested choices. Responses uses `max_output_tokens`, and Messages uses `max_tokens`. Missing, malformed, or excessive requests receive `400` before forwarding. This is an admission check on the declared request budget. The upstream generates the response and reports actual usage for accounting. Upgrade all nodes before publishing the new fields.
+
+Under an allowed model in **Clients**, expand its traffic policy to restrict protocols and set a model-specific request rate or concurrency. The equivalent TOML inside a client's `[[access.clients]]` entry is:
+
+```toml
+model_traffic = { "shared-model" = { protocols = ["chat_completions", "responses"], requests_per_second = 2, max_concurrent_requests = 1 } }
+```
+
+A client without a model policy retains its existing access and limits. Set at least one unique protocol when restricting a model. A disallowed protocol returns `403`. Client-wide and model-specific limits both apply on each node. Requests for the same model share its rate and concurrency limits across protocols. A request rejected by either scope consumes no rate allowance from the other. SSE releases both concurrency slots on completion or disconnect. Upgrade all nodes before publishing a revision that uses `model_traffic`.
+
+When a configuration revision changes on a node, the rate window and active request counts for the same client and public model carry over. The new limits apply to new requests. If the new concurrency limit is at or below the active request count, new requests receive `429` until enough responses finish or disconnect. This includes existing responses that started when concurrency was unlimited.
+
+Use `[resilience]` to control attempts and instance ejection.
+
 ```toml
 [resilience]
 max_attempts = 2
@@ -186,7 +210,7 @@ Authenticate management requests with `Authorization: Bearer <management-key>` o
 | GET | `/v1/admin/logs/{request_id}/exchange` | Archived exchange manifest when capture was enabled |
 | GET | `/v1/admin/logs/{request_id}/bodies/{leg}` | Raw bytes for a leg named in the manifest, with the `.body` suffix removed |
 
-To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests on the publishing node immediately. Other nodes using the same database poll for newer revisions and install them after local validation. In-flight requests keep their prior routing snapshot. The update rebuilds each node's per-client limits and upstream health counters. See the [two-node deployment guide](high-availability.md) for readiness and upgrade procedures.
+To update settings, retrieve the active revision, edit its `config` object, and send it back as a PUT with that revision as `expected_revision`. A stale update receives `409`. A successful update applies to new requests on the publishing node immediately. Other nodes using the same database poll for newer revisions and install them after local validation. In-flight requests keep their prior routing snapshot. Each node retains its live traffic counters and rebuilds its upstream health counters. See the [two-node deployment guide](high-availability.md) for readiness and upgrade procedures.
 
 ### Operations console
 

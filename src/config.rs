@@ -11,9 +11,9 @@ use std::{
 };
 
 use orbigate::{
-    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ModelPrice, Protocol,
-    QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess, Upstream,
-    UpstreamInstance, UpstreamPool,
+    AccessControl, ArchiveConfig, ClientAccess, ClientLimits, ModelPrice, ModelTrafficPolicy,
+    Protocol, QuotaAggregation, QuotaMode, QuotaRule, QuotaUsage, ResiliencePolicy, TenantAccess,
+    Upstream, UpstreamInstance, UpstreamPool,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -267,6 +267,14 @@ struct ClientConfig {
     tenant: Option<String>,
     requests_per_second: Option<NonZeroU32>,
     max_concurrent_requests: Option<NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_request_body_bytes: Option<NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_output_tokens: Option<NonZeroU64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_output_limits: BTreeMap<String, NonZeroU64>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_traffic: BTreeMap<String, ModelTrafficPolicy>,
 }
 
 impl AccessConfig {
@@ -312,9 +320,16 @@ impl AccessConfig {
             }
             let mut access = ClientAccess::new(client.name.clone(), &key, client.models.clone())?
                 .with_limits(ClientLimits {
-                requests_per_second: client.requests_per_second,
-                max_concurrent_requests: client.max_concurrent_requests,
-            })?;
+                    requests_per_second: client.requests_per_second,
+                    max_concurrent_requests: client.max_concurrent_requests,
+                })?
+                .with_request_limits(
+                    client.max_request_body_bytes,
+                    client.max_output_tokens,
+                    client.model_output_limits.clone(),
+                )
+                .and_then(|access| access.with_model_traffic(client.model_traffic.clone()))
+                .map_err(|error| format!("gateway client {}: {error}", client.name))?;
             if let Some(tenant) = &client.tenant {
                 let tenant = tenants.get(tenant).ok_or_else(|| {
                     format!(

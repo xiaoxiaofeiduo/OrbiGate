@@ -1,7 +1,8 @@
 use std::{
+    collections::BTreeMap,
     num::{NonZeroU32, NonZeroUsize},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -11,84 +12,161 @@ use axum::{
     response::Response,
 };
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::sync::Semaphore;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct ClientLimits {
     pub requests_per_second: Option<NonZeroU32>,
     pub max_concurrent_requests: Option<NonZeroUsize>,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Traffic {
-    rate: Option<RateLimit>,
-    concurrency: Option<Arc<Semaphore>>,
+    limits: ClientLimits,
+    counters: Arc<Mutex<Counters>>,
 }
 
-struct RateLimit {
-    limit: u32,
-    window: Mutex<Window>,
+/// Reuses node-local counters across published configuration revisions.
+#[derive(Default)]
+pub struct TrafficRegistry {
+    scopes: BTreeMap<(String, Option<String>), Weak<Mutex<Counters>>>,
+}
+
+#[derive(Default)]
+struct Counters {
+    active: usize,
+    window: Option<Window>,
 }
 
 struct Window {
     start: Instant,
-    used: u32,
+    used: u64,
 }
 
 pub(crate) enum Denied {
     Rate,
     Concurrency,
+    ModelRate,
+    ModelConcurrency,
+}
+
+pub(crate) struct LocalPermits {
+    client: Arc<Mutex<Counters>>,
+    model: Option<Arc<Mutex<Counters>>>,
+}
+
+impl TrafficRegistry {
+    pub(crate) fn prune(&mut self) {
+        // Old scopes are kept only while an old router or a live response still uses them.
+        self.scopes
+            .retain(|_, counters| counters.strong_count() > 0);
+    }
+
+    pub(crate) fn attach(&mut self, client: &str, model: Option<&str>, traffic: &mut Traffic) {
+        let scope = (client.to_owned(), model.map(str::to_owned));
+        let previous = self.scopes.entry(scope).or_default();
+        if let Some(counters) = previous.upgrade() {
+            traffic.counters = counters;
+        } else {
+            *previous = Arc::downgrade(&traffic.counters);
+        }
+    }
 }
 
 impl Traffic {
     pub(crate) fn new(limits: ClientLimits) -> Result<Self, String> {
-        let concurrency = limits.max_concurrent_requests.map(NonZeroUsize::get);
-        if concurrency.is_some_and(|count| count > Semaphore::MAX_PERMITS) {
+        if limits
+            .max_concurrent_requests
+            .is_some_and(|limit| limit.get() > Semaphore::MAX_PERMITS)
+        {
             return Err("max_concurrent_requests exceeds the supported permit count".into());
         }
         Ok(Self {
-            rate: limits.requests_per_second.map(|limit| RateLimit {
-                limit: limit.get(),
-                window: Mutex::new(Window {
-                    start: Instant::now(),
-                    used: 0,
-                }),
-            }),
-            concurrency: concurrency.map(|count| Arc::new(Semaphore::new(count))),
+            limits,
+            ..Self::default()
         })
     }
 
-    pub(crate) fn enter(&self) -> Result<Option<OwnedSemaphorePermit>, Denied> {
-        let permit = self
-            .concurrency
-            .as_ref()
-            .map(|semaphore| {
-                semaphore
-                    .clone()
-                    .try_acquire_owned()
-                    .map_err(|_| Denied::Concurrency)
-            })
-            .transpose()?;
-        if let Some(rate) = &self.rate {
-            let mut window = rate.window.lock().unwrap();
-            let now = Instant::now();
-            if now.duration_since(window.start) >= Duration::from_secs(1) {
-                *window = Window {
-                    start: now,
-                    used: 0,
-                };
-            }
-            if window.used >= rate.limit {
-                return Err(Denied::Rate);
-            }
-            window.used += 1;
+    pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, Denied> {
+        // Keep the lock order client then model. Charge both scopes only after both pass.
+        let mut client_counts = self.counters.lock().unwrap();
+        let mut model_counts = model.map(|traffic| traffic.counters.lock().unwrap());
+        let now = Instant::now();
+        if client_counts.at_concurrency_limit(&self.limits) {
+            return Err(Denied::Concurrency);
         }
-        Ok(permit)
+        if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
+            if counts.at_concurrency_limit(&model.limits) {
+                return Err(Denied::ModelConcurrency);
+            }
+        }
+        if client_counts.at_rate_limit(&self.limits, now) {
+            return Err(Denied::Rate);
+        }
+        if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
+            if counts.at_rate_limit(&model.limits, now) {
+                return Err(Denied::ModelRate);
+            }
+        }
+        client_counts.record_admission(now);
+        if let Some(counts) = model_counts.as_deref_mut() {
+            counts.record_admission(now);
+        }
+        Ok(LocalPermits {
+            client: self.counters.clone(),
+            model: model.map(|traffic| traffic.counters.clone()),
+        })
     }
 }
 
-pub(crate) fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> Response {
-    let Some(permit) = permit else {
+impl Counters {
+    fn at_concurrency_limit(&self, limits: &ClientLimits) -> bool {
+        limits
+            .max_concurrent_requests
+            .is_some_and(|limit| self.active >= limit.get())
+    }
+
+    fn at_rate_limit(&self, limits: &ClientLimits, now: Instant) -> bool {
+        limits
+            .requests_per_second
+            .zip(self.window.as_ref())
+            .is_some_and(|(limit, window)| {
+                window.current(now) && window.used >= u64::from(limit.get())
+            })
+    }
+
+    fn record_admission(&mut self, now: Instant) {
+        self.active += 1;
+        match &mut self.window {
+            Some(window) if window.current(now) => window.used += 1,
+            _ => {
+                self.window = Some(Window {
+                    start: now,
+                    used: 1,
+                })
+            }
+        }
+    }
+}
+
+impl Window {
+    fn current(&self, now: Instant) -> bool {
+        now.duration_since(self.start) < Duration::from_secs(1)
+    }
+}
+
+impl Drop for LocalPermits {
+    fn drop(&mut self) {
+        let mut client = self.client.lock().unwrap();
+        if let Some(model) = &self.model {
+            model.lock().unwrap().active -= 1;
+        }
+        client.active -= 1;
+    }
+}
+
+pub(crate) fn hold(response: Response, permits: Option<LocalPermits>) -> Response {
+    let Some(permits) = permits else {
         return response;
     };
     let (parts, body) = response.into_parts();
@@ -99,14 +177,14 @@ pub(crate) fn hold(response: Response, permit: Option<OwnedSemaphorePermit>) -> 
         parts,
         Body::new(PermittedBody {
             body,
-            permit: Some(permit),
+            permits: Some(permits),
         }),
     )
 }
 
 struct PermittedBody {
     body: Body,
-    permit: Option<OwnedSemaphorePermit>,
+    permits: Option<LocalPermits>,
 }
 
 impl HttpBody for PermittedBody {
@@ -119,7 +197,7 @@ impl HttpBody for PermittedBody {
     ) -> Poll<Option<Result<Frame<Bytes>, axum::Error>>> {
         let frame = Pin::new(&mut self.body).poll_frame(context);
         if matches!(frame, Poll::Ready(None | Some(Err(_)))) || self.body.is_end_stream() {
-            self.permit.take();
+            self.permits.take();
         }
         frame
     }
@@ -130,5 +208,77 @@ impl HttpBody for PermittedBody {
 
     fn size_hint(&self) -> SizeHint {
         self.body.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tightening_concurrency_counts_responses_from_an_earlier_policy() {
+        let mut registry = TrafficRegistry::default();
+        let mut client = Traffic::default();
+        let mut model = Traffic::default();
+        registry.attach("app", None, &mut client);
+        registry.attach("app", Some("chat"), &mut model);
+        let first = client.enter(Some(&model)).ok().unwrap();
+        let second = client.enter(Some(&model)).ok().unwrap();
+        drop(client);
+        drop(model);
+        registry.prune();
+
+        let mut client = Traffic::new(ClientLimits {
+            max_concurrent_requests: NonZeroUsize::new(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut model = Traffic::new(ClientLimits {
+            max_concurrent_requests: NonZeroUsize::new(1),
+            ..Default::default()
+        })
+        .unwrap();
+        registry.attach("app", None, &mut client);
+        registry.attach("app", Some("chat"), &mut model);
+        assert!(matches!(
+            client.enter(Some(&model)),
+            Err(Denied::Concurrency)
+        ));
+        drop(first);
+        assert!(matches!(
+            client.enter(Some(&model)),
+            Err(Denied::ModelConcurrency)
+        ));
+        drop(second);
+        assert!(client.enter(Some(&model)).is_ok());
+    }
+
+    #[test]
+    fn new_rate_limit_uses_existing_window_and_rejected_model_does_not_charge_client() {
+        let mut registry = TrafficRegistry::default();
+        let mut client = Traffic::default();
+        let mut model = Traffic::default();
+        registry.attach("app", None, &mut client);
+        registry.attach("app", Some("chat"), &mut model);
+        drop(client.enter(Some(&model)).ok().unwrap());
+
+        let mut new_client = Traffic::new(ClientLimits {
+            requests_per_second: NonZeroU32::new(2),
+            ..Default::default()
+        })
+        .unwrap();
+        let mut new_model = Traffic::new(ClientLimits {
+            requests_per_second: NonZeroU32::new(1),
+            ..Default::default()
+        })
+        .unwrap();
+        registry.attach("app", None, &mut new_client);
+        registry.attach("app", Some("chat"), &mut new_model);
+        assert!(matches!(
+            new_client.enter(Some(&new_model)),
+            Err(Denied::ModelRate)
+        ));
+        assert!(new_client.enter(None).is_ok());
+        assert!(matches!(new_client.enter(None), Err(Denied::Rate)));
     }
 }

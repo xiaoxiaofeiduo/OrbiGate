@@ -1,17 +1,44 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashSet},
+    num::{NonZeroU32, NonZeroU64, NonZeroUsize},
+    sync::Arc,
+};
 
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
-use tokio::sync::OwnedSemaphorePermit;
 
-use crate::traffic::{ClientLimits, Denied, Traffic};
-use crate::TenantAccess;
+use crate::traffic::{ClientLimits, Denied, LocalPermits, Traffic, TrafficRegistry};
+use crate::{Protocol, TenantAccess};
 
+const DEFAULT_REQUEST_BODY_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelTrafficPolicy {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<Vec<Protocol>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub requests_per_second: Option<NonZeroU32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_requests: Option<NonZeroUsize>,
+}
+
+#[derive(Clone, Default)]
+struct ModelTraffic {
+    protocols: Option<Vec<Protocol>>,
+    traffic: Traffic,
+}
+
+#[derive(Clone)]
 pub struct ClientAccess {
     name: String,
     key_digest: [u8; 32],
-    models: Vec<String>,
     traffic: Traffic,
+    model_traffic: BTreeMap<String, ModelTraffic>,
+    pub(crate) max_request_body_bytes: Option<NonZeroUsize>,
+    max_output_tokens: Option<NonZeroU64>,
+    model_output_limits: BTreeMap<String, NonZeroU64>,
     tenant: Option<Arc<TenantAccess>>,
 }
 
@@ -27,8 +54,14 @@ impl ClientAccess {
         Ok(Self {
             name,
             key_digest: Sha256::digest(api_key.as_bytes()).into(),
-            models,
             traffic: Traffic::default(),
+            model_traffic: models
+                .into_iter()
+                .map(|model| (model, ModelTraffic::default()))
+                .collect(),
+            max_request_body_bytes: None,
+            max_output_tokens: None,
+            model_output_limits: BTreeMap::new(),
             tenant: None,
         })
     }
@@ -36,6 +69,66 @@ impl ClientAccess {
     pub fn with_limits(mut self, limits: ClientLimits) -> Result<Self, String> {
         self.traffic = Traffic::new(limits)?;
         Ok(self)
+    }
+
+    /// Adds protocol grants and traffic limits for selected public models.
+    pub fn with_model_traffic(
+        mut self,
+        policies: BTreeMap<String, ModelTrafficPolicy>,
+    ) -> Result<Self, String> {
+        let mut models: BTreeMap<_, _> = self
+            .model_traffic
+            .into_keys()
+            .map(|model| (model, ModelTraffic::default()))
+            .collect();
+        for (model, policy) in policies {
+            let model_policy = models.get_mut(&model).ok_or_else(|| format!("model_traffic references {model:?}, which is outside the client's model access"))?;
+            if policy.protocols.as_ref().is_some_and(|protocols| {
+                protocols.is_empty()
+                    || protocols.iter().collect::<HashSet<_>>().len() != protocols.len()
+            }) {
+                return Err(format!("model_traffic for {model:?} must allow at least one protocol with no duplicates"));
+            }
+            let traffic = Traffic::new(ClientLimits {
+                requests_per_second: policy.requests_per_second,
+                max_concurrent_requests: policy.max_concurrent_requests,
+            })
+            .map_err(|error| format!("model_traffic for {model:?}: {error}"))?;
+            *model_policy = ModelTraffic {
+                protocols: policy.protocols,
+                traffic,
+            };
+        }
+        self.model_traffic = models;
+        Ok(self)
+    }
+
+    /// Adds request-scoped limits to an authenticated client's generation routes.
+    pub fn with_request_limits(
+        mut self,
+        max_request_body_bytes: Option<NonZeroUsize>,
+        max_output_tokens: Option<NonZeroU64>,
+        model_output_limits: BTreeMap<String, NonZeroU64>,
+    ) -> Result<Self, String> {
+        if max_request_body_bytes.is_some_and(|limit| limit.get() > DEFAULT_REQUEST_BODY_BYTES) {
+            return Err(format!(
+                "max_request_body_bytes must be at most {DEFAULT_REQUEST_BODY_BYTES}"
+            ));
+        }
+        if let Some(model) = model_output_limits.keys().find(|model| !self.allows(model)) {
+            return Err(format!("model_output_limits references {model:?}, which is outside the client's model access"));
+        }
+        self.max_request_body_bytes = max_request_body_bytes;
+        self.max_output_tokens = max_output_tokens;
+        self.model_output_limits = model_output_limits;
+        Ok(self)
+    }
+
+    pub(crate) fn output_limit(&self, model: &str) -> Option<NonZeroU64> {
+        self.max_output_tokens
+            .into_iter()
+            .chain(self.model_output_limits.get(model).copied())
+            .min()
     }
 
     pub fn with_tenant(mut self, tenant: Arc<TenantAccess>) -> Self {
@@ -47,8 +140,16 @@ impl ClientAccess {
         self.tenant.as_deref()
     }
 
-    pub(crate) fn admit(&self) -> Result<Option<OwnedSemaphorePermit>, Denied> {
-        self.traffic.enter()
+    pub(crate) fn admit(&self, model: &str) -> Result<LocalPermits, Denied> {
+        self.traffic
+            .enter(self.model_traffic.get(model).map(|policy| &policy.traffic))
+    }
+
+    pub(crate) fn allows_protocol(&self, model: &str, protocol: Protocol) -> bool {
+        self.model_traffic
+            .get(model)
+            .and_then(|policy| policy.protocols.as_ref())
+            .is_none_or(|protocols| protocols.contains(&protocol))
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -56,7 +157,7 @@ impl ClientAccess {
     }
 
     pub(crate) fn allows(&self, model: &str) -> bool {
-        self.models.iter().any(|allowed| allowed == model)
+        self.model_traffic.contains_key(model)
     }
 }
 
@@ -88,11 +189,91 @@ impl AccessControl {
         })
     }
 
+    /// Binds a newly built access policy to this node's active traffic counters.
+    pub fn with_traffic_registry(mut self, registry: &mut TrafficRegistry) -> Self {
+        registry.prune();
+        for client in &mut self.clients {
+            let client = Arc::make_mut(client);
+            registry.attach(&client.name, None, &mut client.traffic);
+            for (model, policy) in &mut client.model_traffic {
+                registry.attach(&client.name, Some(model), &mut policy.traffic);
+            }
+        }
+        self
+    }
+
     pub(crate) fn authenticate(&self, api_key: &[u8]) -> Option<Arc<ClientAccess>> {
         let digest: [u8; 32] = Sha256::digest(api_key).into();
         self.clients
             .iter()
             .find(|client| bool::from(client.key_digest.ct_eq(&digest)))
             .cloned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_traffic_requires_an_existing_model_grant_and_valid_protocols() {
+        let create = || ClientAccess::new("client".into(), "key", vec!["a".into()]).unwrap();
+        assert!(create()
+            .with_model_traffic([("outside".into(), ModelTrafficPolicy::default())].into())
+            .is_err());
+        for protocols in [vec![], vec![Protocol::Messages, Protocol::Messages]] {
+            assert!(create()
+                .with_model_traffic(
+                    [(
+                        "a".into(),
+                        ModelTrafficPolicy {
+                            protocols: Some(protocols),
+                            ..Default::default()
+                        }
+                    )]
+                    .into()
+                )
+                .is_err());
+        }
+        let client = create()
+            .with_model_traffic(
+                [(
+                    "a".into(),
+                    ModelTrafficPolicy {
+                        protocols: Some(vec![Protocol::Messages]),
+                        ..Default::default()
+                    },
+                )]
+                .into(),
+            )
+            .unwrap();
+        assert!(client.allows_protocol("a", Protocol::Messages));
+        assert!(!client.allows_protocol("a", Protocol::ChatCompletions));
+    }
+
+    #[test]
+    fn model_output_limits_only_tighten_client_limits_and_require_a_model_grant() {
+        let client =
+            ClientAccess::new("client".into(), "key", vec!["a".into(), "b".into()]).unwrap();
+        let client = client
+            .with_request_limits(
+                None,
+                NonZeroU64::new(64),
+                [
+                    ("a".into(), NonZeroU64::new(32).unwrap()),
+                    ("b".into(), NonZeroU64::new(128).unwrap()),
+                ]
+                .into(),
+            )
+            .unwrap();
+        assert_eq!(client.output_limit("a"), NonZeroU64::new(32));
+        assert_eq!(client.output_limit("b"), NonZeroU64::new(64));
+        assert!(client
+            .with_request_limits(
+                None,
+                None,
+                [("outside".into(), NonZeroU64::new(32).unwrap())].into()
+            )
+            .is_err());
     }
 }

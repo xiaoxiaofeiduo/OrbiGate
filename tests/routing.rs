@@ -1,4 +1,8 @@
-use std::{collections::HashMap, num::NonZeroUsize, time::Duration};
+use std::{
+    collections::HashMap,
+    num::{NonZeroU32, NonZeroUsize},
+    time::Duration,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -8,8 +12,8 @@ use axum::{
     Json, Router,
 };
 use orbigate::{
-    routed_app, AccessControl, ClientAccess, Observer, PersistenceSinks, Protocol,
-    ResiliencePolicy, Upstream, UpstreamInstance, UpstreamPool,
+    routed_app, AccessControl, ClientAccess, ClientLimits, ModelTrafficPolicy, Observer,
+    PersistenceSinks, Protocol, ResiliencePolicy, Upstream, UpstreamInstance, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -319,6 +323,195 @@ async fn priority_prefers_healthy_primaries_then_falls_back_with_the_backup_mode
         record["upstream_attempts"][1]["upstream_model"],
         "backup-model"
     );
+}
+
+#[tokio::test]
+async fn model_traffic_policy_rejects_disallowed_protocols_and_keeps_rate_scopes_independent() {
+    let upstream = backend(
+        "provider",
+        &["flash", "pro"],
+        &Protocol::ALL,
+        StatusCode::OK,
+    )
+    .await;
+    let client = ClientAccess::new(
+        "client".into(),
+        "gateway-key",
+        vec!["flash".into(), "pro".into()],
+    )
+    .unwrap()
+    .with_limits(ClientLimits {
+        requests_per_second: NonZeroU32::new(2),
+        ..Default::default()
+    })
+    .unwrap()
+    .with_model_traffic(
+        [(
+            "flash".into(),
+            ModelTrafficPolicy {
+                protocols: Some(vec![Protocol::ChatCompletions, Protocol::Responses]),
+                requests_per_second: NonZeroU32::new(1),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    )
+    .unwrap();
+    let gateway = routed_app(
+        UpstreamPool::new(vec![upstream]).unwrap(),
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+
+    assert_eq!(
+        send(&gateway, MESSAGES, "flash", false).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&gateway, CHAT, "flash", false).await.status(),
+        StatusCode::OK
+    );
+    let denied = send(&gateway, RESPONSES, "flash", false).await;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(denied.headers()[header::RETRY_AFTER], "1");
+    assert_eq!(
+        json_body(denied).await["error"]["code"],
+        "model_rate_limit_exceeded"
+    );
+
+    assert_eq!(
+        send(&gateway, MESSAGES, "pro", false).await.status(),
+        StatusCode::OK
+    );
+    let denied = send(&gateway, CHAT, "pro", false).await;
+    assert_eq!(denied.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        json_body(denied).await["error"]["code"],
+        "rate_limit_exceeded"
+    );
+}
+
+#[tokio::test]
+async fn model_listing_requires_at_least_one_protocol_allowed_by_client_and_upstream() {
+    let upstream = backend(
+        "provider",
+        &["flash", "pro"],
+        &[Protocol::ChatCompletions],
+        StatusCode::OK,
+    )
+    .await;
+    let client = ClientAccess::new(
+        "client".into(),
+        "gateway-key",
+        vec!["flash".into(), "pro".into()],
+    )
+    .unwrap()
+    .with_model_traffic(
+        [(
+            "flash".into(),
+            ModelTrafficPolicy {
+                protocols: Some(vec![Protocol::Messages]),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    )
+    .unwrap();
+    let gateway = routed_app(
+        UpstreamPool::new(vec![upstream]).unwrap(),
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+    let list = gateway
+        .clone()
+        .oneshot(
+            Request::get("/v1/models")
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let data = json_body(list).await;
+    assert_eq!(data["data"].as_array().unwrap().len(), 1);
+    assert_eq!(data["data"][0]["id"], "pro");
+    assert_eq!(
+        send(&gateway, CHAT, "flash", false).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&gateway, MESSAGES, "flash", false).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn sse_holds_both_concurrency_slots_and_releases_them_on_disconnect() {
+    let upstream = backend(
+        "provider",
+        &["flash", "pro"],
+        &Protocol::ALL,
+        StatusCode::OK,
+    )
+    .await;
+    let client = ClientAccess::new(
+        "client".into(),
+        "gateway-key",
+        vec!["flash".into(), "pro".into()],
+    )
+    .unwrap()
+    .with_limits(ClientLimits {
+        max_concurrent_requests: NonZeroUsize::new(2),
+        ..Default::default()
+    })
+    .unwrap()
+    .with_model_traffic(
+        [(
+            "flash".into(),
+            ModelTrafficPolicy {
+                max_concurrent_requests: NonZeroUsize::new(1),
+                ..Default::default()
+            },
+        )]
+        .into(),
+    )
+    .unwrap();
+    let gateway = routed_app(
+        UpstreamPool::new(vec![upstream]).unwrap(),
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+
+    let flash = send(&gateway, CHAT, "flash", true).await;
+    assert_eq!(flash.status(), StatusCode::OK);
+    let blocked_model = send(&gateway, RESPONSES, "flash", true).await;
+    assert_eq!(blocked_model.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        json_body(blocked_model).await["error"]["code"],
+        "model_concurrency_limit_exceeded"
+    );
+
+    let pro = send(&gateway, CHAT, "pro", true).await;
+    assert_eq!(pro.status(), StatusCode::OK);
+    let blocked_client = send(&gateway, CHAT, "pro", true).await;
+    assert_eq!(blocked_client.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        json_body(blocked_client).await["error"]["code"],
+        "concurrency_limit_exceeded"
+    );
+
+    drop(flash);
+    let resumed = send(&gateway, RESPONSES, "flash", true).await;
+    assert_eq!(resumed.status(), StatusCode::OK);
+    let bytes = to_bytes(resumed.into_body(), 4096).await.unwrap();
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains("response.completed"));
+    assert_eq!(
+        send(&gateway, CHAT, "flash", false).await.status(),
+        StatusCode::OK
+    );
+    drop(pro);
 }
 
 #[tokio::test]

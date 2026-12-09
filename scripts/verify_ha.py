@@ -133,7 +133,7 @@ def request(port, path, *, key=CLIENT_KEY, method="GET", data=None, raw=False):
 
 
 class Stream:
-    def __init__(self, port, path, node, model, delay=None):
+    def __init__(self, port, path, node, model, delay=None, output_tokens=None):
         payload, self.terminal = PROTOCOLS[path]
         self.path = path
         self.tag = uuid4().hex
@@ -143,6 +143,8 @@ class Stream:
             data = dict(payload, model=model, stream=True, verification_tag=self.tag)
             if delay is not None:
                 data["fixture_delay"] = delay
+            if output_tokens is not None:
+                data["max_output_tokens" if path == "/v1/responses" else "max_tokens"] = output_tokens
             self.connection.request("POST", path, json.dumps(data),
                                     {"Authorization": f"Bearer {CLIENT_KEY}", "Content-Type": "application/json"})
             self.response = self.connection.getresponse()

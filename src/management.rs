@@ -19,7 +19,10 @@ use axum::{
     Extension, Json, Router,
 };
 use futures_util::{stream, StreamExt};
-use orbigate::{app, routed_app, ArchiveConfig, Observer, RecoverySpool};
+use orbigate::{
+    app, routed_app, AccessControl, ArchiveConfig, Observer, RecoverySpool, TrafficRegistry,
+    UpstreamPool,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -86,7 +89,10 @@ struct Active {
     revision: Revision,
     router: Router,
     blocked_revision: Option<i64>,
+    traffic: TrafficRegistry,
 }
+
+type GatewayConfig = Option<(UpstreamPool, AccessControl)>;
 
 #[derive(Clone)]
 struct AuditSubject(String);
@@ -132,24 +138,10 @@ pub(crate) async fn start(
     let observer = store.observer(archive, recovery)?;
 
     let active = if let Some(revision) = store.latest().await? {
-        let gateway = build(
-            &revision.config,
-            &credentials,
-            observer.clone(),
-            &store,
-            vault.as_ref(),
-        )
-        .await?;
+        let gateway = build(&revision.config, &credentials, &store, vault.as_ref()).await?;
         (revision, gateway)
     } else {
-        let gateway = build(
-            &bootstrap,
-            &credentials,
-            observer.clone(),
-            &store,
-            vault.as_ref(),
-        )
-        .await?;
+        let gateway = build(&bootstrap, &credentials, &store, vault.as_ref()).await?;
         if let Some(revision) = store.replace(0, "bootstrap", &bootstrap).await? {
             (revision, gateway)
         } else {
@@ -157,14 +149,7 @@ pub(crate) async fn start(
                 .latest()
                 .await?
                 .ok_or("PostgreSQL configuration revision disappeared")?;
-            let gateway = build(
-                &revision.config,
-                &credentials,
-                observer.clone(),
-                &store,
-                vault.as_ref(),
-            )
-            .await?;
+            let gateway = build(&revision.config, &credentials, &store, vault.as_ref()).await?;
             (revision, gateway)
         }
     };
@@ -173,13 +158,16 @@ pub(crate) async fn start(
         revision = active.0.metadata.revision,
         "Loaded gateway configuration from PostgreSQL"
     );
-    let (revision, router) = active;
+    let (revision, routing) = active;
+    let mut traffic = TrafficRegistry::default();
+    let router = build_router(routing, observer.clone(), &mut traffic);
     let state = Arc::new(Management {
         store,
         active: RwLock::new(Active {
             revision,
             router,
             blocked_revision: None,
+            traffic,
         }),
         updates: Mutex::new(()),
         credentials,
@@ -262,13 +250,12 @@ async fn sync_config(state: &Management) -> Result<(), sqlx::Error> {
     match build(
         &revision.config,
         &state.credentials,
-        state.observer.clone(),
         &state.store,
         state.vault.as_ref(),
     )
     .await
     {
-        Ok(router) => activate(state, revision, router),
+        Ok(config) => activate(state, revision, config),
         Err(error) => match error.downcast::<sqlx::Error>() {
             Ok(error) => return Err(*error),
             Err(error) => {
@@ -281,18 +268,16 @@ async fn sync_config(state: &Management) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-fn activate(state: &Management, revision: Revision, router: Router) {
+fn activate(state: &Management, revision: Revision, config: GatewayConfig) {
     let mut active = state.active.write().unwrap();
     tracing::info!(
         revision = revision.metadata.revision,
         previous_revision = active.revision.metadata.revision,
         "Gateway configuration activated"
     );
-    *active = Active {
-        revision,
-        router,
-        blocked_revision: None,
-    };
+    active.router = build_router(config, state.observer.clone(), &mut active.traffic);
+    active.revision = revision;
+    active.blocked_revision = None;
 }
 
 fn admin_router(state: Arc<Management>) -> Router {
@@ -337,10 +322,9 @@ fn admin_router(state: Arc<Management>) -> Router {
 async fn build(
     config: &RoutingConfig,
     scope: &CredentialScope,
-    observer: Observer,
     store: &Store,
     vault: Option<&Vault>,
-) -> Result<Router, Box<dyn Error>> {
+) -> Result<GatewayConfig, Box<dyn Error>> {
     let ids = config.credential_ids();
     let managed;
     let scope = if ids.is_empty() {
@@ -349,15 +333,20 @@ async fn build(
         managed = scope_with_credentials(scope, store, vault, &ids).await?;
         &managed
     };
-    Ok(
-        match config
-            .clone()
-            .build(Some(scope), Some(Arc::new(store.clone())))?
-        {
-            Some((pool, access)) => routed_app(pool, access, observer),
-            None => app(),
-        },
-    )
+    config
+        .clone()
+        .build(Some(scope), Some(Arc::new(store.clone())))
+}
+
+fn build_router(
+    config: GatewayConfig,
+    observer: Observer,
+    traffic: &mut TrafficRegistry,
+) -> Router {
+    match config {
+        Some((pool, access)) => routed_app(pool, access.with_traffic_registry(traffic), observer),
+        None => app(),
+    }
 }
 
 async fn scope_with_credentials(
@@ -601,7 +590,7 @@ async fn validate_update(
     state: &Management,
     update: &Update,
     actor: &Operator,
-) -> AdminResult<Router> {
+) -> AdminResult<GatewayConfig> {
     {
         let active = state.active.read().unwrap();
         if update.expected_revision != active.revision.metadata.revision {
@@ -614,7 +603,6 @@ async fn validate_update(
     build(
         &update.config,
         &state.credentials,
-        state.observer.clone(),
         &state.store,
         state.vault.as_ref(),
     )
@@ -642,7 +630,7 @@ async fn replace(
     tokio::spawn(async move {
         let _update = state.updates.lock().await;
         let current = state.active.read().unwrap().revision.metadata.revision;
-        let router = validate_update(&state, &update, &actor).await?;
+        let config = validate_update(&state, &update, &actor).await?;
         let Some(revision) = state
             .store
             .replace(current, &actor.name, &update.config)
@@ -654,7 +642,7 @@ async fn replace(
             }
             return Err(AdminError::Conflict(latest.metadata.revision));
         };
-        activate(&state, revision.clone(), router);
+        activate(&state, revision.clone(), config);
         if let Err(error) = heartbeat(&state).await {
             tracing::warn!(%error, "Could not update node heartbeat after publication");
         }
@@ -1112,6 +1100,7 @@ mod tests {
                     revision: active,
                     router: app(),
                     blocked_revision: None,
+                    traffic: TrafficRegistry::default(),
                 }),
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default()
@@ -1188,7 +1177,9 @@ mod tests {
             let observer = Observer::new(None).unwrap();
             let router = admin_router(Arc::new(Management {
                 store: store.clone(),
-                active: RwLock::new(Active { revision: active, router: app(), blocked_revision: None }),
+                active: RwLock::new(Active {
+                    revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                }),
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default().credential_scope(&first, key).unwrap(),
                 admin_digest: Sha256::digest(key.as_bytes()).into(),
@@ -1239,7 +1230,9 @@ mod tests {
             let owner = "console-test-admin";
             let router = admin_router(Arc::new(Management {
                 store: store.clone(),
-                active: RwLock::new(Active { revision: active, router: app(), blocked_revision: None }),
+                active: RwLock::new(Active {
+                    revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                }),
                 updates: Mutex::new(()),
                 credentials: ManagementConfig::default().credential_scope(&config, owner).unwrap(),
                 admin_digest: Sha256::digest(owner.as_bytes()).into(),

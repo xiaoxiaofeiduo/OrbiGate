@@ -265,27 +265,93 @@ export function resourcePages(ctx) {
   async function clientEditor(item, position) {
     const inventory = await credentials();
     const knownModels = [...new Set([...models(ctx.draft), ...(item.models || [])])];
+    const modelChoices = choices("model", t("availableModels"), knownModels, item.models || []);
+    const modelFields = knownModels.map((model, index) => {
+      const suffix = "_" + index;
+      const output = "model_output" + suffix;
+      const rate = "model_rate" + suffix;
+      const concurrent = "model_concurrent" + suffix;
+      const grant = "model_protocol" + suffix;
+      const policy = Object.hasOwn(item.model_traffic || {}, model) ? item.model_traffic[model] : {};
+      const panel = el("details");
+      panel.append(el("summary", t("modelTrafficFor", {model})), box("stack",
+        choices(grant, t("allowedModelProtocols"), protocols, policy.protocols ?? protocols.map(([key]) => key)),
+        box("field-row", digits(rate, t("requestsPerSecond"), policy.requests_per_second, false, t("modelTrafficInherited")),
+          digits(concurrent, t("concurrencyLimit"), policy.max_concurrent_requests, false, t("modelTrafficInherited"))),
+        digits(output, t("modelOutputLimitFor", {model}),
+          Object.hasOwn(item.model_output_limits || {}, model) ? item.model_output_limits[model] : null)));
+      panel.addEventListener("invalid", () => { panel.open = true; }, true);
+      return {model, panel, output, rate, concurrent, grant};
+    });
     ctx.drawer(position == null ? t("addClient") : t("editClient"), [
       field("name", t("clientName"), {value: item.name, required: true}),
       field("credential", t("clientCredential"), {choices: preserveChoice(credentialOptions(inventory, "client"), ref(item)), value: ref(item), required: true}),
       field("tenant", t("assignedTenant"), {choices: [["", t("noTenant")], ...tenantNames()], value: item.tenant || ""}),
-      choices("model", t("availableModels"), knownModels, item.models || []),
+      modelChoices,
       box("field-row", digits("rate", t("requestsPerSecond"), item.requests_per_second, false, t("blankUnlimited")),
         digits("concurrency", t("concurrencyLimit"), item.max_concurrent_requests, false, t("blankUnlimited"))),
+      box("field-row", digits("body_size", t("requestBodyBytesLimit"), item.max_request_body_bytes, false, t("requestBodyLimitHelp")),
+        digits("output_limit", t("requestOutputTokenLimit"), item.max_output_tokens, false, t("requestOutputTokenLimitHelp"))),
+      box("stack", ...modelFields.map(({panel}) => panel)),
     ], async (form) => {
       const input = read(form);
       const next = clone();
       const clients = access(next).clients ??= [];
       const value = {name: validName(input.get("name"), t("clientName")), ...reference(input.get("credential")),
         tenant: input.get("tenant") || undefined, models: input.all("model"),
-        requests_per_second: integer(input.get("rate")), max_concurrent_requests: integer(input.get("concurrency"))};
+        requests_per_second: integer(input.get("rate")), max_concurrent_requests: integer(input.get("concurrency")),
+        max_request_body_bytes: integer(input.get("body_size")) ?? undefined,
+        max_output_tokens: integer(input.get("output_limit")) ?? undefined};
+      const outputLimits = [];
+      const modelTraffic = [];
+      for (const {model, panel, output, rate, concurrent, grant} of modelFields) {
+        if (panel.hidden) continue;
+        const allowed = input.all(grant);
+        const outputLimit = integer(input.get(output));
+        const rateLimit = integer(input.get(rate));
+        const concurrencyLimit = integer(input.get(concurrent));
+        if (!allowed.length) {
+          panel.open = true;
+          problem(t("modelProtocolRequired", {model}));
+        }
+        for (const [name, limit] of [[output, outputLimit], [rate, rateLimit], [concurrent, concurrencyLimit]]) {
+          if (limit === 0) {
+            panel.open = true;
+            problem(t("positiveValueOrBlank"), name);
+          }
+        }
+        if (outputLimit != null) outputLimits.push([model, outputLimit]);
+        if (allowed.length < protocols.length || rateLimit != null || concurrencyLimit != null) {
+          modelTraffic.push([model, {
+            protocols: allowed.length < protocols.length ? allowed : undefined,
+            requests_per_second: rateLimit ?? undefined,
+            max_concurrent_requests: concurrencyLimit ?? undefined,
+          }]);
+        }
+      }
+      if (outputLimits.length) value.model_output_limits = Object.fromEntries(outputLimits);
+      if (modelTraffic.length) value.model_traffic = Object.fromEntries(modelTraffic);
       if (clients.some((c, index) => index !== position && c.name === value.name)) problem(t("clientExists"), "name");
       if (value.requests_per_second === 0) problem(t("positiveRequestRate"), "rate");
       if (value.max_concurrent_requests === 0) problem(t("positiveConcurrency"), "concurrency");
+      if (value.max_request_body_bytes === 0 || value.max_request_body_bytes > 2097152) {
+        problem(t("requestBodyLimitOutOfRange"), "body_size");
+      }
+      if (value.max_output_tokens === 0) problem(t("positiveValueOrBlank"), "output_limit");
       if (position == null) clients.push(value);
       else clients[position] = value;
       await ctx.commitDraft(next);
-    });
+    }, {onRender(form) {
+      const sync = () => {
+        const selected = new Set(read(form).all("model"));
+        for (const {model, panel} of modelFields) {
+          panel.hidden = !selected.has(model);
+          for (const input of panel.querySelectorAll("input")) input.disabled = panel.hidden;
+        }
+      };
+      modelChoices.addEventListener("change", sync);
+      sync();
+    }});
   }
 
   function createCredential(kind = "client") {
@@ -333,11 +399,18 @@ export function resourcePages(ctx) {
     const rows = (ctx.draft.access?.clients || []).map((value, index) => [
       value.name, value.tenant, value.models?.length ? formatList(value.models) : t("none"), value.credential_id ? names.get(value.credential_id) || t("retiredCredential") : value.api_key_env,
       value.requests_per_second, value.max_concurrent_requests,
+      value.max_request_body_bytes || value.max_output_tokens || value.model_output_limits || value.model_traffic ? box("stack",
+        value.max_request_body_bytes ? el("span", t("clientBodyLimitSummary", {count: formatNumber(value.max_request_body_bytes)})) : null,
+        value.max_output_tokens ? el("span", t("clientOutputLimitSummary", {count: formatNumber(value.max_output_tokens)})) : null,
+        ...Object.entries(value.model_output_limits || {}).map(([model, count]) => el("span",
+          t("clientModelOutputLimitSummary", {model, count: formatNumber(count)}))),
+        value.model_traffic ? el("span", t("clientModelTrafficCount", {count: formatNumber(Object.keys(value.model_traffic).length)})) : null) : null,
       ctx.can("editor") ? box("actions", button(t("edit"), () => clientEditor(value, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
         button(t("remove"), () => remove(t("removeClient"), t("removeClientHelp", {name: value.name}),
           (next) => access(next).clients.splice(index, 1)), "text-button")) : null,
     ]);
-    view.main.append(listFilter(t("clientAccess"), [t("client"), t("tenant"), t("model"), t("credential"), t("requestRateShort"), t("concurrency"), t("actions")], rows));
+    view.main.append(listFilter(t("clientAccess"), [t("client"), t("tenant"), t("model"), t("credential"), t("requestRateShort"),
+      t("concurrency"), t("perRequestLimits"), t("actions")], rows));
     const addKey = button(t("addClientCredential"), () => createCredential("client"));
     const addUpstream = button(t("addUpstreamCredential"), () => createCredential("upstream"));
     addKey.disabled = addUpstream.disabled = !inventory.enabled;

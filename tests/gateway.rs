@@ -2,6 +2,7 @@ use std::{
     convert::Infallible,
     future::pending,
     net::SocketAddr,
+    num::{NonZeroU64, NonZeroUsize},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc,
@@ -113,6 +114,180 @@ async fn response_json(response: Response) -> Value {
     assert_eq!(response.headers()[header::CONTENT_TYPE], "application/json");
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     serde_json::from_slice(&body).unwrap()
+}
+
+#[tokio::test]
+async fn client_body_limit_applies_to_chunked_requests_and_preserves_authentication() {
+    let body = payload().to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move || {
+                let calls = calls.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::Relaxed);
+                    Json(json!({"accepted": true}))
+                }
+            }
+        }),
+    );
+    let access = AccessControl::new(vec![
+        ClientAccess::new("limited".into(), "caller-key", vec![MODEL.into()])
+            .unwrap()
+            .with_request_limits(NonZeroUsize::new(body.len()), None, Default::default())
+            .unwrap(),
+        ClientAccess::new("general".into(), "general-key", vec![MODEL.into()]).unwrap(),
+    ])
+    .unwrap();
+    let gateway = app_with_access(upstream(mock, Duration::from_secs(2), None).await, access);
+
+    let chunked = Body::from_stream(stream::iter([
+        Ok::<_, Infallible>(Bytes::from(body.clone())),
+        Ok(Bytes::from_static(b" ")),
+    ]));
+    let response = gateway
+        .clone()
+        .oneshot(chat_request(chunked))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "request_body_limit_exceeded"
+    );
+
+    let unauthorized = Request::post(CHAT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.clone() + " "))
+        .unwrap();
+    assert_eq!(
+        gateway
+            .clone()
+            .oneshot(unauthorized)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    assert_eq!(
+        gateway
+            .clone()
+            .oneshot(chat_request(body.clone()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    let general = Request::post(CHAT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer general-key")
+        .body(Body::from(body + " "))
+        .unwrap();
+    assert_eq!(
+        gateway.oneshot(general).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn client_output_limit_checks_all_protocols_before_contacting_upstream() {
+    let echo = |Json(request): Json<Value>| async move { Json(request) };
+    let mock = Router::new()
+        .route(CHAT, post(echo))
+        .route(RESPONSES, post(echo))
+        .route("/anthropic/v1/messages", post(echo));
+    let access = AccessControl::new(vec![ClientAccess::new(
+        "limited".into(),
+        "caller-key",
+        vec![MODEL.into()],
+    )
+    .unwrap()
+    .with_request_limits(
+        None,
+        NonZeroU64::new(128),
+        [(MODEL.into(), NonZeroU64::new(64).unwrap())].into(),
+    )
+    .unwrap()])
+    .unwrap();
+    let gateway = app_with_access(upstream(mock, Duration::from_secs(2), None).await, access);
+    let send = |path, options: Value| {
+        let mut body = if path == RESPONSES {
+            json!({"model": MODEL, "input": "hi"})
+        } else {
+            payload()
+        };
+        body.as_object_mut()
+            .unwrap()
+            .extend(options.as_object().unwrap().clone());
+        gateway.clone().oneshot(
+            generation_request(path)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+
+    for (path, field) in [
+        (CHAT, "max_tokens"),
+        (CHAT, "max_completion_tokens"),
+        (RESPONSES, "max_output_tokens"),
+        (MESSAGES, "max_tokens"),
+    ] {
+        let allowed = send(path, json!({(field): 64})).await.unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(response_json(allowed).await[field], 64);
+        let denied = send(path, json!({(field): 65, "stream": true}))
+            .await
+            .unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let error = response_json(denied).await;
+        assert_eq!(
+            error["error"][if path == MESSAGES { "type" } else { "code" }],
+            if path == MESSAGES {
+                "invalid_request_error"
+            } else {
+                "output_token_limit_exceeded"
+            }
+        );
+    }
+
+    for (input, code) in [
+        (json!({}), "output_token_limit_required"),
+        (json!({"max_tokens": null}), "output_token_limit_required"),
+        (json!({"max_tokens": "64"}), "invalid_output_token_limit"),
+        (json!({"max_tokens": 0}), "invalid_output_token_limit"),
+        (
+            json!({"max_tokens": 32, "max_completion_tokens": 32}),
+            "invalid_output_token_limit",
+        ),
+        (
+            json!({"max_tokens": 32, "n": 0}),
+            "invalid_output_token_limit",
+        ),
+        (
+            json!({"max_tokens": 33, "n": 2}),
+            "output_token_limit_exceeded",
+        ),
+        (
+            json!({"max_tokens": u64::MAX, "n": u64::MAX}),
+            "output_token_limit_exceeded",
+        ),
+    ] {
+        let response = send(CHAT, input).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response_json(response).await["error"]["code"], code);
+    }
+    assert_eq!(
+        send(CHAT, json!({"max_tokens": 32, "n": 2}))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
 }
 
 #[tokio::test]

@@ -24,8 +24,18 @@ const outcomes = {
   concurrency_limited: "concurrencyLimited", upstreams_unavailable: "serviceUnavailableOutcome",
   quota_unavailable: "quotaUnavailable", upstream_invalid_response: "invalidUpstreamResponse",
   upstream_connect_error: "upstreamConnectError", upstream_transport_error: "upstreamTransportError",
+  request_body_limit_exceeded: "requestBodyLimitExceeded",
+  output_token_limit_required: "outputTokenLimitRequired",
+  invalid_output_token_limit: "invalidOutputTokenLimit",
+  output_token_limit_exceeded: "outputTokenLimitExceeded",
+  model_protocol_denied: "modelProtocolDenied",
+  model_rate_limited: "modelRateLimited",
+  model_concurrency_limited: "modelConcurrencyLimited",
 };
 const outcomeName = (name) => Object.hasOwn(outcomes, name) ? t(outcomes[name]) : name;
+const limitOutcomes = ["request_body_limit_exceeded", "output_token_limit_required", "invalid_output_token_limit",
+  "output_token_limit_exceeded", "rate_limited", "concurrency_limited", "quota_limited", "model_protocol_denied",
+  "model_rate_limited", "model_concurrency_limited"];
 const total = (usage) => usage?.input == null || usage.output == null ? null : BigInt(usage.input) + BigInt(usage.output);
 const archiveState = (state) => Object.hasOwn(states, state) ? t(states[state]) : state || "—";
 const requestPath = (id) => "/logs/" + encodeURIComponent(id);
@@ -116,7 +126,10 @@ export function operationPages(ctx) {
     view.heading(t("requestsAndArchives"), refresh());
     const filters = [
       ...[["client", t("client")], ["tenant", t("tenant")], ["model", t("model")]].map(([name, label]) => field(name, label, {value: requestFilters[name]})),
-      field("outcome", t("outcome"), {value: requestFilters.outcome, choices: [["", t("all")], ["success", t("success")], ["failed", t("failedRequests")]]}),
+      field("outcome", t("outcome"), {value: requestFilters.outcome, choices: [
+        ["", t("all")], ["success", t("success")], ["failed", t("failedRequests")],
+        ...limitOutcomes.map((outcome) => [outcome, outcomeName(outcome)]),
+      ]}),
       field("from", t("startTime"), {type: "datetime-local", value: requestFilters.from}),
       field("to", t("endTime"), {type: "datetime-local", value: requestFilters.to}),
     ];

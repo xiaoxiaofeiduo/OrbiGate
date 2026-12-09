@@ -22,13 +22,17 @@ QUOTA_MODELS = ["blue", "green"]
 CASES = [(path, streaming) for path in PROTOCOLS for streaming in (False, True)]
 
 
-def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=None):
+def invoke(port, path, streaming=False, *, model="amber", delay=0.06, barrier=None,
+           output_tokens=None, prompt_repetitions=16):
     payload, terminal = PROTOCOLS[path]
     payload = deepcopy(payload)
+    prompt = "Gateway operations verification. " * prompt_repetitions
     if "input" in payload:
-        payload["input"] = "Gateway operations verification. " * 16
+        payload["input"] = prompt
     else:
-        payload["messages"][0]["content"] = "Gateway operations verification. " * 16
+        payload["messages"][0]["content"] = prompt
+    if output_tokens is not None:
+        payload["max_output_tokens" if path == "/v1/responses" else "max_tokens"] = output_tokens
     body = json.dumps(dict(payload, model=model, stream=streaming, verification_tag=uuid4().hex,
                            fixture_delay=delay)).encode()
     connection = HTTPConnection("127.0.0.1", port, timeout=12)
@@ -257,6 +261,88 @@ def verify_failures(lab, count):
     print("Proxy interruption: both gateways remained ready, ingress was unavailable until HAProxy returned.", flush=True)
 
 
+def verify_request_limits(lab):
+    def edit(config):
+        config["access"]["clients"][0].update(max_request_body_bytes=1024, max_output_tokens=96,
+                                              model_output_limits={"amber": 64},
+                                              model_traffic={"amber": {
+                                                  "protocols": ["chat_completions", "responses"],
+                                                  "requests_per_second": 2, "max_concurrent_requests": 1,
+                                              }})
+    publish(lab, edit)
+    route = "/v1/chat/completions"
+    cases = [
+        ({}, 400, "output_token_limit_required"),
+        ({"output_tokens": 65}, 400, "output_token_limit_exceeded"),
+        ({"output_tokens": 64, "prompt_repetitions": 40}, 413, "request_body_limit_exceeded"),
+        ({"output_tokens": 64}, 200, None),
+        ({"output_tokens": 64, "streaming": True}, 200, None),
+        ({"model": "blue", "output_tokens": 65}, 200, None),
+        ({"model": "blue", "output_tokens": 97}, 400, "output_token_limit_exceeded"),
+    ]
+    for node in "ab":
+        lab.only(node)
+        for options, status, reason in cases:
+            result = invoke(lab.proxy, route, **options)
+            assert (result["node"], result["status"], result["error"]) == (node, status, reason), result
+        denied = invoke(lab.proxy, "/v1/messages", output_tokens=32)
+        assert denied["node"] == node and denied["status"] == 403, denied
+        # A burst can straddle a fixed-window boundary. Five calls exceed two windows.
+        burst = [invoke(lab.proxy, route, output_tokens=64) for _ in range(5)]
+        assert all(row["node"] == node and row["status"] in (200, 429) for row in burst), burst
+        assert any(row["error"] == "model_rate_limit_exceeded" and row["retry_after"] == "1"
+                   for row in burst), burst
+    print("Both nodes applied the published payload and output limits, model protocol grants and model rate.",
+          flush=True)
+
+
+def verify_hot_reload_limits(lab):
+    def configure(config, limit):
+        client = config["access"]["clients"][0]
+        model = client.setdefault("model_traffic", {}).setdefault("amber", {})
+        model.pop("requests_per_second", None)
+        if limit is None:
+            model.pop("max_concurrent_requests", None)
+        else:
+            model["max_concurrent_requests"] = limit
+
+    publish(lab, lambda config: configure(config, None))
+    route = "/v1/chat/completions"
+    streams = []
+    try:
+        for node in "ab":
+            lab.only(node)
+            streams.append(Stream(lab.proxy, route, node, "amber", delay=8, output_tokens=32))
+        code, _, draft = lab.admin("a")
+        assert code == 200, draft
+        configure(draft["config"], 1)
+        code, _, checked = lab.admin("a", "/config/validate", method="POST", data={
+            "expected_revision": draft["revision"], "config": draft["config"],
+        })
+        assert code == 200 and checked["valid"], checked
+        lab.only("a")
+        assert invoke(lab.proxy, route, output_tokens=32)["status"] == 200
+        publish(lab, lambda config: configure(config, 1))
+        for node, opened in zip("ab", streams):
+            lab.only(node)
+            status, _, upstream = request(lab.fixture, "/?" + urlencode({"tag": opened.tag}))
+            assert status == 200 and upstream == {"calls": 1, "finished": False}, upstream
+            rejected = invoke(lab.proxy, route, output_tokens=32)
+            assert (rejected["node"], rejected["status"], rejected["error"]) == (
+                node, 429, "model_concurrency_limit_exceeded",
+            ), rejected
+        for opened in streams:
+            opened.finish(True)
+        for node in "ab":
+            lab.only(node)
+            assert invoke(lab.proxy, route, output_tokens=32)["status"] == 200
+    finally:
+        for opened in streams:
+            opened.connection.close()
+    print("Both nodes counted existing streams after enabling a model concurrency limit and "
+          "accepted new requests after those streams completed.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--image", required=True)
@@ -272,6 +358,8 @@ def main():
             verify_quotas(lab)
             verify_mixed(lab, args.requests, args.concurrency)
             verify_failures(lab, args.requests)
+            verify_request_limits(lab)
+            verify_hot_reload_limits(lab)
         except Exception:
             print(lab.compose("logs", "--tail", "12"), file=sys.stderr)
             raise

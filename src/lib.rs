@@ -11,7 +11,7 @@ mod traffic;
 mod upstream;
 mod usage;
 
-pub use access::{AccessControl, ClientAccess};
+pub use access::{AccessControl, ClientAccess, ModelTrafficPolicy};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
 };
@@ -21,7 +21,7 @@ pub use quota::{
 pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
-pub use traffic::ClientLimits;
+pub use traffic::{ClientLimits, TrafficRegistry};
 pub use upstream::{Protocol, Upstream};
 
 pub fn app() -> axum::Router {

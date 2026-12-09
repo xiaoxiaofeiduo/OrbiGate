@@ -24,6 +24,18 @@ try {
     await page.locator(`#language-options button[lang="${code}"]`).click();
     assert.equal(await page.locator("html").getAttribute("lang"), code);
   };
+  const waitForLog = async (response) => {
+    const id = response.headers()["x-request-id"];
+    for (let retry = 0; retry < 30; retry++) {
+      const stored = await page.request.get(origin + "/v1/admin/logs/" + id, {
+        headers: {Authorization: "Bearer " + adminKey},
+      });
+      if (stored.ok()) return stored.json();
+      assert.equal(stored.status(), 404);
+      await delay(100);
+    }
+    assert.fail("request did not reach the request log");
+  };
 
   await page.goto(origin + "/admin/");
   await heading("连接管理台");
@@ -41,6 +53,21 @@ try {
   await cell("10").waitFor();
   await button("Model routing").click();
   await page.getByRole("row").filter({has: cell(model)}).getByText(providerModel, {exact: false}).first().waitFor();
+
+  await link("Clients").click();
+  await button("Edit").click();
+  await heading("Edit client");
+  await page.getByRole("textbox", {name: /^Request body limit/}).fill("512");
+  await page.getByRole("textbox", {name: /^Output tokens per request When set/}).fill("128");
+  const summary = page.getByText(`Traffic policy for ${model}`, {exact: true});
+  const policy = page.locator("details").filter({has: summary});
+  await summary.click();
+  await policy.getByRole("textbox", {name: `Output tokens per request for ${model}`, exact: true}).fill("64");
+  await policy.getByRole("textbox", {name: /^Requests per second/}).fill("200");
+  await policy.getByRole("textbox", {name: /^Concurrency limit/}).fill("3");
+  await policy.getByRole("checkbox", {name: "Messages", exact: true}).uncheck();
+  await button("Save draft").click();
+  await page.getByText(`${model} ≤ 64 tokens`, {exact: true}).waitFor();
 
   await link("Model pricing").click();
   await heading("Model pricing");
@@ -65,22 +92,39 @@ try {
   const {config} = await settings.json();
   assert.equal(config.upstream.model_aliases[model], providerModel);
   assert.equal(config.upstream.priority, 10);
-  const mapped = await page.request.post(inference + "/v1/chat/completions", {
-    headers: {Authorization: "Bearer " + clientKey},
-    data: {model, messages: [{role: "user", content: "verify alias"}], stream: false},
+  const client = config.access.clients[0];
+  assert.equal(client.max_request_body_bytes, 512);
+  assert.equal(client.max_output_tokens, 128);
+  assert.equal(client.model_output_limits[model], 64);
+  assert.deepEqual(client.model_traffic[model], {
+    protocols: ["chat_completions", "responses"], requests_per_second: 200, max_concurrent_requests: 3,
   });
+  const complete = (options) => page.request.post(inference + "/v1/chat/completions", {
+    headers: {Authorization: "Bearer " + clientKey},
+    data: {model, messages: [{role: "user", content: "verify alias"}], stream: false, ...options},
+  });
+  const overBudget = await complete({max_tokens: 65});
+  assert.equal(overBudget.status(), 400);
+  assert.equal((await overBudget.json()).error.code, "output_token_limit_exceeded");
+  const denied = await waitForLog(overBudget);
+  assert.equal(denied.model, model);
+  assert.equal(denied.outcome, "output_token_limit_exceeded");
+  assert.deepEqual(denied.upstream_attempts, []);
+  const overSize = await complete({max_tokens: 64, messages: [{role: "user", content: "x".repeat(512)}]});
+  assert.equal(overSize.status(), 413);
+  assert.equal((await overSize.json()).error.code, "request_body_limit_exceeded");
+  const deniedProtocol = await page.request.post(inference + "/v1/messages", {
+    headers: {"x-api-key": clientKey},
+    data: {model, messages: [{role: "user", content: "verify restricted protocol"}], max_tokens: 32},
+  });
+  assert.equal(deniedProtocol.status(), 403);
+  const protocolLog = await waitForLog(deniedProtocol);
+  assert.equal(protocolLog.outcome, "model_protocol_denied");
+  assert.deepEqual(protocolLog.upstream_attempts, []);
+  const mapped = await complete({max_tokens: 64});
   assert.equal(mapped.status(), 200);
   const mappedId = mapped.headers()["x-request-id"];
-  let stored;
-  for (let retry = 0; retry < 30; retry++) {
-    stored = await page.request.get(origin + "/v1/admin/logs/" + mappedId, {
-      headers: {Authorization: "Bearer " + adminKey},
-    });
-    if (stored.ok()) break;
-    assert.equal(stored.status(), 404);
-    await delay(100);
-  }
-  assert(stored?.ok(), "mapped request did not reach the request log");
+  await waitForLog(mapped);
   await link("Requests and archives").click();
   await link(mappedId).click();
   await cell(providerModel).waitFor();
@@ -98,6 +142,11 @@ try {
   const {config: restoredConfig} = await restored.json();
   assert.equal(restoredConfig.upstream.model_aliases, undefined);
   assert.equal(restoredConfig.upstream.priority, undefined);
+  assert.equal(restoredConfig.access.clients[0].max_request_body_bytes, undefined);
+  assert.equal(restoredConfig.access.clients[0].max_output_tokens, undefined);
+  assert.equal(restoredConfig.access.clients[0].model_output_limits, undefined);
+  assert.equal(restoredConfig.access.clients[0].model_traffic, undefined);
+  assert.equal((await complete({})).status(), 200);
   await link("Model pricing").click();
   const prices = page.getByRole("row").filter({has: cell(model)});
   assert.equal(await prices.getByRole("cell").nth(4).textContent(), "2");
@@ -141,7 +190,7 @@ try {
   await page.reload();
   await heading("Connect to the admin console");
   assert.equal(await page.locator("html").getAttribute("lang"), "en");
-  console.log("Console verified: aliases and priority, language preference, publishing, restore, four archive legs, operator creation, and read-only access.");
+  console.log("Console verified: aliases, priority, model traffic, request limits, language preference, publishing, restore, archives, operators, and read-only access.");
 } finally {
   await browser.close();
 }
