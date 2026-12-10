@@ -1,6 +1,6 @@
 use std::{
     collections::HashMap,
-    num::{NonZeroU16, NonZeroU32, NonZeroUsize},
+    num::{NonZeroU16, NonZeroU32, NonZeroU64, NonZeroUsize},
     sync::atomic::{AtomicUsize, Ordering},
     sync::Arc,
     time::Duration,
@@ -14,9 +14,9 @@ use axum::{
     Json, Router,
 };
 use orbigate::{
-    routed_app, AccessControl, ClientAccess, ClientLimits, ModelTrafficPolicy, Observer,
-    PersistenceSinks, Protocol, ResiliencePolicy, TrafficRegistry, Upstream, UpstreamInstance,
-    UpstreamPool,
+    routed_app, routed_app_with_access, AccessControl, ClientAccess, ClientLimits, GenerationMode,
+    ModelTrafficPolicy, Observer, PersistenceSinks, Protocol, ResiliencePolicy, TrafficRegistry,
+    Upstream, UpstreamInstance, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -32,6 +32,7 @@ async fn backend(
     status: StatusCode,
 ) -> UpstreamInstance {
     let handler = move |uri: axum::http::Uri, headers: HeaderMap, Json(body): Json<Value>| async move {
+        assert!(!headers.contains_key("x-orbigate-session-id"));
         if uri.path() == MESSAGES {
             assert_eq!(headers["x-api-key"], format!("{name}-provider-key"));
         } else {
@@ -118,6 +119,204 @@ async fn send_as(
 
 async fn json_body(response: Response) -> Value {
     serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn session_affinity_respects_weights_and_survives_reordering_with_bounded_fallback() {
+    let build = async |reverse: bool, failed: Option<&str>| {
+        let mut instances = Vec::new();
+        for (name, weight, priority) in [("a", 1, 0), ("b", 3, 0), ("spare", 10, 1)] {
+            let status = if failed == Some(name) {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::OK
+            };
+            let mut instance = backend(
+                name,
+                &["shared", "default-model"],
+                &[Protocol::ChatCompletions, Protocol::Messages],
+                status,
+            )
+            .await;
+            instance.upstream = instance
+                .upstream
+                .with_weights(NonZeroU16::new(weight).unwrap(), Default::default())
+                .unwrap()
+                .with_priority(priority);
+            instances.push(instance);
+        }
+        if reverse {
+            instances.reverse();
+        }
+        let pool = UpstreamPool::new(instances)
+            .unwrap()
+            .with_session_affinity_models(vec!["shared".into()])
+            .unwrap()
+            .with_resilience(ResiliencePolicy {
+                max_attempts: NonZeroUsize::new(2).unwrap(),
+                ..ResiliencePolicy::default()
+            });
+        gateway_with_pool(
+            pool,
+            &["shared", "default-model"],
+            Observer::new(None).unwrap(),
+        )
+    };
+    let request = async |router: &Router, path: &str, model: &str, ids: &[&str], stream: bool| {
+        let mut request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, "Bearer gateway-key");
+        for id in ids {
+            request = request.header("x-orbigate-session-id", *id);
+        }
+        router
+            .clone()
+            .oneshot(
+                request
+                    .body(Body::from(
+                        json!({
+                            "model": model, "messages": [{"role": "user", "content": "hi"}],
+                            "max_tokens": 32, "stream": stream,
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    };
+    let baseline = build(false, None).await;
+    let reordered = build(true, None).await;
+    let mut counts = HashMap::new();
+    for index in 0..96 {
+        let id = format!("session-{index}");
+        let ids = &[id.as_str()];
+        let result = json_body(request(&baseline, CHAT, "shared", ids, false).await).await;
+        let instance = result["instance"].as_str().unwrap();
+        assert!(matches!(instance, "a" | "b"));
+        assert_eq!(
+            json_body(request(&reordered, CHAT, "shared", ids, false).await).await["instance"],
+            instance
+        );
+        *counts.entry(instance.to_owned()).or_insert(0) += 1;
+    }
+    assert!((60..=84).contains(&counts["b"]), "{counts:?}");
+
+    let ids = &["conversation"];
+    let chosen = json_body(request(&baseline, CHAT, "shared", ids, false).await).await;
+    let instance = chosen["instance"].as_str().unwrap();
+    let stream = request(&baseline, MESSAGES, "shared", ids, true).await;
+    let bytes = to_bytes(stream.into_body(), 4096).await.unwrap();
+    assert!(std::str::from_utf8(&bytes)
+        .unwrap()
+        .contains(&format!("\"instance\":\"{instance}\"")));
+    let degraded = build(true, Some(instance)).await;
+    let fallback = request(&degraded, CHAT, "shared", ids, false).await;
+    assert_eq!(fallback.status(), StatusCode::OK);
+    assert_eq!(
+        json_body(fallback).await["instance"],
+        if instance == "a" { "b" } else { "a" }
+    );
+
+    for (model, ids) in [
+        ("default-model", &ids[..]),
+        ("shared", &[][..]),
+        ("shared", &["conversation", "duplicate"][..]),
+        ("shared", &["invalid value"][..]),
+    ] {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..4 {
+            let result = json_body(request(&baseline, CHAT, model, ids, false).await).await;
+            seen.insert(result["instance"].as_str().unwrap().to_owned());
+        }
+        assert_eq!(seen.len(), 2, "{model} {ids:?}");
+    }
+}
+
+#[tokio::test]
+async fn messages_cache_warmup_only_attempts_enabled_routes() {
+    let legacy = backend(
+        "legacy",
+        &["shared", "legacy-only"],
+        &[Protocol::Messages],
+        StatusCode::OK,
+    )
+    .await;
+    let mut primary = backend(
+        "warmup-primary",
+        &["shared"],
+        &[Protocol::Messages],
+        StatusCode::SERVICE_UNAVAILABLE,
+    )
+    .await;
+    primary.upstream = primary
+        .upstream
+        .with_priority(10)
+        .with_messages_cache_warmup(true);
+    let mut spare = backend(
+        "warmup-spare",
+        &["shared"],
+        &[Protocol::Messages],
+        StatusCode::OK,
+    )
+    .await;
+    spare.upstream = spare
+        .upstream
+        .with_priority(20)
+        .with_messages_cache_warmup(true);
+    let pool = UpstreamPool::new(vec![legacy, primary, spare])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(2).unwrap(),
+            ..Default::default()
+        });
+    let client = ClientAccess::new(
+        "test-client".into(),
+        "gateway-key",
+        vec!["shared".into(), "legacy-only".into()],
+    )
+    .unwrap()
+    .with_request_limits(None, NonZeroU64::new(64), Default::default())
+    .unwrap();
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archive) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(vec![client]).unwrap(), observer);
+    let warmup = |model, stream| {
+        gateway.clone().oneshot(Request::post(MESSAGES)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer gateway-key")
+        .body(Body::from(json!({"model": model, "messages": [{"role":"user","content":"warm cache"}], "stream": stream, "max_tokens": 0}).to_string()))
+        .unwrap())
+    };
+
+    let allowed = warmup("shared", false).await.unwrap();
+    assert_eq!(allowed.status(), StatusCode::OK);
+    assert_eq!(json_body(allowed).await["instance"], "warmup-spare");
+    let record = records.try_recv().unwrap();
+    assert_eq!(
+        record["upstream_skips"],
+        json!([{"upstream":"legacy", "reason":"cache_warmup_unsupported"}])
+    );
+    let attempts = record["upstream_attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["upstream"], "warmup-primary");
+    assert_eq!(attempts[1]["upstream"], "warmup-spare");
+
+    for (model, streaming, outcome) in [
+        ("legacy-only", false, "cache_warmup_unavailable"),
+        ("shared", true, "invalid_output_token_limit"),
+    ] {
+        let denied = warmup(model, streaming).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+        let record = records.try_recv().unwrap();
+        assert_eq!(record["outcome"], outcome);
+        assert_eq!(record["upstream_attempts"], json!([]));
+        assert_eq!(record["quota_reservation"], false);
+    }
+    let regular = send(&gateway, MESSAGES, "shared", false).await;
+    assert_eq!(json_body(regular).await["instance"], "legacy");
 }
 
 #[tokio::test]
@@ -452,20 +651,28 @@ async fn upstream_local_rate_counts_requests_across_models_and_protocols() {
         .with_model_upstreams([("other".into(), vec!["primary".into()])].into())
         .unwrap();
     let pool = UpstreamPool::new(vec![primary, backup]).unwrap();
+    let (logs, mut recorded) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
     let gateway = routed_app(
         pool.clone(),
         AccessControl::new(vec![normal, restricted]).unwrap(),
-        Observer::new(None).unwrap(),
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap(),
     );
 
     let admitted = send(&gateway, CHAT, "shared", false).await;
     assert_eq!(json_body(admitted).await["instance"], "primary");
+    let _ = recorded.try_recv().unwrap();
     let blocked = send_as(&gateway, RESPONSES, "other", false, "restricted-key").await;
     assert_eq!(blocked.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(blocked.headers()[header::RETRY_AFTER], "1");
     assert_eq!(
         json_body(blocked).await["error"]["code"],
         "upstreams_rate_limited"
+    );
+    let denied = recorded.try_recv().unwrap();
+    assert_eq!(
+        denied["upstream_skips"],
+        json!([{"upstream":"primary", "reason":"rate", "retry_after_seconds":1}])
     );
     let routed = send(&gateway, RESPONSES, "other", false).await;
     assert_eq!(json_body(routed).await["instance"], "backup");
@@ -481,6 +688,197 @@ async fn upstream_local_rate_counts_requests_across_models_and_protocols() {
     tokio::time::sleep(Duration::from_secs(1)).await;
     let resumed = send_as(&gateway, RESPONSES, "other", false, "restricted-key").await;
     assert_eq!(json_body(resumed).await["instance"], "primary");
+}
+
+#[tokio::test]
+async fn upstream_provider_model_limits_share_aliases_and_live_streams_across_revisions() {
+    let models = ["main", "alias", "other"];
+    let primary = backend("primary", &models, &Protocol::ALL, StatusCode::OK).await;
+    let backup = backend("backup", &models, &Protocol::ALL, StatusCode::OK).await;
+    let base = primary
+        .upstream
+        .with_model_aliases(
+            [
+                ("main".into(), "provider-shared".into()),
+                ("alias".into(), "provider-shared".into()),
+            ]
+            .into(),
+        )
+        .unwrap();
+    let build = |upstream| {
+        UpstreamPool::new(vec![
+            UpstreamInstance {
+                name: "primary".into(),
+                upstream,
+                protocols: Protocol::ALL.to_vec(),
+            },
+            UpstreamInstance {
+                name: "backup".into(),
+                upstream: backup.upstream.clone().with_priority(10),
+                protocols: Protocol::ALL.to_vec(),
+            },
+        ])
+        .unwrap()
+    };
+    let mut registry = TrafficRegistry::default();
+    let old = gateway_with_pool(
+        build(base.clone()).with_traffic_registry(&mut registry),
+        &models,
+        Observer::new(None).unwrap(),
+    );
+    let stream = send(&old, CHAT, "main", true).await;
+    assert_eq!(stream.status(), StatusCode::OK);
+    let limits = ClientLimits {
+        requests_per_second: NonZeroU32::new(1),
+        max_concurrent_requests: NonZeroUsize::new(1),
+    };
+    let primary = base
+        .with_max_concurrent_requests(NonZeroUsize::new(2).unwrap())
+        .with_provider_model_traffic_limits([("provider-shared".into(), limits)].into())
+        .unwrap();
+    let pool = build(primary).with_traffic_registry(&mut registry);
+    let (logs, mut recorded) = tokio::sync::mpsc::channel(16);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = gateway_with_pool(pool.clone(), &models, observer);
+
+    let fallback = send(&gateway, RESPONSES, "alias", false).await;
+    assert_eq!(json_body(fallback).await["instance"], "backup");
+    assert_eq!(
+        recorded.try_recv().unwrap()["upstream_skips"][0]["reason"],
+        "model_concurrency"
+    );
+    let snapshot = serde_json::to_value(pool.health_snapshot()).unwrap();
+    let provider = &snapshot["instances"][1]["provider_model_traffic"]["provider-shared"];
+    assert_eq!(provider["usage"]["active_requests"], 1);
+
+    let other = send(&gateway, MESSAGES, "other", true).await;
+    assert_eq!(other.status(), StatusCode::OK);
+    let full = send(&gateway, CHAT, "other", false).await;
+    assert_eq!(json_body(full).await["instance"], "backup");
+    assert_eq!(
+        recorded.try_recv().unwrap()["upstream_skips"][0]["reason"],
+        "concurrency"
+    );
+    let old_body = to_bytes(stream.into_body(), 4096).await.unwrap();
+    assert!(old_body.ends_with(b"data: [DONE]\n\n"));
+    let rate_limited = send(&gateway, MESSAGES, "alias", false).await;
+    assert_eq!(json_body(rate_limited).await["instance"], "backup");
+    assert_eq!(
+        recorded.try_recv().unwrap()["upstream_skips"][0]["reason"],
+        "model_rate"
+    );
+    drop(other);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let resumed = send(&gateway, RESPONSES, "alias", false).await;
+    let resumed = json_body(resumed).await;
+    assert_eq!(resumed["instance"], "primary");
+    assert_eq!(resumed["model"], "provider-shared");
+}
+
+#[tokio::test]
+async fn model_retry_after_preserves_other_models_and_fallback_across_publication() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let responder = {
+        let attempts = attempts.clone();
+        move |Json(body): Json<Value>| {
+            let call = attempts.fetch_add(1, Ordering::Relaxed);
+            async move {
+                if call == 0 {
+                    assert_eq!(body["model"], "provider-limited");
+                    (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "60")],
+                        Json(json!({"error":"limited"})),
+                    )
+                        .into_response()
+                } else {
+                    assert_eq!(body["model"], "other");
+                    Json(json!({"instance":"primary"})).into_response()
+                }
+            }
+        }
+    };
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new()
+        .route(CHAT, post(responder.clone()))
+        .route(RESPONSES, post(responder));
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let primary = Upstream::with_models(
+        format!("http://{address}/v1").parse().unwrap(),
+        None,
+        vec!["main".into(), "alias".into(), "other".into()],
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap()
+    .with_model_aliases(
+        [
+            ("main".into(), "provider-limited".into()),
+            ("alias".into(), "provider-limited".into()),
+        ]
+        .into(),
+    )
+    .unwrap()
+    .with_retry_after_limit(NonZeroU32::new(30))
+    .with_model_retry_after(true);
+    let backup = backend("backup", &["main"], &Protocol::ALL, StatusCode::OK).await;
+    let build = || {
+        UpstreamPool::new(vec![
+            UpstreamInstance {
+                name: "primary".into(),
+                upstream: primary.clone(),
+                protocols: Protocol::ALL.to_vec(),
+            },
+            UpstreamInstance {
+                name: "backup".into(),
+                upstream: backup.upstream.clone().with_priority(10),
+                protocols: Protocol::ALL.to_vec(),
+            },
+        ])
+        .unwrap()
+    };
+    let mut registry = TrafficRegistry::default();
+    let original = gateway_with_pool(
+        build().with_traffic_registry(&mut registry),
+        &["main", "alias", "other"],
+        Observer::new(None).unwrap(),
+    );
+    assert_eq!(
+        send(&original, CHAT, "main", false).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let revised = build().with_traffic_registry(&mut registry);
+    let health = serde_json::to_value(revised.health_snapshot()).unwrap();
+    let capacity = &health["instances"][1];
+    assert_eq!(capacity["instance"], "primary");
+    assert!(capacity.get("rate_limit_remaining_secs").is_none());
+    assert!(capacity["model_retry_after_seconds"]["provider-limited"]
+        .as_u64()
+        .is_some_and(|seconds| (1..=30).contains(&seconds)));
+    let gateway = gateway_with_pool(
+        revised,
+        &["main", "alias", "other"],
+        Observer::new(None).unwrap(),
+    );
+    let alias = send(&gateway, RESPONSES, "alias", false).await;
+    assert_eq!(alias.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        json_body(alias).await["error"]["code"],
+        "upstreams_rate_limited"
+    );
+    assert_eq!(
+        json_body(send(&gateway, RESPONSES, "main", false).await).await["instance"],
+        "backup"
+    );
+    assert_eq!(
+        json_body(send(&gateway, CHAT, "other", false).await).await["instance"],
+        "primary"
+    );
+    assert_eq!(attempts.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]
@@ -647,7 +1045,7 @@ async fn model_priorities_choose_different_primaries_and_order_fallbacks() {
 }
 
 #[tokio::test]
-async fn tenant_priorities_select_distinct_primaries_and_keep_fallback_within_client_grants() {
+async fn tenant_and_client_priorities_select_distinct_primaries_within_route_grants() {
     let models = ["shared"];
     let (mut a, mut b, mut failed) = tokio::join!(
         backend("a", &models, &Protocol::ALL, StatusCode::OK),
@@ -676,9 +1074,16 @@ async fn tenant_priorities_select_distinct_primaries_and_keep_fallback_within_cl
         [("a".into(), 10), ("b".into(), 1), ("failed".into(), 0)].into(),
     )]
     .into();
+    let canary = [("shared".into(), [("failed".into(), 0)].into())].into();
     let access = AccessControl::new(vec![
         create("global", "global-key"),
         create("preferred", "preferred-key").with_tenant_upstream_priorities(&preferred),
+        create("canary", "canary-key")
+            .with_tenant_upstream_priorities(&preferred)
+            .with_model_upstreams([("shared".into(), vec!["b".into(), "failed".into()])].into())
+            .unwrap()
+            .with_client_upstream_priorities(&canary, &pool)
+            .unwrap(),
         create("fallback", "fallback-key").with_tenant_upstream_priorities(&fallback),
         create("restricted", "restricted-key")
             .with_tenant_upstream_priorities(&fallback)
@@ -691,11 +1096,26 @@ async fn tenant_priorities_select_distinct_primaries_and_keep_fallback_within_cl
     let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
     let observer =
         Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
-    let gateway = routed_app(pool, access, observer);
+    let (gateway, access) = routed_app_with_access(pool.clone(), access, observer);
+    let names = |client| {
+        let policy = access.model_policy(&pool, client, "shared").unwrap();
+        policy["endpoints"][0]["upstreams"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|instance| instance["instance"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names("global"), ["a", "b", "failed"]);
+    assert_eq!(names("preferred"), ["b", "a", "failed"]);
+    assert_eq!(names("canary"), ["failed", "b"]);
+    assert_eq!(names("fallback"), ["failed", "b", "a"]);
+    assert_eq!(names("restricted"), ["a"]);
     for path in [CHAT, RESPONSES, MESSAGES] {
         for (key, expected) in [
             ("global-key", &["a"][..]),
             ("preferred-key", &["b"][..]),
+            ("canary-key", &["failed", "b"][..]),
             ("fallback-key", &["failed", "b"][..]),
             ("restricted-key", &["a"][..]),
         ] {
@@ -784,11 +1204,191 @@ async fn model_traffic_policy_rejects_disallowed_protocols_and_keeps_rate_scopes
 }
 
 #[tokio::test]
-async fn model_listing_requires_at_least_one_protocol_allowed_by_client_and_upstream() {
+async fn model_discovery_applies_grants_protocols_and_upstream_policy() {
+    let upstream = backend(
+        "provider",
+        &["flash", "pro", "team/pro", "ungranted", "restricted"],
+        &[Protocol::ChatCompletions],
+        StatusCode::OK,
+    )
+    .await;
+    let messages = backend(
+        "messages-provider",
+        &["restricted"],
+        &[Protocol::Messages],
+        StatusCode::OK,
+    )
+    .await;
+    let client = ClientAccess::new(
+        "client".into(),
+        "gateway-key",
+        ["flash", "pro", "team/pro", "restricted", "unconfigured"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+    )
+    .unwrap()
+    .with_model_traffic(
+        ["flash", "restricted"]
+            .into_iter()
+            .map(|model| {
+                (
+                    model.into(),
+                    ModelTrafficPolicy {
+                        protocols: Some(vec![Protocol::Messages]),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect(),
+    )
+    .unwrap()
+    .with_model_upstreams([("restricted".into(), vec!["provider".into()])].into())
+    .unwrap();
+    let gateway = routed_app(
+        UpstreamPool::new(vec![upstream, messages]).unwrap(),
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+    let get = |path| {
+        gateway.clone().oneshot(
+            Request::get(path)
+                .header(header::AUTHORIZATION, "Bearer gateway-key")
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    let list = json_body(get("/v1/models").await.unwrap()).await;
+    assert_eq!(list["data"].as_array().unwrap().len(), 2);
+    for (path, index, model) in [
+        ("/v1/models/pro", 0, "pro"),
+        ("/v1/models/team%2Fpro", 1, "team/pro"),
+        ("/v1/models/team/pro", 1, "team/pro"),
+    ] {
+        let response = get(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(list["data"][index]["id"], model);
+        assert_eq!(json_body(response).await, list["data"][index]);
+    }
+    let unknown = get("/v1/models/unconfigured").await.unwrap();
+    assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    let unknown = json_body(unknown).await;
+    assert_eq!(unknown["error"]["code"], "model_not_found");
+    for path in [
+        "/v1/models/ungranted",
+        "/v1/models/flash",
+        "/v1/models/restricted",
+    ] {
+        let response = get(path).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        assert_eq!(json_body(response).await, unknown);
+    }
+    let unauthenticated = gateway
+        .clone()
+        .oneshot(Request::get("/v1/models/pro").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        send(&gateway, CHAT, "flash", false).await.status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send(&gateway, MESSAGES, "flash", false).await.status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn model_pauses_exclude_only_the_paused_grant() {
     let upstream = backend(
         "provider",
         &["flash", "pro"],
-        &[Protocol::ChatCompletions],
+        &Protocol::ALL,
+        StatusCode::OK,
+    )
+    .await;
+    let access = AccessControl::new(vec![
+        ClientAccess::new(
+            "paused-tenant".into(),
+            "paused-key",
+            vec!["flash".into(), "pro".into()],
+        )
+        .unwrap()
+        .with_tenant_suspended_models(&["flash".into()]),
+        ClientAccess::new(
+            "paused-client".into(),
+            "paused-client-key",
+            vec!["flash".into(), "pro".into()],
+        )
+        .unwrap()
+        .with_client_suspended_models(&["flash".into()])
+        .unwrap(),
+        ClientAccess::new("other-tenant".into(), "other-key", vec!["flash".into()]).unwrap(),
+    ])
+    .unwrap();
+    let gateway = routed_app(
+        UpstreamPool::new(vec![upstream]).unwrap(),
+        access,
+        Observer::new(None).unwrap(),
+    );
+    let discover = |path, key| {
+        gateway.clone().oneshot(
+            Request::get(path)
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+    };
+    assert_eq!(
+        discover("/v1/models/flash", "other-key")
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    for (key, reason) in [
+        ("paused-key", "tenant_model_suspended"),
+        ("paused-client-key", "client_model_suspended"),
+    ] {
+        let models = json_body(discover("/v1/models", key).await.unwrap()).await;
+        assert_eq!(models["data"].as_array().unwrap().len(), 1);
+        assert_eq!(models["data"][0]["id"], "pro");
+        assert_eq!(
+            discover("/v1/models/flash", key).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+        for path in [CHAT, RESPONSES, MESSAGES] {
+            let paused = send_as(&gateway, path, "flash", false, key).await;
+            assert_eq!(paused.status(), StatusCode::FORBIDDEN);
+            let error = json_body(paused).await;
+            if path == MESSAGES {
+                assert_eq!(error["error"]["type"], "permission_error");
+            } else {
+                assert_eq!(error["error"]["code"], reason);
+            }
+            assert_eq!(
+                send_as(&gateway, path, "pro", false, key).await.status(),
+                StatusCode::OK
+            );
+        }
+    }
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        assert_eq!(
+            send_as(&gateway, path, "flash", false, "other-key")
+                .await
+                .status(),
+            StatusCode::OK
+        );
+    }
+}
+
+#[tokio::test]
+async fn model_generation_modes_apply_to_every_protocol() {
+    let upstream = backend(
+        "provider",
+        &["flash", "pro"],
+        &Protocol::ALL,
         StatusCode::OK,
     )
     .await;
@@ -798,43 +1398,46 @@ async fn model_listing_requires_at_least_one_protocol_allowed_by_client_and_upst
         vec!["flash".into(), "pro".into()],
     )
     .unwrap()
-    .with_model_traffic(
-        [(
-            "flash".into(),
-            ModelTrafficPolicy {
-                protocols: Some(vec![Protocol::Messages]),
-                ..Default::default()
-            },
-        )]
-        .into(),
-    )
+    .with_model_generation_modes(&[("pro".into(), GenerationMode::Streaming)].into())
+    .unwrap()
+    .with_tenant_generation_modes(&[("flash".into(), GenerationMode::Json)].into())
     .unwrap();
     let gateway = routed_app(
         UpstreamPool::new(vec![upstream]).unwrap(),
         AccessControl::new(vec![client]).unwrap(),
         Observer::new(None).unwrap(),
     );
-    let list = gateway
-        .clone()
-        .oneshot(
-            Request::get("/v1/models")
-                .header(header::AUTHORIZATION, "Bearer gateway-key")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let data = json_body(list).await;
-    assert_eq!(data["data"].as_array().unwrap().len(), 1);
-    assert_eq!(data["data"][0]["id"], "pro");
-    assert_eq!(
-        send(&gateway, CHAT, "flash", false).await.status(),
-        StatusCode::FORBIDDEN
-    );
-    assert_eq!(
-        send(&gateway, MESSAGES, "flash", false).await.status(),
-        StatusCode::NOT_FOUND
-    );
+    for path in [CHAT, RESPONSES, MESSAGES] {
+        for (model, requested_stream, allowed) in [
+            ("flash", true, false),
+            ("pro", false, false),
+            ("flash", false, true),
+            ("pro", true, true),
+        ] {
+            let response = send(&gateway, path, model, requested_stream).await;
+            if allowed {
+                assert_eq!(response.status(), StatusCode::OK, "{path} {model}");
+                let content_type = if requested_stream {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                assert_eq!(response.headers()[header::CONTENT_TYPE], content_type);
+                assert!(!to_bytes(response.into_body(), 4096)
+                    .await
+                    .unwrap()
+                    .is_empty());
+            } else {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path} {model}");
+                let error = json_body(response).await;
+                if path == MESSAGES {
+                    assert_eq!(error["error"]["type"], "permission_error");
+                } else {
+                    assert_eq!(error["error"]["code"], "generation_mode_denied");
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -1183,6 +1786,75 @@ async fn isolates_ejected_routes_by_public_model_and_endpoint_when_enabled() {
             assert_eq!(primary_chat[0]["state"], "cooldown");
         }
     }
+}
+
+#[tokio::test]
+async fn pausing_the_probe_model_allows_other_models_to_recover_a_shared_circuit() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let router = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move |Json(request): Json<Value>| {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                async move {
+                    assert_eq!(request["model"], "live");
+                    let status = if call == 0 {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, Json(json!({"ok": call != 0})))
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let models = ["probe", "live"];
+    let upstream = Upstream::with_models(
+        format!("http://{address}/v1").parse().unwrap(),
+        None,
+        models.iter().map(|model| (*model).into()).collect(),
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap()
+    .with_recovery_probe_model("probe".into())
+    .unwrap();
+    let pool = UpstreamPool::new_with_suspended_models(
+        vec![UpstreamInstance {
+            name: "primary".into(),
+            upstream,
+            protocols: vec![Protocol::ChatCompletions],
+        }],
+        vec!["probe".into()],
+    )
+    .unwrap()
+    .with_resilience(ResiliencePolicy {
+        consecutive_failures: NonZeroU32::new(1),
+        cooldown: Duration::from_millis(10),
+        ..Default::default()
+    });
+    let gateway = gateway_with_pool(pool.clone(), &models, Observer::new(None).unwrap());
+    assert_eq!(
+        send(&gateway, CHAT, "live", false).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    tokio::time::timeout(Duration::from_secs(1), pool.run_recovery())
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let denied = send(&gateway, CHAT, "probe", false).await;
+    assert_eq!(denied.status(), StatusCode::FORBIDDEN);
+    assert_eq!(json_body(denied).await["error"]["code"], "model_suspended");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        send(&gateway, CHAT, "live", false).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

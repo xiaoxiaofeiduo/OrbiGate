@@ -30,7 +30,7 @@ use crate::{
     access::CredentialSlot,
     archive::{Archive, Capture, Leg},
     usage::Usage,
-    ClientAccess, ModelPrice, PendingWrite, Protocol, RecoverySpool,
+    ClientAccess, ModelPrice, PendingWrite, Protocol, QuotaDenial, QuotaRule, RecoverySpool,
 };
 
 #[derive(Clone)]
@@ -72,6 +72,7 @@ struct Metrics {
     duration: HistogramVec,
     headers: HistogramVec,
     first_event: HistogramVec,
+    first_output: HistogramVec,
     in_flight: IntGauge,
     tokens: IntCounterVec,
     cache_comparable: IntCounterVec,
@@ -140,6 +141,12 @@ impl Observer {
             &registry,
             "orbigate_sse_first_event_seconds",
             "Time to first complete SSE data event",
+            &["endpoint"],
+        )?;
+        let first_output = histogram(
+            &registry,
+            "orbigate_sse_first_output_seconds",
+            "Time to first complete SSE event carrying model output",
             &["endpoint"],
         )?;
         let in_flight = registered(
@@ -259,6 +266,7 @@ impl Observer {
                 duration,
                 headers,
                 first_event,
+                first_output,
                 in_flight,
                 tokens,
                 cache_comparable,
@@ -361,24 +369,39 @@ struct Record {
     client_credential_ref: Option<String>,
     tenant: Option<String>,
     quota_reservation: bool,
+    quota_denial: Option<Value>,
+    traffic_denial: Option<Value>,
+    request_limit: Option<Value>,
     price: Option<ModelPrice>,
     model: Option<String>,
     upstream: Option<String>,
+    session_affinity: bool,
     stream: Option<bool>,
     status: Option<u16>,
     upstream_status: Option<u16>,
     upstream_started: Option<Instant>,
     header_seconds: Option<f64>,
     first_event_seconds: Option<f64>,
+    first_output_seconds: Option<f64>,
     outcome: Option<&'static str>,
     usage: Usage,
     counted_input_tokens: Option<u64>,
     final_usage: bool,
     usage_limit: bool,
     archive_requested: bool,
+    archive_metadata_only: bool,
     capture: Option<Arc<Capture>>,
     legs: HashMap<Leg, Stage>,
     attempts: Vec<Attempt>,
+    upstream_skips: Vec<UpstreamSkip>,
+}
+
+#[derive(Serialize)]
+struct UpstreamSkip {
+    upstream: String,
+    reason: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_seconds: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -452,6 +475,12 @@ pub(crate) async fn request(
     let stream = {
         let mut data = context.data.lock().unwrap();
         data.status = Some(status.as_u16());
+        if status != StatusCode::UNAUTHORIZED {
+            if let Some(crate::api::GatewayErrorCode(code)) = response.extensions().get().copied() {
+                // Keep policy-specific and upstream outcomes recorded by the forwarding path.
+                data.outcome.get_or_insert(code);
+            }
+        }
         data.stream == Some(true) && status.is_success()
     };
     context.head(
@@ -489,13 +518,16 @@ pub(crate) fn authenticated(
     {
         let mut data = context.data.lock().unwrap();
         identify_client(&mut data, client, slot);
-        data.archive_requested = context.observer.0.archive_enabled;
-        data.capture = context
-            .observer
-            .0
-            .archive
-            .as_ref()
-            .and_then(|archive| archive.begin(context.id));
+        data.archive_metadata_only = client.archive_metadata_only();
+        if !data.archive_metadata_only {
+            data.archive_requested = context.observer.0.archive_enabled;
+            data.capture = context
+                .observer
+                .0
+                .archive
+                .as_ref()
+                .and_then(|archive| archive.begin(context.id));
+        }
     }
     if context.capturing() {
         context.head(
@@ -517,14 +549,15 @@ fn identify_client(data: &mut Record, client: &ClientAccess, slot: CredentialSlo
     data.tenant = client.tenant().map(|tenant| tenant.name.clone());
 }
 
-pub(crate) fn expired_credential(
+pub(crate) fn rejected_client(
     context: &Observation,
     client: &ClientAccess,
     slot: CredentialSlot,
+    outcome: &'static str,
 ) {
     let mut data = context.data.lock().unwrap();
     identify_client(&mut data, client, slot);
-    data.outcome = Some("client_credential_expired");
+    data.outcome = Some(outcome);
 }
 
 fn tap(body: Body, context: Observation, leg: Leg, mut guard: Option<Finish>) -> Body {
@@ -571,6 +604,41 @@ impl Exchange {
         self.data.lock().unwrap().model = Some(model.to_owned());
     }
 
+    pub(crate) fn quota_denied(&self, denial: &QuotaDenial, rules: &[QuotaRule]) {
+        let mut data = self.data.lock().unwrap();
+        data.outcome = Some("quota_limited");
+        let rules: Vec<_> = denial.rules.iter().filter_map(|blocked| {
+            let rule = rules.get(blocked.rule)?;
+            let mut details = json!({
+                "rule": blocked.rule, "name": rule.name, "period": rule.period, "mode": rule.mode,
+                "aggregation": rule.aggregation, "retry_after_seconds": blocked.retry_after_seconds,
+                "requests": rule.requests, "tokens": rule.tokens, "token_category": rule.token_category,
+                "cost_micros": rule.cost_micros, "currency": rule.currency,
+            });
+            if let Some(balance) = &blocked.balance {
+                details["balance"] = balance.clone();
+            }
+            Some(details)
+        }).collect();
+        data.quota_denial =
+            Some(json!({"retry_after_seconds": denial.retry_after_seconds, "rules": rules}));
+    }
+
+    pub(crate) fn traffic_denied(&self, outcome: &'static str, details: Option<Value>) {
+        let mut data = self.data.lock().unwrap();
+        data.outcome = Some(outcome);
+        data.traffic_denial = details;
+    }
+
+    pub(crate) fn request_limit(&self, metric: &'static str, limit: u64, observed: Option<u128>) {
+        let observed = observed.map(|value| {
+            u64::try_from(value).map_or_else(|_| Value::String(value.to_string()), Value::from)
+        });
+        self.data.lock().unwrap().request_limit = Some(json!({
+            "metric": metric, "limit": limit, "observed": observed,
+        }));
+    }
+
     pub(crate) fn model_price(&self, price: Option<&ModelPrice>) {
         self.data.lock().unwrap().price = price.cloned();
     }
@@ -579,6 +647,23 @@ impl Exchange {
         let mut data = self.data.lock().unwrap();
         data.upstream = Some(upstream.to_owned());
         data.outcome = None;
+    }
+
+    pub(crate) fn session_affinity(&self) {
+        self.data.lock().unwrap().session_affinity = true;
+    }
+
+    pub(crate) fn skip_upstream(
+        &self,
+        upstream: &str,
+        reason: &'static str,
+        retry_after_seconds: Option<u64>,
+    ) {
+        self.data.lock().unwrap().upstream_skips.push(UpstreamSkip {
+            upstream: upstream.to_owned(),
+            reason,
+            retry_after_seconds,
+        });
     }
 
     pub(crate) fn stream_requested(&self, stream: bool) {
@@ -650,11 +735,28 @@ impl Exchange {
             .get_or_insert_with(|| self.started.elapsed().as_secs_f64());
     }
 
+    pub(crate) fn first_output(&self) {
+        self.data
+            .lock()
+            .unwrap()
+            .first_output_seconds
+            .get_or_insert_with(|| self.started.elapsed().as_secs_f64());
+    }
+
     pub(crate) fn outcome(&self, outcome: &'static str) {
         let mut data = self.data.lock().unwrap();
         data.outcome = Some(outcome);
         if let Some(attempt) = data.attempts.last_mut() {
             attempt.outcome = Some(outcome);
+        }
+    }
+
+    pub(crate) fn forwarding_deadline(&self, outcome: &'static str) {
+        let mut data = self.data.lock().unwrap();
+        data.outcome = Some(outcome);
+        // The deadline can expire after a completed attempt and before another starts.
+        if let Some(attempt) = data.attempts.last_mut() {
+            attempt.outcome.get_or_insert(outcome);
         }
     }
 
@@ -768,12 +870,20 @@ impl Exchange {
                 .with_label_values(&[self.endpoint])
                 .observe(seconds);
         }
+        if let Some(seconds) = data.first_output_seconds {
+            metrics
+                .first_output
+                .with_label_values(&[self.endpoint])
+                .observe(seconds);
+        }
         if let Some(model) = data
             .model
             .as_deref()
             .filter(|_| !self.token_count && data.upstream_started.is_some())
         {
-            for (category, value) in data.usage.fields() {
+            let cache_writes = (self.endpoint == crate::upstream::Endpoint::Messages.name())
+                .then_some(("input_cache_write", data.usage.input_cache_write));
+            for (category, value) in data.usage.fields().into_iter().chain(cache_writes) {
                 let state = match (data.final_usage, value) {
                     (true, Some(value)) => {
                         metrics
@@ -813,6 +923,8 @@ impl Exchange {
                 .inc();
             tracing::warn!(request_id = %self.id, "HTTP exchange could not enter archive queue");
             "failed"
+        } else if data.archive_metadata_only {
+            "metadata_only_policy"
         } else {
             "metadata_only"
         };
@@ -833,17 +945,19 @@ impl Exchange {
             client_credential_slot = data.client_credential_slot,
             status = data.status, upstream_status = data.upstream_status, outcome, duration,
             upstream_header_seconds = data.header_seconds, sse_first_event_seconds = data.first_event_seconds,
+            sse_first_output_seconds = data.first_output_seconds,
             input_tokens = data.usage.input, cached_input_tokens = data.usage.input_cache_hit,
+            cache_write_input_tokens = data.usage.input_cache_write,
             output_tokens = data.usage.output, counted_input_tokens = data.counted_input_tokens,
             usage_final = data.final_usage, usage_event_limit = data.usage_limit,
             attempts = data.attempts.len(), archive_state, "Gateway request finished"
         );
 
         if let Some(attempt) = data.attempts.last_mut() {
-            attempt.outcome = Some(outcome);
+            attempt.outcome.get_or_insert(outcome);
         }
         if let Some(sinks) = &metrics.persistence {
-            let record = json!({
+            let mut record = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms,
                 "node_id": node_id, "config_revision": config_revision,
                 "quota_reservation": data.quota_reservation,
@@ -852,11 +966,27 @@ impl Exchange {
                 "upstream": data.upstream, "upstream_attempts": data.attempts, "stream": data.stream,
                 "status": data.status, "upstream_status": data.upstream_status, "outcome": outcome,
                 "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
-                "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage,
+                "sse_first_event_seconds": data.first_event_seconds, "sse_first_output_seconds": data.first_output_seconds,
+                "usage": data.usage,
                 "counted_input_tokens": data.counted_input_tokens,
                 "usage_final": data.final_usage, "usage_event_limit": data.usage_limit,
                 "archive_state": archive_state,
             });
+            if let Some(denial) = &data.quota_denial {
+                record["quota_denial"] = denial.clone();
+            }
+            if let Some(denial) = &data.traffic_denial {
+                record["traffic_denial"] = denial.clone();
+            }
+            if let Some(limit) = &data.request_limit {
+                record["request_limit"] = limit.clone();
+            }
+            if !data.upstream_skips.is_empty() {
+                record["upstream_skips"] = json!(data.upstream_skips);
+            }
+            if data.session_affinity {
+                record["session_affinity"] = json!(true);
+            }
             if let Err(error) = sinks.logs.try_send(record) {
                 if let Some(spool) = &metrics.recovery {
                     match spool.enqueue(&PendingWrite::Log(error.into_inner())) {
@@ -899,16 +1029,33 @@ impl Exchange {
                 );
                 legs.insert(leg.name().into_owned(), value);
             }
-            let queued = archive.finish(capture, json!({
+            let mut manifest = json!({
                 "request_id": self.id.to_string(), "started_unix_ms": self.started_unix_ms, "client": data.client, "tenant": data.tenant, "endpoint": self.endpoint,
                 "node_id": node_id, "config_revision": config_revision,
                 "client_credential_slot": data.client_credential_slot, "client_credential_ref": data.client_credential_ref,
                 "model": data.model, "upstream": data.upstream, "stream": data.stream, "status": data.status, "upstream_status": data.upstream_status,
                 "outcome": outcome, "duration_seconds": duration, "upstream_header_seconds": data.header_seconds,
-                "sse_first_event_seconds": data.first_event_seconds, "usage": data.usage, "usage_final": data.final_usage,
+                "sse_first_event_seconds": data.first_event_seconds, "sse_first_output_seconds": data.first_output_seconds,
+                "usage": data.usage, "usage_final": data.final_usage,
                 "counted_input_tokens": data.counted_input_tokens,
                 "usage_event_limit": data.usage_limit, "stages": legs, "upstream_attempts": data.attempts,
-            }), all_complete);
+            });
+            if let Some(denial) = &data.quota_denial {
+                manifest["quota_denial"] = denial.clone();
+            }
+            if let Some(denial) = &data.traffic_denial {
+                manifest["traffic_denial"] = denial.clone();
+            }
+            if let Some(limit) = &data.request_limit {
+                manifest["request_limit"] = limit.clone();
+            }
+            if !data.upstream_skips.is_empty() {
+                manifest["upstream_skips"] = json!(data.upstream_skips);
+            }
+            if data.session_affinity {
+                manifest["session_affinity"] = json!(true);
+            }
+            let queued = archive.finish(capture, manifest, all_complete);
             if !queued {
                 metrics
                     .archive_outcomes
@@ -927,6 +1074,7 @@ fn safe_headers(headers: &HeaderMap) -> Vec<Header> {
             value: if value.is_sensitive()
                 || name.as_str().ends_with("-api-key")
                 || name.as_str().ends_with("-auth-token")
+                || name.as_str() == crate::routing::SESSION_ID_HEADER
                 || matches!(
                     name.as_str(),
                     "authorization"

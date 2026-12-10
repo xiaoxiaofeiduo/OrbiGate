@@ -9,12 +9,12 @@ mod request_log_indexes;
 mod store;
 mod tenant_store;
 
-use std::{error::Error, io, path::Path, time::Duration};
+use std::{error::Error, io, net::SocketAddr, path::Path, time::Duration};
 
-use axum::Router;
+use axum::{Extension, Router};
 use config::{Config, NodeSettings};
 use node_settings::{NodeControl, SavedSettings};
-use orbigate::{app, routed_app, Observer, UpstreamPool};
+use orbigate::{app, routed_app, Observer, TrustedProxies, UpstreamPool};
 use tokio::{
     net::TcpListener,
     signal,
@@ -153,6 +153,8 @@ async fn prepare(
     saved: SavedSettings,
 ) -> Result<Servers, Box<dyn Error>> {
     let mut config = config.clone();
+    let trusted_proxies = TrustedProxies::new(&config.server.trusted_proxy_cidrs)
+        .map_err(|error| format!("invalid server.trusted_proxy_cidrs: {error}"))?;
     let admin_listener = match config.management.as_ref() {
         Some(management) => Some(TcpListener::bind(management.listen).await?),
         None => None,
@@ -191,7 +193,7 @@ async fn prepare(
             (gateway, observer, None, None, recovery)
         };
     Ok(Servers {
-        gateway: (listener, gateway),
+        gateway: (listener, gateway.layer(Extension(trusted_proxies))),
         metrics: metrics_listener.map(|listener| (listener, observer.metrics_router())),
         admin: admin_listener.zip(admin),
         tasks,
@@ -208,9 +210,12 @@ async fn serve(
         return Ok(());
     };
     tracing::info!(service = name, addr = %listener.local_addr()?, "Listener ready");
-    axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown_requested(shutdown))
-        .await
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_requested(shutdown))
+    .await
 }
 
 async fn shutdown_requested(mut receiver: watch::Receiver<bool>) {

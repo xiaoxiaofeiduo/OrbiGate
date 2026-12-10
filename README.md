@@ -32,7 +32,7 @@ OrbiGate is an open-source, Rust-based AI Gateway and management platform. It ai
 |---|---|---|
 | Gateway API | Models, Chat Completions, Responses, Anthropic Messages, and SSE | Available |
 | Providers | Configurable hosted and self-hosted endpoints that support the gateway protocols | Available |
-| Routing | Model and protocol routing, round-robin instance selection | Available |
+| Routing | Model and protocol routing, weighted round-robin, optional session affinity | Available |
 | Resilience | Timeouts, bounded fallback, passive upstream ejection | Available |
 | Access | Client API keys, model permissions, and per-client rate and concurrency limits | Available |
 | Tenant governance | Tenant usage, model pricing, and scoped token and cost quotas | Available with PostgreSQL |
@@ -92,7 +92,7 @@ See [Development](docs/development.md) and [Architecture](docs/architecture.md).
 3. Add provider adapters and model-instance routing.
 4. Add authentication, tenant isolation, and traffic controls.
 5. Add persistence, metrics, tracing, and management APIs.
-6. Evaluate advanced routing, including consistent hashing for prefix-cache affinity.
+6. Support opt-in session affinity for multi-instance models.
 
 ### Contributing
 
@@ -125,7 +125,7 @@ OrbiGate（环枢）是一个基于 Rust 构建的开源 AI 网关与管理平�
 |---|---|---|
 | 网关 API | 模型列表、Chat Completions、Responses、Anthropic Messages 和 SSE 流式响应 | 已支持 |
 | Provider | 可配置支持对应协议的云端与自部署推理服务 | 已支持 |
-| 路由 | 按模型和协议选择实例、轮询负载均衡 | 已支持 |
+| 路由 | 按模型和协议选择实例、加权轮询、可选会话保持 | 已支持 |
 | 可靠性 | 超时、受控回退、上游故障摘除 | 已支持 |
 | 访问控制 | 客户端 API Key、模型权限、按客户端限流和并发限制 | 已支持 |
 | 租户治理 | 租户用量、模型定价和分范围的 token 与费用配额 | PostgreSQL 模式已支持 |
@@ -180,7 +180,7 @@ cargo test
 3. 增加 Provider 适配与模型实例路由。
 4. 增加认证、租户隔离和流量治理。
 5. 增加持久化、指标、Tracing 和管理 API。
-6. 评估一致性哈希等高级路由能力，用于 Prefix Cache 亲和性。
+6. 支持多实例模型按需启用会话保持。
 
 ### 贡献
 

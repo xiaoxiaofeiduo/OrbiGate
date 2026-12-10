@@ -1,4 +1,4 @@
-use std::{future::pending, io, time::Duration};
+use std::{future::pending, io, num::NonZeroU32, time::Duration};
 
 use axum::body::Body;
 use futures_util::stream;
@@ -19,6 +19,7 @@ const MAX_EVENT_BYTES: usize = 1024 * 1024;
 pub(crate) enum StreamLimit {
     Duration,
     FirstOutput,
+    OutputIdle,
 }
 
 impl StreamLimit {
@@ -26,6 +27,7 @@ impl StreamLimit {
         match self {
             Self::Duration => "stream_duration_exceeded",
             Self::FirstOutput => "stream_first_output_timeout",
+            Self::OutputIdle => "stream_output_idle_timeout",
         }
     }
 
@@ -33,29 +35,50 @@ impl StreamLimit {
         match self {
             Self::Duration => "The stream reached its configured duration limit",
             Self::FirstOutput => "The stream reached its configured first output timeout",
+            Self::OutputIdle => "The stream reached its configured output idle timeout",
+        }
+    }
+
+    pub(crate) fn metric(self) -> &'static str {
+        match self {
+            Self::Duration => "stream_duration_ms",
+            Self::FirstOutput => "stream_first_output_ms",
+            Self::OutputIdle => "stream_output_idle_ms",
         }
     }
 }
 
-#[derive(Clone, Copy, Default)]
-pub(crate) struct StreamDeadlines {
-    pub(crate) duration: Option<Instant>,
-    pub(crate) first_output: Option<Instant>,
+#[derive(Clone, Copy)]
+pub(crate) struct StreamLimits {
+    pub(crate) started: Instant,
+    pub(crate) duration: Option<Duration>,
+    pub(crate) first_output: Option<Duration>,
+    pub(crate) output_idle: Option<Duration>,
+    pub(crate) response_bytes: Option<NonZeroU32>,
 }
 
-impl StreamDeadlines {
-    pub(crate) async fn wait(self, waiting_for_output: bool) -> StreamLimit {
+impl StreamLimits {
+    pub(crate) async fn wait(
+        self,
+        waiting_for_output: bool,
+        last_output: Option<Instant>,
+    ) -> (StreamLimit, Duration, Instant) {
         let first_output = self.first_output.filter(|_| waiting_for_output);
         let next = self
             .duration
-            .map(|at| (at, StreamLimit::Duration))
+            .map(|duration| (StreamLimit::Duration, duration, self.started))
             .into_iter()
-            .chain(first_output.map(|at| (at, StreamLimit::FirstOutput)))
-            .min_by_key(|(at, _)| *at);
+            .chain(first_output.map(|duration| (StreamLimit::FirstOutput, duration, self.started)))
+            .chain(
+                self.output_idle
+                    .zip(last_output)
+                    .map(|(duration, last)| (StreamLimit::OutputIdle, duration, last)),
+            )
+            .min_by_key(|(_, duration, origin)| *origin + *duration);
         match next {
-            Some((at, limit)) => {
-                sleep_until(at).await;
-                limit
+            Some((limit, duration, origin)) => {
+                sleep_until(origin + duration).await;
+                (limit, duration, origin)
             }
             None => pending().await,
         }
@@ -66,7 +89,7 @@ pub(crate) fn body(
     response: Response,
     protocol: Protocol,
     read_timeout: Duration,
-    deadlines: StreamDeadlines,
+    limits: StreamLimits,
     observation: Option<Observation>,
     attempt: HealthAttempt,
     single_chat_choice: bool,
@@ -75,21 +98,25 @@ pub(crate) fn body(
         .as_deref()
         .map_or(Leg::UpstreamResponse(1), Exchange::upstream_response_leg);
     let end = EndEvent {
-        waiting_for_output: deadlines.first_output.is_some(),
+        waiting_for_output: limits.first_output.is_some() || observation.is_some(),
+        track_output_idle: limits.output_idle.is_some(),
         single_chat_choice,
         ..Default::default()
     };
+    let remaining = limits.response_bytes.map(|bytes| bytes.get() as usize);
     Body::from_stream(stream::try_unfold(
-        Some((response, end, observation, Some(attempt))),
+        Some(Ok((response, end, observation, Some(attempt), remaining))),
         move |state| async move {
-            let Some((mut response, mut end, observation, mut attempt)) = state else {
+            let Some(state) = state else {
                 return Ok(None);
             };
+            let (mut response, mut end, observation, mut attempt, remaining) = state?;
             let context = observation.as_deref();
             let result = tokio::select! {
                 biased;
-                limit = deadlines.wait(end.waiting_for_output) => {
+                (limit, duration, origin) = limits.wait(end.waiting_for_output, end.last_output) => {
                     if let Some(context) = context {
+                        context.request_limit(limit.metric(), duration.as_millis() as u64, Some(origin.elapsed().as_millis()));
                         context.outcome(limit.code());
                     }
                     // Dropping the attempt releases the health lease without treating a policy cutoff as an upstream failure.
@@ -132,7 +159,8 @@ pub(crate) fn body(
             if let Some(context) = context.filter(|context| context.capturing()) {
                 context.body(leg, chunk.clone());
             }
-            let length = end.observe(protocol, &chunk, context);
+            let allowed = remaining.map_or(chunk.len(), |bytes| bytes.min(chunk.len()));
+            let length = end.observe(protocol, &chunk[..allowed], context);
             if end.finished {
                 if let Some(attempt) = attempt.take() {
                     attempt.finish(!end.failed);
@@ -142,7 +170,24 @@ pub(crate) fn body(
                 }
                 return Ok(Some((chunk.slice(..length), None)));
             }
-            Ok(Some((chunk, Some((response, end, observation, attempt)))))
+            if allowed < chunk.len() {
+                if let (Some(context), Some(limit)) = (context, limits.response_bytes) {
+                    let limit = u64::from(limit.get());
+                    let observed = u128::from(limit) + (chunk.len() - allowed) as u128;
+                    context.request_limit("stream_response_bytes", limit, Some(observed));
+                    context.outcome("stream_response_limit_exceeded");
+                }
+                let error = io::Error::other("The SSE response reached its configured byte limit");
+                if allowed == 0 {
+                    return Err(error);
+                }
+                return Ok(Some((chunk.slice(..allowed), Some(Err(error)))));
+            }
+            let remaining = remaining.map(|bytes| bytes - allowed);
+            Ok(Some((
+                chunk,
+                Some(Ok((response, end, observation, attempt, remaining))),
+            )))
         },
     ))
 }
@@ -159,6 +204,8 @@ struct EndEvent {
     data: Vec<u8>,
     event_limit: bool,
     waiting_for_output: bool,
+    track_output_idle: bool,
+    last_output: Option<Instant>,
     usage: UsageAccumulator,
     usage_confirmed: bool,
     single_chat_choice: bool,
@@ -168,7 +215,7 @@ struct EndEvent {
 
 impl EndEvent {
     fn observe(&mut self, protocol: Protocol, chunk: &[u8], context: Option<&Exchange>) -> usize {
-        let limit = if context.is_some() || self.waiting_for_output {
+        let limit = if context.is_some() || self.waiting_for_output || self.track_output_idle {
             MAX_EVENT_BYTES + 6
         } else {
             64
@@ -219,13 +266,6 @@ impl EndEvent {
                 _ if self.done_data => Some("success"),
                 _ => None,
             };
-            if self.waiting_for_output
-                && self.has_data
-                && !self.event_limit
-                && has_model_output(protocol, &self.event, &self.data)
-            {
-                self.waiting_for_output = false;
-            }
             if let Some(context) = context.filter(|_| self.has_data) {
                 let event = if self.event_limit {
                     context.usage_limit();
@@ -269,6 +309,22 @@ impl EndEvent {
                     self.usage_confirmed = final_usage;
                 }
             }
+            if (self.waiting_for_output || self.track_output_idle)
+                && self.has_data
+                && !self.event_limit
+                && terminal.is_none()
+                && has_model_output(protocol, &self.event, &self.data)
+            {
+                if self.waiting_for_output {
+                    if let Some(context) = context {
+                        context.first_output();
+                    }
+                    self.waiting_for_output = false;
+                }
+                if self.track_output_idle {
+                    self.last_output = Some(Instant::now());
+                }
+            }
             self.finished = self.has_data && terminal.is_some();
             self.waiting_for_output &= !self.finished;
             self.failed = terminal == Some("upstream_stream_error");
@@ -293,7 +349,9 @@ impl EndEvent {
                     self.done_data = protocol == Protocol::ChatCompletions
                         && !self.has_data
                         && value == b"[DONE]";
-                    if (context.is_some() || self.waiting_for_output) && !self.event_limit {
+                    if (context.is_some() || self.waiting_for_output || self.track_output_idle)
+                        && !self.event_limit
+                    {
                         let combined = self.data.len() + value.len() + usize::from(self.has_data);
                         if combined > MAX_EVENT_BYTES || self.line_overflow {
                             self.event_limit = true;
@@ -343,6 +401,9 @@ fn has_model_output(protocol: Protocol, event: &[u8], data: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(data) else {
         return false;
     };
+    if !value["error"].is_null() {
+        return false;
+    }
     let kind = value["type"]
         .as_str()
         .or_else(|| std::str::from_utf8(event).ok());
@@ -354,9 +415,15 @@ fn has_model_output(protocol: Protocol, event: &[u8], data: &[u8]) -> bool {
                 text(&delta["content"])
                     || text(&delta["reasoning_content"])
                     || text(&delta["refusal"])
-                    || delta["tool_calls"]
-                        .as_array()
-                        .is_some_and(|tools| !tools.is_empty())
+                    || delta["tool_calls"].as_array().is_some_and(|tools| {
+                        tools.iter().any(|tool| {
+                            text(&tool["id"])
+                                || text(&tool["function"]["name"])
+                                || text(&tool["function"]["arguments"])
+                                || text(&tool["custom"]["name"])
+                                || text(&tool["custom"]["input"])
+                        })
+                    })
                     || text(&delta["function_call"]["name"])
                     || text(&delta["function_call"]["arguments"])
                     || text(&delta["audio"]["data"])
@@ -445,7 +512,7 @@ mod tests {
     fn first_output_ignores_metadata_and_recognizes_fragmented_model_events() {
         for (protocol, metadata, output) in [
             (Protocol::ChatCompletions,
-             b": heartbeat\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\n".as_slice(),
+             b": heartbeat\n\ndata: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\"}}]}}]}\n\n".as_slice(),
              b"data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"thinking\"}}]}\n\n".as_slice()),
             (Protocol::Responses,
              b"event: response.created\ndata: {\"type\":\"response.created\"}\n\n",

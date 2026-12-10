@@ -10,17 +10,20 @@ use std::{
 
 use futures_util::{stream, StreamExt};
 use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::time::{interval, MissedTickBehavior};
 
 use crate::{
-    cluster_traffic::ClusterPermit,
+    cluster_traffic::{ClusterPermit, UpstreamClusterAdmission},
     resilience::{Circuit, CircuitSnapshot, HealthAttempt},
-    traffic::{ClientLimits, Permits, Traffic, TrafficRegistry, UpstreamAdmission},
+    traffic::{ClientLimits, Permits, Traffic, TrafficRegistry, TrafficUsage, UpstreamAdmission},
     upstream::{Endpoint, RetryAfterRecorder},
     ClusterTrafficStore, Protocol, ResiliencePolicy, TrafficDenied, Upstream,
 };
 
 pub(crate) type ModelRoutes = [Route; Endpoint::ALL.len()];
+pub(crate) const SESSION_ID_HEADER: &str = "x-orbigate-session-id";
 
 pub struct UpstreamInstance {
     pub name: String,
@@ -31,12 +34,20 @@ pub struct UpstreamInstance {
 #[derive(Clone)]
 pub struct UpstreamPool {
     routes: Arc<BTreeMap<String, ModelRoutes>>,
+    suspended_models: Arc<HashSet<String>>,
+    session_affinity_models: Arc<HashSet<String>>,
     instances: Arc<[Arc<Instance>]>,
     recovery: Arc<Vec<(Arc<Instance>, Endpoint)>>,
-    capacity: Arc<BTreeMap<String, Traffic>>,
+    capacity: Arc<BTreeMap<String, InstanceTraffic>>,
     cluster_traffic: Option<Arc<dyn ClusterTrafficStore>>,
     revision: i64,
     pub(crate) policy: ResiliencePolicy,
+}
+
+#[derive(Clone)]
+struct InstanceTraffic {
+    total: Traffic,
+    models: BTreeMap<String, Traffic>,
 }
 
 #[derive(Serialize)]
@@ -60,8 +71,22 @@ struct UpstreamCapacity<'a> {
     shared_concurrency: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     shared_retry_after: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    retry_after_by_model: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    model_retry_after_seconds: BTreeMap<String, u64>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    provider_model_traffic: BTreeMap<&'a str, ProviderModelCapacity<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     rate_limit_remaining_secs: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ProviderModelCapacity<'a> {
+    #[serde(flatten)]
+    limits: &'a ClientLimits,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    usage: Option<TrafficUsage>,
 }
 
 #[derive(Serialize)]
@@ -104,6 +129,7 @@ struct WeightState {
 pub(crate) struct Instance {
     pub(crate) config: UpstreamInstance,
     circuits: HealthCircuits,
+    recovery_enabled: bool,
 }
 
 type EndpointCircuits = [Arc<Circuit>; Endpoint::ALL.len()];
@@ -114,9 +140,13 @@ enum HealthCircuits {
 }
 
 impl Instance {
-    fn new(config: UpstreamInstance) -> Self {
+    fn new(config: UpstreamInstance, recovery_enabled: bool) -> Self {
         let name: Arc<str> = config.name.as_str().into();
-        let probe_model = config.upstream.recovery_probe_model.as_deref();
+        let probe_model = config
+            .upstream
+            .recovery_probe_model
+            .as_deref()
+            .filter(|_| recovery_enabled);
         let endpoints = |model: Option<&str>| {
             let active = probe_model.is_some_and(|probe| model.is_none_or(|model| model == probe));
             let model = model.map(Arc::<str>::from);
@@ -135,7 +165,11 @@ impl Instance {
         } else {
             HealthCircuits::Shared(endpoints(None))
         };
-        Self { config, circuits }
+        Self {
+            config,
+            circuits,
+            recovery_enabled,
+        }
     }
 
     fn endpoints(&self) -> impl Iterator<Item = Endpoint> + Clone + '_ {
@@ -158,7 +192,12 @@ impl Instance {
             HealthCircuits::Shared(endpoints) => (Some(endpoints), None),
             HealthCircuits::ByModel(by_model) => (None, Some(by_model)),
         };
-        let probe_model = self.config.upstream.recovery_probe_model.as_deref();
+        let probe_model = self
+            .config
+            .upstream
+            .recovery_probe_model
+            .as_deref()
+            .filter(|_| self.recovery_enabled);
         shared
             .into_iter()
             .map(|endpoints| (None, endpoints))
@@ -192,6 +231,14 @@ impl WeightedInstance {
 
 impl UpstreamPool {
     pub fn new(instances: Vec<UpstreamInstance>) -> Result<Self, String> {
+        Self::new_with_suspended_models(instances, Vec::new())
+    }
+
+    /// Builds routes for every configured model and pauses access to selected public models.
+    pub fn new_with_suspended_models(
+        instances: Vec<UpstreamInstance>,
+        models: Vec<String>,
+    ) -> Result<Self, String> {
         if instances.is_empty() {
             return Err("at least one upstream instance is required".into());
         }
@@ -209,11 +256,33 @@ impl UpstreamPool {
             }
         }
 
+        let configured: HashSet<_> = instances
+            .iter()
+            .flat_map(|instance| instance.upstream.models())
+            .collect();
+        let mut suspended_models = HashSet::with_capacity(models.len());
+        for model in models {
+            if !configured.contains(&model) || suspended_models.contains(&model) {
+                return Err(format!(
+                    "suspended_models requires unique configured models, found {model:?}"
+                ));
+            }
+            suspended_models.insert(model);
+        }
+
         let mut routes = BTreeMap::<String, ModelRoutes>::new();
         let mut routed_instances = Vec::with_capacity(instances.len());
         let mut recovery = Vec::new();
         let mut capacity = BTreeMap::new();
         for config in instances {
+            if config.upstream.retry_after_by_model
+                && config.upstream.retry_after_max_secs.is_none()
+            {
+                return Err(format!(
+                    "upstream {}: retry_after_by_model requires retry_after_max_secs",
+                    config.name
+                ));
+            }
             let traffic = Traffic::new(ClientLimits {
                 max_concurrent_requests: config.upstream.max_concurrent_requests,
                 requests_per_second: if config.upstream.shared_concurrency {
@@ -225,9 +294,30 @@ impl UpstreamPool {
             .map_err(|error| format!("upstream {}: {error}", config.name))?
             .with_upstream_retry_after(config.upstream.retry_after_max_secs.is_some());
             traffic.set_upstream_suspended(config.upstream.suspended);
-            capacity.insert(config.name.clone(), traffic);
-            let active_recovery = config.upstream.recovery_probe_model.is_some();
-            let instance = Arc::new(Instance::new(config));
+            let mut model_traffic = BTreeMap::new();
+            for model in config.upstream.models() {
+                let provider = config.upstream.provider_model(model);
+                let limits = config
+                    .upstream
+                    .provider_model_traffic_limits
+                    .get(provider)
+                    .cloned()
+                    .unwrap_or_default();
+                model_traffic.insert(provider.to_owned(), Traffic::new(limits)?);
+            }
+            capacity.insert(
+                config.name.clone(),
+                InstanceTraffic {
+                    total: traffic,
+                    models: model_traffic,
+                },
+            );
+            let active_recovery = config
+                .upstream
+                .recovery_probe_model
+                .as_ref()
+                .is_some_and(|model| !suspended_models.contains(model));
+            let instance = Arc::new(Instance::new(config, active_recovery));
             if active_recovery && !instance.config.upstream.suspended {
                 recovery.extend(
                     instance
@@ -254,6 +344,8 @@ impl UpstreamPool {
         }
         Ok(Self {
             routes: Arc::new(routes),
+            suspended_models: Arc::new(suspended_models),
+            session_affinity_models: Arc::default(),
             instances: routed_instances.into(),
             recovery: Arc::new(recovery),
             capacity: Arc::new(capacity),
@@ -261,6 +353,45 @@ impl UpstreamPool {
             revision: 0,
             policy: ResiliencePolicy::default(),
         })
+    }
+
+    pub(crate) fn model_suspended(&self, model: &str) -> bool {
+        self.suspended_models.contains(model)
+    }
+
+    /// Prefer a stable upstream within each priority for generation requests with a session ID.
+    pub fn with_session_affinity_models(mut self, models: Vec<String>) -> Result<Self, String> {
+        let mut selected = HashSet::with_capacity(models.len());
+        for model in models {
+            if !self.routes.contains_key(&model) || !selected.insert(model.clone()) {
+                return Err(format!(
+                    "session_affinity_models requires unique configured models, found {model:?}"
+                ));
+            }
+        }
+        self.session_affinity_models = Arc::new(selected);
+        Ok(self)
+    }
+
+    pub(crate) fn session_affinity_enabled(&self, model: &str) -> bool {
+        self.session_affinity_models.contains(model)
+    }
+
+    pub(crate) fn session_key(
+        &self,
+        model: &str,
+        client: &str,
+        session: &[u8],
+    ) -> Option<[u8; 32]> {
+        if !self.session_affinity_enabled(model) {
+            return None;
+        }
+        let mut digest = Sha256::new();
+        for field in [client.as_bytes(), model.as_bytes(), session] {
+            digest.update((field.len() as u64).to_be_bytes());
+            digest.update(field);
+        }
+        Some(digest.finalize().into())
     }
 
     pub fn with_resilience(mut self, policy: ResiliencePolicy) -> Self {
@@ -275,9 +406,14 @@ impl UpstreamPool {
         for instance in self.instances.iter() {
             let name = &instance.config.name;
             let traffic = capacity.get_mut(name).unwrap();
-            registry.attach(name, None, traffic);
+            registry.attach(name, None, &mut traffic.total);
+            for (model, counter) in &mut traffic.models {
+                registry.attach(name, Some(model), counter);
+            }
             // Old routers can still attempt new dispatches after a revision is activated.
-            traffic.set_upstream_suspended(instance.config.upstream.suspended);
+            traffic
+                .total
+                .set_upstream_suspended(instance.config.upstream.suspended);
         }
         self
     }
@@ -309,16 +445,18 @@ impl UpstreamPool {
     }
 
     pub(crate) fn upstream_traffic(&self, instance: &Instance) -> &Traffic {
-        &self.capacity[&instance.config.name]
+        &self.capacity[&instance.config.name].total
     }
 
     pub(crate) fn retry_after_recorder<'a>(
         &'a self,
         instance: &'a Instance,
+        model: &'a str,
     ) -> Option<RetryAfterRecorder<'a>> {
         let upstream = &instance.config.upstream;
         upstream.retry_after_max_secs.map(|_| RetryAfterRecorder {
             upstream: &instance.config.name,
+            provider_model: upstream.retry_after_model(model),
             local: self.upstream_traffic(instance),
             shared: if upstream.shared_concurrency {
                 self.cluster_traffic.as_deref()
@@ -331,14 +469,20 @@ impl UpstreamPool {
     pub(crate) async fn upstream_permit(
         &self,
         instance: &Instance,
+        model: &str,
     ) -> Result<Permits, UpstreamAdmission> {
         if instance.config.upstream.suspended {
             return Err(UpstreamAdmission::Suspended);
         }
         let upstream = &instance.config.upstream;
-        let local = self
-            .upstream_traffic(instance)
-            .enter_upstream(!upstream.shared_concurrency)?;
+        let provider_model = upstream.provider_model(model);
+        let traffic = &self.capacity[&instance.config.name];
+        let model_traffic = &traffic.models[provider_model];
+        let local = traffic.total.enter_upstream(
+            !upstream.shared_concurrency,
+            upstream.retry_after_model(model),
+            model_traffic,
+        )?;
         if !upstream.shared_concurrency {
             return Ok(Permits::Local { _permits: local });
         }
@@ -348,17 +492,27 @@ impl UpstreamPool {
             .ok_or(UpstreamAdmission::Unavailable)?;
         let lease = ClusterPermit::acquire_upstream(
             store,
-            &instance.config.name,
-            self.revision,
-            upstream.max_concurrent_requests,
-            upstream.requests_per_second,
-            upstream.retry_after_max_secs.is_some(),
+            UpstreamClusterAdmission {
+                id: uuid::Uuid::new_v4(),
+                upstream: &instance.config.name,
+                provider_model,
+                revision: self.revision,
+                instance_limits: ClientLimits {
+                    max_concurrent_requests: upstream.max_concurrent_requests,
+                    requests_per_second: upstream.requests_per_second,
+                },
+                model_limits: model_traffic.limits(),
+                retry_after: upstream.retry_after_max_secs.is_some(),
+                retry_after_by_model: upstream.retry_after_by_model,
+            },
         )
         .await
         .map_err(|reason| match reason {
             TrafficDenied::Concurrency => UpstreamAdmission::Busy,
-            TrafficDenied::Rate => UpstreamAdmission::RateLimited(1),
-            TrafficDenied::UpstreamCooldown(seconds) => UpstreamAdmission::RateLimited(seconds),
+            TrafficDenied::Rate => UpstreamAdmission::RateLimited,
+            TrafficDenied::ModelConcurrency => UpstreamAdmission::ModelBusy,
+            TrafficDenied::ModelRate => UpstreamAdmission::ModelRateLimited,
+            TrafficDenied::UpstreamCooldown(seconds) => UpstreamAdmission::Cooldown(seconds),
             _ => UpstreamAdmission::Unavailable,
         })?;
         Ok(Permits::SharedUpstream {
@@ -389,6 +543,27 @@ impl UpstreamPool {
                     shared_concurrency: instance.config.upstream.shared_concurrency,
                     shared_retry_after: upstream.shared_concurrency
                         && upstream.retry_after_max_secs.is_some(),
+                    retry_after_by_model: upstream.retry_after_by_model,
+                    model_retry_after_seconds: if upstream.retry_after_by_model {
+                        traffic.upstream_model_cooldowns()
+                    } else {
+                        BTreeMap::new()
+                    },
+                    provider_model_traffic: upstream
+                        .provider_model_traffic_limits
+                        .iter()
+                        .map(|(model, limits)| {
+                            (
+                                model.as_str(),
+                                ProviderModelCapacity {
+                                    limits,
+                                    usage: (!upstream.shared_concurrency).then(|| {
+                                        self.capacity[&instance.config.name].models[model].usage()
+                                    }),
+                                },
+                            )
+                        })
+                        .collect(),
                     rate_limit_remaining_secs: traffic.upstream_retry_after(),
                 }
             })
@@ -425,14 +600,14 @@ impl UpstreamPool {
                     else {
                         return;
                     };
-                    let Ok(permit) = self.upstream_permit(instance).await else {
+                    let Ok(permit) = self.upstream_permit(instance, model).await else {
                         return;
                     };
                     let mut permit = Some(permit);
                     let probe = upstream.probe_endpoint(
                         *endpoint,
                         model,
-                        self.retry_after_recorder(instance),
+                        self.retry_after_recorder(instance, model),
                     );
                     let (status, error) = tokio::select! {
                         biased;
@@ -549,6 +724,24 @@ impl UpstreamPool {
 }
 
 impl Route {
+    pub(crate) fn configured_upstreams(&self, model: &str) -> Vec<Value> {
+        self.priorities
+            .iter()
+            .flat_map(|(&priority, group)| {
+                group.instances.iter().map(move |target| {
+                    let config = &target.instance.config;
+                    json!({
+                        "instance": config.name,
+                        "provider_model": config.upstream.provider_model(model),
+                        "priority": priority,
+                        "weight": target.weight,
+                        "suspended": config.upstream.suspended,
+                    })
+                })
+            })
+            .collect()
+    }
+
     fn has_upstream(&self, name: &str) -> bool {
         self.priorities.values().any(|group| {
             group
@@ -562,13 +755,24 @@ impl Route {
         self.priorities.is_empty()
     }
 
+    pub(crate) fn supports_messages_cache_warmup(&self) -> bool {
+        self.priorities.values().any(|group| {
+            group
+                .instances
+                .iter()
+                .any(|target| target.instance.config.upstream.messages_cache_warmup)
+        })
+    }
+
     pub(crate) fn candidates<'a>(
         &'a self,
         pool: &'a UpstreamPool,
+        model: &'a str,
+        session_key: Option<&'a [u8; 32]>,
     ) -> impl Iterator<Item = &'a WeightedInstance> {
         self.priorities
             .values()
-            .flat_map(move |group| group.candidates(pool))
+            .flat_map(move |group| group.candidates(pool, model, session_key))
     }
 }
 
@@ -591,6 +795,12 @@ impl RoundRobin {
                 .requests_per_second
                 .is_some()
             || target.instance.config.upstream.suspended
+            || !target
+                .instance
+                .config
+                .upstream
+                .provider_model_traffic_limits
+                .is_empty()
             || target
                 .instance
                 .config
@@ -604,14 +814,46 @@ impl RoundRobin {
         });
     }
 
-    fn candidates<'a>(&'a self, pool: &UpstreamPool) -> impl Iterator<Item = &'a WeightedInstance> {
-        let start = self.start(pool);
-        self.instances[start..]
-            .iter()
+    fn candidates<'a>(
+        &'a self,
+        pool: &UpstreamPool,
+        model: &str,
+        session_key: Option<&[u8; 32]>,
+    ) -> impl Iterator<Item = &'a WeightedInstance> {
+        let (ranked, start, end) = match (session_key, self.instances.len()) {
+            (Some(key), 2..) => (self.session_candidates(key), 0, 0),
+            (_, len) => (Vec::new(), self.start(pool, model), len),
+        };
+        ranked
+            .into_iter()
+            .map(|(_, target)| target)
+            .chain(&self.instances[start..end])
             .chain(&self.instances[..start])
     }
 
-    fn start(&self, pool: &UpstreamPool) -> usize {
+    fn session_candidates(&self, key: &[u8; 32]) -> Vec<(f64, &WeightedInstance)> {
+        let mut targets: Vec<_> = self
+            .instances
+            .iter()
+            .map(|target| {
+                let mut hash = Sha256::new();
+                hash.update(key);
+                hash.update(target.instance.config.name.as_bytes());
+                let digest = hash.finalize();
+                // Weighted rendezvous hashing with a uniform sample strictly between zero and one.
+                let sample = u64::from_be_bytes(digest[..8].try_into().unwrap()) >> 12;
+                let uniform = (sample as f64 + 0.5) / (1u64 << 52) as f64;
+                (-uniform.ln() / f64::from(target.weight), target)
+            })
+            .collect();
+        targets.sort_unstable_by(|(left, a), (right, b)| {
+            left.total_cmp(right)
+                .then_with(|| a.instance.config.name.cmp(&b.instance.config.name))
+        });
+        targets
+    }
+
+    fn start(&self, pool: &UpstreamPool, model: &str) -> usize {
         if self.instances.len() == 1 {
             return 0;
         }
@@ -625,9 +867,14 @@ impl RoundRobin {
         let mut weights = self.weights.lock().unwrap();
         let mut changed = false;
         for (target, state) in self.instances.iter().zip(weights.iter_mut()) {
-            let available = !target.instance.config.upstream.suspended
+            let upstream = &target.instance.config.upstream;
+            let traffic = &pool.capacity[&target.instance.config.name];
+            let available = !upstream.suspended
                 && target.circuit.available(pool.policy)
-                && pool.upstream_traffic(&target.instance).upstream_available();
+                && traffic.total.upstream_available(
+                    upstream.retry_after_model(model),
+                    &traffic.models[upstream.provider_model(model)],
+                );
             changed |= state.available != available;
             state.available = available;
         }

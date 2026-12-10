@@ -51,10 +51,10 @@ async fn gateway(mock: Router, observer: Observer) -> Router {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, mock).await.unwrap() });
-    let upstream = Upstream::new(
+    let upstream = Upstream::with_models(
         format!("http://{address}/v1").parse().unwrap(),
         None,
-        "test-model".into(),
+        vec!["test-model".into(), "restricted-model".into()],
         Duration::from_secs(2),
         Some("provider-test-key"),
     )
@@ -307,6 +307,115 @@ async fn archives_four_http_legs_and_correlates_usage_and_auth_failures() {
 }
 
 #[tokio::test]
+async fn measures_first_model_output_separately_in_logs_archives_and_metrics() {
+    use axum::{body::Bytes, Json};
+    use futures_util::{stream, StreamExt};
+    use std::{convert::Infallible, sync::Arc};
+    use tokio::sync::Notify;
+
+    let directory = Directory::new();
+    let (logs, mut recorded) = mpsc::channel(8);
+    let (exchanges, _archived) = mpsc::channel(8);
+    let observer = Observer::with_persistence(
+        Some(ArchiveConfig {
+            directory: directory.0.clone(),
+            retention: Duration::from_secs(60),
+            max_bytes: 1024 * 1024,
+        }),
+        Some(PersistenceSinks { logs, exchanges }),
+    )
+    .unwrap();
+    let release = Arc::new(Notify::new());
+    let mut upstream = Router::new();
+    for (route, metadata, output, terminal) in [
+        (
+            "/v1/chat/completions",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"idea\"}}]}\n\n",
+            "data: [DONE]\n\n",
+        ),
+        (
+            "/v1/responses",
+            "event: response.created\ndata: {}\n\n",
+            "event: response.function_call_arguments.delta\ndata: {\"delta\":\"{\"}\n\n",
+            "event: response.completed\ndata: {}\n\n",
+        ),
+        (
+            "/v1/messages",
+            "event: message_start\ndata: {}\n\n",
+            "event: content_block_delta\ndata: {\"delta\":{\"text\":\"hello\"}}\n\n",
+            "event: message_stop\ndata: {}\n\n",
+        ),
+    ] {
+        let release = release.clone();
+        upstream = upstream.route(
+            route,
+            post(move |Json(body): Json<Value>| async move {
+                let fragments =
+                    stream::iter([Ok::<_, Infallible>(Bytes::from_static(metadata.as_bytes()))])
+                        .chain(stream::once(async move {
+                            release.notified().await;
+                            let next = if body["max_tokens"] == 8 { "" } else { output };
+                            Ok(Bytes::from_static(next.as_bytes()))
+                        }))
+                        .chain(stream::iter([Ok(Bytes::from_static(terminal.as_bytes()))]));
+                (
+                    [(header::CONTENT_TYPE, "text/event-stream")],
+                    Body::from_stream(fragments),
+                )
+            }),
+        );
+    }
+    let gateway = gateway(upstream, observer.clone()).await;
+    for (route, has_output) in [
+        ("/v1/chat/completions", true),
+        ("/v1/responses", true),
+        ("/v1/messages", true),
+        ("/v1/chat/completions", false),
+    ] {
+        let input = json!({"model":"test-model", "stream":true, "messages":[{}], "input":"test",
+            "max_tokens":if has_output {16} else {8}});
+        let response = gateway
+            .clone()
+            .oneshot(request(route, &input.to_string()))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let id = request_id(&response);
+        let mut body = response.into_body().into_data_stream();
+        assert!(body.next().await.unwrap().is_ok());
+        release.notify_one();
+        while let Some(chunk) = body.next().await {
+            chunk.unwrap();
+        }
+        let record = recorded.try_recv().unwrap();
+        assert_eq!(record["request_id"], id);
+        let first_event = record["sse_first_event_seconds"].as_f64().unwrap();
+        if has_output {
+            assert!(record["sse_first_output_seconds"].as_f64().unwrap() > first_event);
+        } else {
+            assert!(record["sse_first_output_seconds"].is_null());
+        }
+        let (_, archive) = directory.manifest(&id).await;
+        assert_eq!(
+            archive["sse_first_output_seconds"],
+            record["sse_first_output_seconds"]
+        );
+    }
+    let exposition = metrics(&observer).await;
+    for endpoint in ["chat_completions", "responses", "messages"] {
+        assert_eq!(
+            sample(
+                &exposition,
+                "orbigate_sse_first_output_seconds_count",
+                &[&format!("endpoint=\"{endpoint}\"")]
+            ),
+            1
+        );
+    }
+}
+
+#[tokio::test]
 async fn attributes_sse_usage_per_category_once_and_counts_truncation() {
     let observer = Observer::new(None).unwrap();
     let mock = Router::new()
@@ -398,6 +507,22 @@ async fn attributes_sse_usage_per_category_once_and_counts_truncation() {
             &["category=\"input\"", "endpoint=\"messages\""]
         ),
         10
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_upstream_tokens_total",
+            &["category=\"input_cache_write\"", "endpoint=\"messages\""]
+        ),
+        2
+    );
+    assert_eq!(
+        sample(
+            &exposition,
+            "orbigate_usage_records_total",
+            &["category=\"input_cache_write\"", "state=\"partial\""]
+        ),
+        1
     );
     assert_eq!(
         sample(
@@ -652,22 +777,96 @@ async fn failed_response_without_final_usage_preserves_provisional_counts() {
 
 #[tokio::test]
 async fn records_local_rejection_and_upstream_timeout_distinctly() {
-    let observer = Observer::new(None).unwrap();
+    let directory = Directory::new();
+    let (logs, mut records) = mpsc::channel(8);
+    let (exchanges, _exchange_rx) = mpsc::channel(8);
+    let observer = Observer::with_persistence(
+        Some(ArchiveConfig {
+            directory: directory.0.clone(),
+            retention: Duration::from_secs(3600),
+            max_bytes: 1024 * 1024,
+        }),
+        Some(PersistenceSinks { logs, exchanges }),
+    )
+    .unwrap();
     let mock = Router::new().route(
         "/v1/chat/completions",
         post(|| async { std::future::pending::<axum::Json<Value>>().await }),
     );
     let gateway = gateway(mock, observer.clone()).await;
-    let forbidden = gateway
-        .clone()
-        .oneshot(request(
+    for (path, input, status, outcome, model) in [
+        (
+            "/v1/messages",
+            r#"{"model":"restricted-model","messages":[{}]}"#,
+            StatusCode::FORBIDDEN,
+            "model_access_denied",
+            Some("restricted-model"),
+        ),
+        (
             "/v1/chat/completions",
-            r#"{"model":"other","messages":[{}]}"#,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
-    let rejected_id = request_id(&forbidden);
+            r#"{"model":"unknown-model","messages":[{}]}"#,
+            StatusCode::FORBIDDEN,
+            "model_access_denied",
+            None,
+        ),
+        (
+            "/v1/chat/completions",
+            "{",
+            StatusCode::BAD_REQUEST,
+            "invalid_json",
+            None,
+        ),
+        (
+            "/v1/responses",
+            r#"{"input":"test"}"#,
+            StatusCode::BAD_REQUEST,
+            "invalid_model",
+            None,
+        ),
+        (
+            "/v1/messages",
+            r#"{"model":"test-model","messages":[]}"#,
+            StatusCode::BAD_REQUEST,
+            "invalid_messages",
+            Some("test-model"),
+        ),
+        (
+            "/v1/chat/completions",
+            r#"{"model":"test-model","messages":[{}],"stream":1}"#,
+            StatusCode::BAD_REQUEST,
+            "invalid_stream",
+            Some("test-model"),
+        ),
+    ] {
+        let response = gateway.clone().oneshot(request(path, input)).await.unwrap();
+        assert_eq!(response.status(), status);
+        let id = request_id(&response);
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap();
+        if path == "/v1/messages" {
+            let kind = if status == StatusCode::FORBIDDEN {
+                "permission_error"
+            } else {
+                "invalid_request_error"
+            };
+            assert_eq!(body["error"]["type"], kind);
+            assert!(body["error"].get("code").is_none());
+        } else {
+            assert_eq!(body["error"]["code"], outcome);
+        }
+        let record = records.try_recv().unwrap();
+        assert_eq!(record["request_id"], id);
+        assert_eq!(record["outcome"], outcome);
+        assert_eq!(record["model"].as_str(), model);
+        assert_eq!(record["upstream_attempts"], json!([]));
+        let (_, manifest) = directory.manifest(&id).await;
+        assert_eq!(manifest["outcome"], outcome);
+        assert_eq!(manifest["model"].as_str(), model);
+        assert_eq!(
+            manifest["stages"]["upstream_request"]["state"],
+            "not_attempted"
+        );
+    }
     let timed_out = gateway
         .oneshot(request(
             "/v1/chat/completions",
@@ -676,13 +875,13 @@ async fn records_local_rejection_and_upstream_timeout_distinctly() {
         .await
         .unwrap();
     assert_eq!(timed_out.status(), StatusCode::GATEWAY_TIMEOUT);
-    assert_ne!(rejected_id, request_id(&timed_out));
+    to_bytes(timed_out.into_body(), 4096).await.unwrap();
     let exposition = metrics(&observer).await;
     assert_eq!(
         sample(
             &exposition,
             "orbigate_requests_total",
-            &["outcome=\"forbidden\""]
+            &["outcome=\"model_access_denied\"", "endpoint=\"messages\""]
         ),
         1
     );

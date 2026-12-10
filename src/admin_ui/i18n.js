@@ -37,6 +37,8 @@ export const formatNumber = (value, options) => value == null ? "—" : value.to
 export const formatList = (items) => items.join(locales[locale].listSeparator);
 export const calendarPeriods = ["day", "week", "month", "quarter"];
 export const translatedOptions = (items) => items.map(([value, key]) => [value, t(key)]);
+export const generationModes = [["", "bothGenerationModes"], ["json", "jsonGenerationOnly"], ["streaming", "streamingGenerationOnly"]];
+export const generationModeName = (mode) => t(generationModes.find(([id]) => id === mode)?.[1] ?? mode);
 export const tokenCategories = [
   ["total", "totalTokens"], ["input", "quotaInputTokens"], ["cached_input", "quotaCachedInputTokens"], ["output", "quotaOutputTokens"],
 ];

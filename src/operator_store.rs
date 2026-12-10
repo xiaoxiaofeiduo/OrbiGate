@@ -110,7 +110,7 @@ impl Store {
     pub(crate) async fn audit(&self) -> Result<Vec<Value>, sqlx::Error> {
         sqlx::query_scalar(
             "SELECT jsonb_build_object('id', id, 'occurred_at', occurred_at, 'actor', actor,
-                'action', action, 'subject', subject, 'status', status)
+                'action', action, 'subject', subject, 'status', status, 'details', details)
              FROM orbigate_admin_audit ORDER BY occurred_at DESC, id DESC LIMIT 100",
         )
         .fetch_all(&self.0)

@@ -29,6 +29,9 @@ pub(crate) struct LogQuery {
     pub(crate) node_id: Option<String>,
     pub(crate) endpoint: Option<String>,
     pub(crate) attempted_upstream: Option<String>,
+    pub(crate) attempt_status: Option<u16>,
+    pub(crate) attempt_outcome: Option<String>,
+    pub(crate) skipped_upstream: Option<String>,
     pub(crate) config_revision: Option<i64>,
     pub(crate) from_ms: Option<i64>,
     pub(crate) to_ms: Option<i64>,
@@ -243,10 +246,14 @@ impl Store {
         revision: i64,
         blocked: Option<i64>,
     ) -> Result<(), sqlx::Error> {
+        // Periodic and publication heartbeats can finish out of order.
         sqlx::query(
             "INSERT INTO orbigate_nodes (id, revision, blocked_revision) VALUES ($1, $2, $3)
              ON CONFLICT (id) DO UPDATE SET revision = EXCLUDED.revision,
-               blocked_revision = EXCLUDED.blocked_revision, last_seen = now()",
+               blocked_revision = EXCLUDED.blocked_revision,
+               last_seen = GREATEST(orbigate_nodes.last_seen, EXCLUDED.last_seen)
+             WHERE (GREATEST(EXCLUDED.revision, EXCLUDED.blocked_revision), EXCLUDED.revision)
+                >= (GREATEST(orbigate_nodes.revision, orbigate_nodes.blocked_revision), orbigate_nodes.revision)",
         )
         .bind(id)
         .bind(revision)
@@ -256,13 +263,32 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) async fn nodes(&self) -> Result<Vec<Value>, sqlx::Error> {
+    pub(crate) async fn nodes(&self) -> Result<Value, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT jsonb_build_object('id', id, 'revision', revision, 'blocked_revision', blocked_revision,
-                'online', last_seen > now() - interval '20 seconds',
-                'last_seen_ms', (extract(epoch FROM last_seen) * 1000)::bigint)
-             FROM orbigate_nodes WHERE last_seen > now() - interval '7 days' ORDER BY id",
-        ).fetch_all(&self.0).await
+            "WITH published AS (
+                SELECT max(revision) AS revision FROM orbigate_config_revisions
+             ), recent AS (
+                SELECT id, revision, blocked_revision, last_seen,
+                    last_seen > statement_timestamp() - interval '20 seconds' AS online
+                FROM orbigate_nodes WHERE last_seen > statement_timestamp() - interval '7 days'
+             )
+             SELECT jsonb_build_object(
+                'published_revision', published.revision,
+                'sampled_at_ms', (extract(epoch FROM statement_timestamp()) * 1000)::bigint,
+                'nodes', COALESCE((
+                    SELECT jsonb_agg(jsonb_build_object(
+                        'id', id, 'revision', revision, 'blocked_revision', blocked_revision,
+                        'online', online, 'last_seen_ms', (extract(epoch FROM last_seen) * 1000)::bigint,
+                        'config_status', CASE
+                            WHEN NOT online THEN 'offline'
+                            WHEN blocked_revision IS NOT NULL THEN 'blocked'
+                            WHEN revision = published.revision THEN 'applied'
+                            ELSE 'pending'
+                        END
+                    ) ORDER BY id) FROM recent
+                ), '[]'::jsonb)
+             ) FROM published",
+        ).fetch_one(&self.0).await
     }
 
     pub(crate) async fn logs(
@@ -272,6 +298,13 @@ impl Store {
         cursor: Option<(i64, String)>,
     ) -> Result<LogPage, sqlx::Error> {
         let (before_time, before_id) = cursor.unzip();
+        let attempt = (query.attempted_upstream.is_some()
+            || query.attempt_status.is_some()
+            || query.attempt_outcome.is_some())
+        .then(|| {
+            serde_json::json!([{"upstream": query.attempted_upstream, "status": query.attempt_status,
+                                "outcome": query.attempt_outcome}])
+        });
         let mut rows: Vec<(Value, i64, String)> = sqlx::query_as(
             "SELECT record, (extract(epoch FROM recorded_at) * 1000000)::bigint, request_id
              FROM orbigate_request_logs
@@ -286,9 +319,10 @@ impl Store {
                AND ($10::text IS NULL OR record->>'client_credential_ref' = $10)
                AND ($11::text IS NULL OR record->>'node_id' = $11)
                AND ($12::text IS NULL OR record->>'endpoint' = $12)
-               AND ($13::text IS NULL OR record->'upstream_attempts'
-                    @> jsonb_build_array(jsonb_build_object('upstream', $13)))
+               AND ($13::jsonb IS NULL OR record->'upstream_attempts' @> jsonb_strip_nulls($13))
                AND ($14::bigint IS NULL OR record->'config_revision' = to_jsonb($14))
+               AND ($15::text IS NULL OR (record->'upstream_skips' IS NOT NULL AND record->'upstream_skips'
+                    @> jsonb_build_array(jsonb_build_object('upstream', $15))))
              ORDER BY recorded_at DESC, request_id DESC LIMIT $6",
         )
         .bind(query.client)
@@ -303,8 +337,9 @@ impl Store {
         .bind(query.credential_ref)
         .bind(query.node_id)
         .bind(query.endpoint)
-        .bind(query.attempted_upstream)
+        .bind(attempt)
         .bind(query.config_revision)
+        .bind(query.skipped_upstream)
         .fetch_all(&self.0)
         .await?;
         let next_cursor = if rows.len() > usize::from(limit) {
@@ -321,11 +356,28 @@ impl Store {
 
     pub(crate) async fn overview(&self) -> Result<Value, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT jsonb_build_object('requests', count(*),
-                'success', count(*) FILTER (WHERE record->>'outcome' = 'success'),
-                'first_event_p95', percentile_cont(0.95) WITHIN GROUP
-                    (ORDER BY (record->>'sse_first_event_seconds')::double precision))
-             FROM orbigate_request_logs WHERE recorded_at >= now() - interval '24 hours'",
+            "WITH bounds AS (
+                SELECT date_trunc('milliseconds', statement_timestamp()) AS finish
+             ), scoped AS (
+                SELECT record->>'outcome' AS outcome,
+                    (record->>'sse_first_event_seconds')::double precision AS first_event_seconds,
+                    (record->>'sse_first_output_seconds')::double precision AS first_output_seconds
+                FROM orbigate_request_logs CROSS JOIN bounds
+                WHERE recorded_at >= finish - interval '24 hours' AND recorded_at < finish
+             ), totals AS (
+                SELECT count(*) AS requests, count(*) FILTER (WHERE outcome = 'success') AS success,
+                    percentile_cont(0.95) WITHIN GROUP (ORDER BY first_event_seconds) AS first_event_p95,
+                    percentile_cont(0.95) WITHIN GROUP (ORDER BY first_output_seconds) AS first_output_p95
+                FROM scoped
+             ), failures AS (
+                SELECT outcome, count(*) AS requests FROM scoped WHERE outcome <> 'success' GROUP BY outcome
+             )
+             SELECT to_jsonb(totals) || jsonb_build_object(
+                'from_ms', (extract(epoch FROM finish - interval '24 hours') * 1000)::bigint,
+                'to_ms', (extract(epoch FROM finish) * 1000)::bigint,
+                'failures_by_outcome', COALESCE((SELECT jsonb_agg(failures ORDER BY requests DESC, outcome)
+                    FROM failures), '[]'::jsonb))
+             FROM totals CROSS JOIN bounds",
         )
         .fetch_one(&self.0)
         .await
@@ -340,9 +392,13 @@ impl Store {
 
     pub(crate) async fn exchange(&self, id: &str) -> Result<Option<Value>, sqlx::Error> {
         sqlx::query_scalar(
-            "SELECT CASE WHEN bodies_expired_at IS NULL THEN manifest
-                         ELSE manifest || jsonb_build_object('bodies_expired_at', bodies_expired_at) END
-             FROM orbigate_http_exchanges WHERE request_id = $1",
+            "SELECT manifest
+                    || CASE WHEN bodies_expired_at IS NULL THEN '{}'::jsonb
+                        ELSE jsonb_build_object('bodies_expired_at', bodies_expired_at) END
+                    || CASE WHEN record ? 'billing' THEN jsonb_build_object('billing', record->'billing')
+                        ELSE '{}'::jsonb END
+             FROM orbigate_http_exchanges LEFT JOIN orbigate_request_logs USING (request_id)
+             WHERE request_id = $1",
         )
             .bind(id)
             .fetch_optional(&self.0)
@@ -904,7 +960,10 @@ pub(crate) mod tests {
             .unwrap();
             assert_eq!(
                 versions,
-                [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+                [
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+                    23, 24
+                ]
             );
             let legacy_admission: Option<String> = sqlx::query_scalar(
                 "SELECT orbigate_admit_traffic(
@@ -916,8 +975,59 @@ pub(crate) mod tests {
             .await
             .unwrap();
             assert_eq!(legacy_admission, None);
+            let legacy_rejection: Option<String> = sqlx::query_scalar(
+                "SELECT orbigate_admit_traffic(
+                    '00000000-0000-0000-0000-000000000002'::uuid,
+                    'legacy-client', 'model', 1, NULL, 1, NULL, NULL, 30
+                )",
+            )
+            .fetch_one(&store.0)
+            .await
+            .unwrap();
+            assert_eq!(legacy_rejection.as_deref(), Some("concurrency"));
         })
         .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_overview_counts_outcomes_in_the_same_window_as_log_search() {
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let empty = store.overview().await.unwrap();
+            assert_eq!(empty["requests"], 0);
+            assert_eq!(empty["failures_by_outcome"], json!([]));
+            for (id, outcome, hours_ago) in [
+                ("success-a", Some("success"), 1), ("success-b", Some("success"), 2),
+                ("quota-a", Some("quota_limited"), 1), ("quota-b", Some("quota_limited"), 3),
+                ("busy", Some("upstreams_busy"), 4), ("legacy", None, 5),
+                ("old", Some("quota_limited"), 25), ("future", Some("rate_limited"), -1),
+            ] {
+                sqlx::query("INSERT INTO orbigate_request_logs (request_id, recorded_at, record)
+                    VALUES ($1, now() - make_interval(hours => $2), $3)")
+                    .bind(id).bind(hours_ago).bind(json!({"request_id":id,"outcome":outcome,
+                        "sse_first_event_seconds": (id == "success-a").then_some(0.2),
+                        "sse_first_output_seconds": (id == "success-b").then_some(0.8)}))
+                    .execute(&store.0).await.unwrap();
+            }
+            let report = store.overview().await.unwrap();
+            let from_ms = report["from_ms"].as_i64().unwrap();
+            let to_ms = report["to_ms"].as_i64().unwrap();
+            assert_eq!(to_ms - from_ms, 86_400_000);
+            assert_eq!(report["requests"], 6);
+            assert_eq!(report["success"], 2);
+            assert_eq!(report["first_event_p95"], 0.2);
+            assert_eq!(report["first_output_p95"], 0.8);
+            assert_eq!(report["failures_by_outcome"], json!([
+                {"outcome":"quota_limited", "requests":2}, {"outcome":"upstreams_busy", "requests":1}
+            ]));
+            for reason in report["failures_by_outcome"].as_array().unwrap() {
+                let query = LogQuery {outcome: Some(reason["outcome"].as_str().unwrap().into()),
+                    from_ms: Some(from_ms), to_ms: Some(to_ms), ..Default::default()};
+                let matching = store.logs(query, 25, None).await.unwrap();
+                assert_eq!(matching.logs.len(), reason["requests"].as_u64().unwrap() as usize);
+            }
+        }).await;
     }
 
     #[tokio::test]
@@ -1031,7 +1141,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
-    async fn postgres_filters_request_routing_by_any_attempt_and_preserves_pagination() {
+    async fn postgres_filters_attempt_details_and_skipped_upstreams_with_pagination() {
         with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
             let timestamp: i64 = sqlx::query_scalar("SELECT (extract(epoch FROM date_trunc('second', now())) * 1000000)::bigint")
@@ -1049,13 +1159,24 @@ pub(crate) mod tests {
                     .bind(id).bind(epoch_interval(timestamp))
                     .bind(json!({"request_id":id, "node_id":node, "config_revision":revision,
                         "endpoint":endpoint, "outcome":"success", "upstream":"backup",
-                        "upstream_attempts":[{"upstream":primary, "status":503}, {"upstream":"backup", "status":200}]}))
+                        "upstream_attempts":[{"upstream":primary, "status":503, "outcome":"upstream_5xx"},
+                            {"upstream":"backup", "status":200, "outcome":"success"}]}))
                     .execute(&store.0).await.unwrap();
             }
             store.persist_log("legacy", &json!({"request_id":"legacy","upstream":"primary"})).await.unwrap();
+            store.persist_log("skipped-only", &json!({"request_id":"skipped-only", "outcome":"upstreams_busy",
+                "upstream_attempts":[], "upstream_skips":[{"upstream":"primary", "reason":"concurrency"}]})).await.unwrap();
+            store.persist_log("connect-failed", &json!({"request_id":"connect-failed", "outcome":"success",
+                "upstream_attempts":[{"upstream":"offline", "status":null, "outcome":"upstream_connect_error"},
+                    {"upstream":"backup", "status":200, "outcome":"success"}]})).await.unwrap();
+            sqlx::query("UPDATE orbigate_request_logs SET record = record || $1 WHERE request_id IN ('a', 'b')")
+                .bind(json!({"upstream_skips":[{"upstream":"spare", "reason":"paused"}]}))
+                .execute(&store.0).await.unwrap();
             let query = || LogQuery {
                 node_id: Some("edge-a".into()), config_revision: Some(1), endpoint: Some("responses".into()),
                 attempted_upstream: Some("primary".into()), outcome: Some("success".into()),
+                attempt_status: Some(503), attempt_outcome: Some("upstream_5xx".into()),
+                skipped_upstream: Some("spare".into()),
                 ..Default::default()
             };
             let first = store.logs(query(), 1, None).await.unwrap();
@@ -1065,9 +1186,22 @@ pub(crate) mod tests {
             assert_eq!(second.logs[0]["request_id"], "a");
             assert!(second.next_cursor.is_none());
 
+            for (status, outcome) in [(200, "upstream_5xx"), (503, "success")] {
+                let mismatched = LogQuery {attempt_status: Some(status), attempt_outcome: Some(outcome.into()), ..query()};
+                assert!(store.logs(mismatched, 20, None).await.unwrap().logs.is_empty());
+            }
+            let connection = LogQuery {attempt_outcome: Some("upstream_connect_error".into()), ..Default::default()};
+            assert_eq!(store.logs(connection, 20, None).await.unwrap().logs[0]["request_id"], "connect-failed");
+            let failures = LogQuery {attempt_status: Some(503), ..Default::default()};
+            assert_eq!(store.logs(failures, 20, None).await.unwrap().logs.len(), 6);
+
             let attempted = store.logs(LogQuery { attempted_upstream: Some("primary".into()), ..Default::default() }, 20, None)
                 .await.unwrap();
             assert_eq!(attempted.logs.len(), 5);
+            let skipped = store.logs(LogQuery { skipped_upstream: Some("primary".into()), ..Default::default() }, 20, None)
+                .await.unwrap();
+            assert_eq!(skipped.logs.len(), 1);
+            assert_eq!(skipped.logs[0]["request_id"], "skipped-only");
             assert!(store.log("legacy").await.unwrap().is_some());
         }).await;
     }
@@ -1083,11 +1217,18 @@ pub(crate) mod tests {
                 ("r3", "team", "a", "m2", "USD", true),
                 ("r4", "team", "a", "m1", "CNY", false),
                 ("r5", "other", "c", "m1", "CNY", true),
+                ("r6", "other", "c", "m1", "CNY", false),
+                ("r7", "other", "c", "m1", "CNY", false),
             ] {
                 let record = json!({
                     "request_id": id, "tenant": tenant, "client": client, "model": model,
                     "upstream_attempts": [{}], "stream": !complete, "usage_final": complete,
-                    "outcome": if complete { "success" } else { "stream_duration_exceeded" },
+                    "outcome": match id {
+                        "r4" => "stream_duration_exceeded",
+                        "r6" => "stream_output_idle_timeout",
+                        "r7" => "stream_response_limit_exceeded",
+                        _ => "success",
+                    },
                     "usage": {"input":8, "input_cache_hit":2, "output":3},
                     "price": {"currency":currency, "input_micros_per_million":1_000_000,
                         "cached_input_micros_per_million":500_000, "output_micros_per_million":2_000_000},
@@ -1095,11 +1236,19 @@ pub(crate) mod tests {
                 store.persist_log(id, &record).await.unwrap();
                 store.persist_log(id, &record).await.unwrap();
             }
-            let usage = store.tenant_usage(UsageQuery {
-                tenant: "team".into(), client: None, model: Some("m1".into()),
+            let query = |tenant: &str| UsageQuery {
+                tenant: Some(tenant.into()), client: None, model: Some("m1".into()),
                 period: QuotaPeriod::Day, at_ms: None,
-            }).await.unwrap();
+                group_by: Default::default(), sort_by: Default::default(),
+                daily: false,
+            };
+            let usage = store.tenant_usage(query("team")).await.unwrap();
+            let other_usage = store.tenant_usage(query("other")).await.unwrap();
+            assert_eq!(other_usage["usage"][0]["interrupted_stream_requests"], 2);
             let row = &usage["usage"][0];
+            assert_eq!(row["model"], "m1");
+            assert!(row.get("client").is_none());
+            assert!(usage.get("daily_usage").is_none());
             assert_eq!(row["requests"], 3);
             assert_eq!(row["input_tokens"], 16);
             assert_eq!(row["input_cache_hit_tokens"], 4);
@@ -1134,6 +1283,114 @@ pub(crate) mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_usage_groups_and_ranks_without_combining_currencies() {
+        use crate::tenant_store::{UsageGroup, UsageSort};
+
+        with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            for (id, tenant, client, model, currency, input, rate) in [
+                ("a1", "team", "a", "m1", Some("CNY"), 8, 1_000_000),
+                ("a2", "team", "a", "m2", Some("CNY"), 2, 1_000_000),
+                ("b1", "team", "b", "m1", Some("CNY"), 5, 1_000_000),
+                ("a3", "team", "a", "m1", Some("USD"), 1, 100_000_000),
+                ("b2", "team", "b", "m2", None, 20, 0),
+                ("c1", "other", "c", "m1", Some("CNY"), 100, 1_000_000),
+            ] {
+                let price = currency.map(|currency| json!({
+                    "currency": currency, "input_micros_per_million": rate, "output_micros_per_million": 0,
+                }));
+                let messages = matches!(id, "a1" | "a2" | "b1");
+                let mut usage = json!({"input": input, "output": 0});
+                match id {
+                    "a1" => usage["input_cache_write"] = json!(3),
+                    "b1" => usage["input_cache_write"] = json!(0),
+                    _ => {}
+                }
+                store.persist_log(id, &json!({
+                    "tenant": tenant, "client": client, "model": model,
+                    "started_unix_ms": 0, "upstream_attempts": [{}], "usage_final": true,
+                    "endpoint": if messages { "messages" } else { "chat_completions" },
+                    "usage": usage, "price": price,
+                })).await.unwrap();
+            }
+            let query = |group_by, sort_by| UsageQuery {
+                tenant: Some("team".into()), client: None, model: None, period: QuotaPeriod::Day,
+                at_ms: Some(0), group_by, sort_by, daily: true,
+            };
+            let by_client = store.tenant_usage(query(UsageGroup::Client, UsageSort::Requests)).await.unwrap();
+            let rows = by_client["usage"].as_array().unwrap();
+            assert_eq!(rows.len(), 4);
+            assert_eq!(rows[0]["client"], "a");
+            assert_eq!(rows[0]["currency"], "CNY");
+            assert_eq!(rows[0]["requests"], 2);
+            assert_eq!(rows[0]["input_tokens"], 10);
+            assert_eq!(rows[0]["input_cache_write_tokens"], 3);
+            assert_eq!(rows[0]["cache_write_eligible_requests"], 2);
+            assert_eq!(rows[0]["missing_cache_write_requests"], 1);
+            let peer = rows.iter().find(|row| row["client"] == "b" && row["currency"] == "CNY").unwrap();
+            assert_eq!(peer["input_cache_write_tokens"], 0);
+            assert_eq!(peer["missing_cache_write_requests"], 0);
+            assert!(rows[0].get("model").is_none());
+            let costs = by_client["cost_by_currency"].as_array().unwrap();
+            assert_eq!(costs.len(), 2);
+            assert_eq!(costs[0]["currency"], "CNY");
+            assert_eq!(costs[0]["cost_micros"].as_f64(), Some(15.0));
+            assert_eq!(costs[1]["currency"], "USD");
+            assert_eq!(costs[1]["cost_micros"].as_f64(), Some(100.0));
+
+            let by_cost = store.tenant_usage(query(UsageGroup::ClientModel, UsageSort::Cost)).await.unwrap();
+            let order: Vec<_> = by_cost["usage"].as_array().unwrap().iter().map(|row| {
+                (row["client"].as_str().unwrap(), row["model"].as_str().unwrap(), row["currency"].as_str())
+            }).collect();
+            assert_eq!(order, [
+                ("a", "m1", Some("CNY")), ("b", "m1", Some("CNY")), ("a", "m2", Some("CNY")),
+                ("a", "m1", Some("USD")), ("b", "m2", None),
+            ]);
+            assert_eq!(by_cost["cost_by_currency"], by_client["cost_by_currency"]);
+            let daily = &by_cost["daily_usage"][0];
+            assert_eq!(daily["date"], "1970-01-01");
+            assert_eq!(daily["requests"], 5);
+            assert_eq!(daily["input_tokens"], 36);
+            assert_eq!(daily["input_cache_write_tokens"], 3);
+            assert_eq!(daily["cost_by_currency"], by_cost["cost_by_currency"]);
+            assert_eq!(by_cost["daily_usage"], by_client["daily_usage"]);
+            let by_tokens = store.tenant_usage(query(UsageGroup::ClientModel, UsageSort::Tokens)).await.unwrap();
+            assert_eq!(by_tokens["usage"][0]["client"], "b");
+            assert_eq!(by_tokens["usage"][0]["model"], "m2");
+            assert_eq!(by_tokens["usage"][0]["unpriced_requests"], 1);
+
+            let mut filtered = query(UsageGroup::ClientModel, UsageSort::Name);
+            filtered.client = Some("a".into());
+            filtered.model = Some("m1".into());
+            let filtered = store.tenant_usage(filtered).await.unwrap();
+            assert_eq!(filtered["usage"].as_array().unwrap().len(), 2);
+            assert_eq!(filtered["cost_by_currency"][0]["cost_micros"].as_f64(), Some(8.0));
+            assert_eq!(filtered["daily_usage"][0]["requests"], 2);
+            assert_eq!(filtered["daily_usage"][0]["input_tokens"], 9);
+            assert_eq!(filtered["daily_usage"][0]["cost_by_currency"], filtered["cost_by_currency"]);
+
+            sqlx::query("UPDATE orbigate_tenant_usage SET cost_picos = 9007199254740993000000000001
+                WHERE tenant = 'team' AND client = 'a' AND model = 'm1' AND currency = 'CNY'")
+                .execute(&store.0).await.unwrap();
+            let mut export = query(UsageGroup::Model, UsageSort::Cost);
+            export.client = Some("a".into());
+            export.model = Some("m1".into());
+            let csv = store.tenant_usage_csv(export).await.unwrap();
+            let rows: Vec<_> = csv.lines().collect();
+            assert_eq!(rows.len(), 3);
+            assert_eq!(rows[1], r#""team","1970-01-01","1970-01-02","a","m1","CNY","1","8","0","0","1","0","9007199254740993.000000000001","0","1","0","0","3","1","0""#);
+            assert!(rows[2].contains(r#""a","m1","USD""#));
+
+            let mut export = query(UsageGroup::Client, UsageSort::Tokens);
+            export.client = Some("b".into());
+            export.model = Some("m2".into());
+            let csv = store.tenant_usage_csv(export).await.unwrap();
+            assert_eq!(csv.lines().nth(1).unwrap(), r#""team","1970-01-01","1970-01-02","b","m2","","1","20","0","0","0","1","","0","1","0","0","","0","0""#);
+        }).await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
     async fn postgres_replayed_usage_counts_once_in_the_original_request_day() {
         with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
@@ -1146,15 +1403,28 @@ pub(crate) mod tests {
                 "price": {"currency":"CNY", "input_micros_per_million":1_000_000,
                     "cached_input_micros_per_million":500_000, "output_micros_per_million":2_000_000},
             });
-            store.persist_log(id, &record).await.unwrap();
             let reopened = Store::connect(url.as_str()).await.unwrap();
+            let (first, duplicate) = tokio::join!(store.persist_log(id, &record), reopened.persist_log(id, &record));
+            first.unwrap();
+            duplicate.unwrap();
+            let settled = store.log(id).await.unwrap().unwrap();
+            assert_eq!(settled["billing"], json!({
+                "status":"priced", "day":"1970-01-01", "currency":"CNY", "cost":"0.000013",
+            }));
+            let mut replay = record.clone();
+            replay["price"]["output_micros_per_million"] = json!(5_000_000);
+            reopened.persist_log(id, &replay).await.unwrap();
+            assert_eq!(reopened.log(id).await.unwrap(), Some(settled));
             sqlx::query("DELETE FROM orbigate_request_logs WHERE request_id = $1")
                 .bind(id).execute(&reopened.0).await.unwrap();
             reopened.persist_log(id, &record).await.unwrap();
+            assert_eq!(reopened.log(id).await.unwrap(), Some(record));
 
             let query = |at_ms| UsageQuery {
-                tenant: "team".into(), client: None, model: None,
+                tenant: Some("team".into()), client: None, model: None,
                 period: QuotaPeriod::Day, at_ms,
+                group_by: Default::default(), sort_by: Default::default(),
+                daily: false,
             };
             let original = reopened.tenant_usage(query(Some(0))).await.unwrap();
             assert_eq!(original["window_start"], "1970-01-01");
@@ -1183,20 +1453,33 @@ pub(crate) mod tests {
                  FROM unnest(ARRAY['2025-03-31','2025-04-01','2025-05-01','2025-05-11',
                                    '2025-05-12','2025-05-14','2025-05-15','2025-05-19','2025-06-01','2025-07-01']) AS day",
             ).execute(&store.0).await.unwrap();
-            for (period, start, end, count) in [
-                (QuotaPeriod::Day, "2025-05-14", "2025-05-15", 1),
-                (QuotaPeriod::Week, "2025-05-12", "2025-05-19", 3),
-                (QuotaPeriod::Month, "2025-05-01", "2025-06-01", 6),
-                (QuotaPeriod::Quarter, "2025-04-01", "2025-07-01", 8),
+            for (period, start, end, count, days) in [
+                (QuotaPeriod::Day, "2025-05-14", "2025-05-15", 1, 1),
+                (QuotaPeriod::Week, "2025-05-12", "2025-05-19", 3, 7),
+                (QuotaPeriod::Month, "2025-05-01", "2025-06-01", 6, 31),
+                (QuotaPeriod::Quarter, "2025-04-01", "2025-07-01", 8, 91),
             ] {
                 let usage = store.tenant_usage(UsageQuery {
-                    tenant: "team".into(), client: None, model: None, period,
+                    tenant: Some("team".into()), client: None, model: None, period,
                     at_ms: Some(1_747_224_000_000),
+                    group_by: Default::default(), sort_by: Default::default(),
+                    daily: true,
                 }).await.unwrap();
                 assert_eq!(usage["window_start"], start);
                 assert_eq!(usage["window_end"], end);
                 assert_eq!(usage["usage"][0]["requests"], count);
+                let daily = usage["daily_usage"].as_array().unwrap();
+                assert_eq!(daily.len(), days);
+                assert_eq!(daily[0]["date"], start);
+                assert_eq!(daily.iter().map(|day| day["requests"].as_i64().unwrap()).sum::<i64>(), count);
+                assert_eq!(daily.iter().any(|day| day["requests"] == 0 && day["cost_by_currency"] == json!([])), days > 1);
             }
+            let future = store.tenant_usage(UsageQuery {
+                tenant: Some("team".into()), client: None, model: None, period: QuotaPeriod::Week,
+                at_ms: Some(4_102_444_800_000), group_by: Default::default(),
+                sort_by: Default::default(), daily: true,
+            }).await.unwrap();
+            assert_eq!(future["daily_usage"], json!([]));
         }).await;
     }
 }

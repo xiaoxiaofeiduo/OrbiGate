@@ -3,14 +3,16 @@ use std::{
     io,
     path::Path as FsPath,
     sync::{Arc, RwLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     body::Body,
     extract::{MatchedPath, Path, Query, Request, State},
     http::{
-        header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, WWW_AUTHENTICATE,
+        },
         HeaderValue, Method, StatusCode,
     },
     middleware::{self, Next},
@@ -20,8 +22,8 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use orbigate::{
-    app, routed_app, AccessControl, ArchiveConfig, Observer, RecoverySpool, TrafficRegistry,
-    UpstreamPool,
+    app, routed_app_with_access, AccessControl, ArchiveConfig, ClusterTrafficStore, Observer,
+    RecoverySpool, TrafficRegistry, UpstreamPool,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -44,7 +46,7 @@ use crate::{
     node_settings::{NodeControl, SavedSettings},
     operator_store::{Operator, Role},
     store::{LogPage, LogQuery, Revision, Store},
-    tenant_store::{QuotaOverview, UsageQuery},
+    tenant_store::{QuotaOverview, QuotaReservationsQuery, UsageQuery},
 };
 
 pub(crate) struct ManagedGateway {
@@ -92,18 +94,21 @@ struct Management {
     observer: Observer,
     vault: Option<Vault>,
     node_id: String,
+    require_current_revision: bool,
     control: Option<NodeControl>,
 }
 
 struct Active {
     revision: Revision,
     router: Router,
+    gateway: Option<ActiveGateway>,
     blocked_revision: Option<i64>,
     traffic: TrafficRegistry,
     upstream_traffic: TrafficRegistry,
 }
 
 type GatewayConfig = Option<(UpstreamPool, AccessControl)>;
+type ActiveGateway = (UpstreamPool, Arc<AccessControl>);
 
 #[derive(Clone)]
 struct AuditSubject(String);
@@ -172,20 +177,22 @@ pub(crate) async fn start(
     let (revision, routing) = active;
     let mut traffic = TrafficRegistry::default();
     let mut upstream_traffic = TrafficRegistry::default();
-    let (router, pool) = build_router(
+    let (router, gateway) = build_router(
         routing,
         revision.metadata.revision,
         &node_id,
         observer.clone(),
         &mut traffic,
         &mut upstream_traffic,
+        config.require_current_revision.then_some(&store),
     );
-    let (recovery, _) = watch::channel(pool);
+    let (recovery, _) = watch::channel(gateway.as_ref().map(|(pool, _)| pool.clone()));
     let state = Arc::new(Management {
         store,
         active: RwLock::new(Active {
             revision,
             router,
+            gateway,
             blocked_revision: None,
             traffic,
             upstream_traffic,
@@ -197,6 +204,7 @@ pub(crate) async fn start(
         observer: observer.clone(),
         vault,
         node_id,
+        require_current_revision: config.require_current_revision,
         control,
     });
     let gateway = Router::new()
@@ -302,18 +310,22 @@ fn activate(state: &Management, revision: Revision, config: GatewayConfig) {
         upstream_traffic,
         ..
     } = &mut *active;
-    let (router, recovery_pool) = build_router(
+    let (router, gateway) = build_router(
         config,
         revision.metadata.revision,
         &state.node_id,
         state.observer.clone(),
         traffic,
         upstream_traffic,
+        state.require_current_revision.then_some(&state.store),
     );
     active.router = router;
+    state
+        .recovery
+        .send_replace(gateway.as_ref().map(|(pool, _)| pool.clone()));
+    active.gateway = gateway;
     active.revision = revision;
     active.blocked_revision = None;
-    state.recovery.send_replace(recovery_pool);
 }
 
 async fn watch_recovery(mut updates: watch::Receiver<Option<UpstreamPool>>) {
@@ -340,7 +352,10 @@ async fn watch_recovery(mut updates: watch::Receiver<Option<UpstreamPool>>) {
 fn admin_router(state: Arc<Management>) -> Router {
     Router::new()
         .route("/v1/admin/config", get(current).put(replace))
+        .route("/v1/admin/clients/effective-policy", get(effective_policy))
+        .route("/v1/admin/clients/traffic", get(client_traffic))
         .route("/v1/admin/config/validate", post(validate))
+        .route("/v1/admin/config/policy-preview", post(policy_preview))
         .route("/v1/admin/config/revisions", get(history))
         .route("/v1/admin/config/revisions/{revision}", get(revision))
         .route("/v1/admin/logs", get(logs))
@@ -362,9 +377,16 @@ fn admin_router(state: Arc<Management>) -> Router {
         .route("/v1/admin/upstreams/probe", post(probe_upstream))
         .route("/v1/admin/upstreams/health", get(upstream_health))
         .route("/v1/admin/usage", get(usage))
+        .route("/v1/admin/usage.csv", get(usage_csv))
         .route("/v1/admin/quotas", get(quotas))
         .route("/v1/admin/quotas/overview", get(quota_overview))
+        .route("/v1/admin/quotas/reservations", get(quota_reservations))
+        .route(
+            "/v1/admin/quotas/reservations/{request_id}/release",
+            post(release_quota_reservation),
+        )
         .route("/v1/admin/tenant-traffic", get(tenant_traffic))
+        .route("/v1/admin/model-traffic", get(model_traffic))
         .route("/v1/admin/logs/{request_id}", get(log))
         .route("/v1/admin/logs/{request_id}/exchange", get(exchange))
         .route("/v1/admin/logs/{request_id}/bodies/{leg}", get(body))
@@ -406,20 +428,25 @@ fn build_router(
     observer: Observer,
     traffic: &mut TrafficRegistry,
     upstream_traffic: &mut TrafficRegistry,
-) -> (Router, Option<UpstreamPool>) {
+    revision_store: Option<&Store>,
+) -> (Router, Option<ActiveGateway>) {
     match config {
         Some((pool, access)) => {
             let pool = pool
                 .with_traffic_registry(upstream_traffic)
                 .with_revision(revision);
-            let router = routed_app(
+            let access = match revision_store {
+                Some(store) => access.with_revision_store(Arc::new(store.clone())),
+                None => access,
+            };
+            let (router, access) = routed_app_with_access(
                 pool.clone(),
                 access
                     .with_traffic_registry(traffic)
                     .with_revision(revision),
                 observer.with_request_origin(node_id, revision),
             );
-            (router, Some(pool))
+            (router, Some((pool, access)))
         }
         None => (app(), None),
     }
@@ -467,9 +494,21 @@ async fn dispatch(State(state): State<Arc<Management>>, request: Request) -> Res
 }
 
 async fn readiness(State(state): State<Arc<Management>>) -> Response {
-    let active = state.active.read().unwrap();
-    let revision = active.revision.metadata.revision;
-    match active.blocked_revision {
+    let (revision, blocked) = {
+        let active = state.active.read().unwrap();
+        (active.revision.metadata.revision, active.blocked_revision)
+    };
+    let pending = if blocked.is_none() && state.require_current_revision {
+        match state.store.published_config_revision().await {
+            Ok(published) => (published != revision).then_some(published),
+            Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({
+                "status": "unavailable", "revision": revision, "reason": "configuration_unavailable",
+            }))).into_response(),
+        }
+    } else {
+        blocked
+    };
+    match pending {
         Some(pending) => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({
@@ -541,7 +580,9 @@ async fn authorize_request(
         ("/v1/admin/operators", false) => (Role::Owner, Some("operator.create")),
         ("/v1/admin/operators/{id}", false) => (Role::Owner, Some("operator.revoke")),
         ("/v1/admin/config", false) => (Role::Editor, Some("config.publish")),
-        ("/v1/admin/config/validate", false) => (Role::Editor, None),
+        ("/v1/admin/config/validate" | "/v1/admin/config/policy-preview", false) => {
+            (Role::Editor, None)
+        }
         ("/v1/admin/credentials", false) => (Role::Credentials, Some("credential.create")),
         ("/v1/admin/credentials/{id}", false) => (Role::Credentials, Some("credential.revoke")),
         ("/v1/admin/logs/{request_id}/exchange", _) => (Role::Archive, Some("archive.manifest")),
@@ -549,6 +590,8 @@ async fn authorize_request(
         ("/v1/admin/system", false) => (Role::Owner, Some("node.stage")),
         ("/v1/admin/system/pending", false) => (Role::Owner, Some("node.discard")),
         ("/v1/admin/upstreams/probe", false) => (Role::Owner, Some("upstream.probe")),
+        // A release writes its audit row in the same transaction as the quota update.
+        ("/v1/admin/quotas/reservations/{request_id}/release", false) => (Role::Owner, None),
         (_, true) => (Role::Viewer, None),
         _ => (Role::Owner, None),
     };
@@ -603,9 +646,12 @@ async fn authorize_request(
 
 type AdminResult<T> = Result<T, AdminError>;
 
+#[derive(Debug)]
 enum AdminError {
     BadRequest(String),
     Conflict(i64),
+    QuotaWindowChanged,
+    QuotaReservationNotReleasable,
     NotFound,
     Forbidden,
     DuplicateOperator,
@@ -635,6 +681,8 @@ impl IntoResponse for AdminError {
             Self::Conflict(current) => (StatusCode::CONFLICT, Json(json!({
                 "error": { "code": "revision_conflict", "message": "The configuration revision changed", "current_revision": current }
             }))).into_response(),
+            Self::QuotaWindowChanged => error(StatusCode::CONFLICT, "quota_window_changed", "The UTC quota window changed. Refresh the quota overview."),
+            Self::QuotaReservationNotReleasable => error(StatusCode::CONFLICT, "quota_reservation_not_releasable", "Only a completed request with unverified usage and remaining reserved budget can be released"),
             Self::NotFound => error(StatusCode::NOT_FOUND, "not_found", "The requested record does not exist"),
             Self::Forbidden => error(StatusCode::FORBIDDEN, "forbidden", "Your management role does not allow this operation"),
             Self::DuplicateOperator => error(StatusCode::CONFLICT, "duplicate_operator", "An operator with this name already exists"),
@@ -655,6 +703,88 @@ async fn current(State(state): State<Arc<Management>>) -> Json<Revision> {
     Json(state.active.read().unwrap().revision.clone())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EffectivePolicyQuery {
+    client: String,
+    model: String,
+}
+
+fn model_policy_snapshot(
+    pool: &UpstreamPool,
+    access: &AccessControl,
+    config: &RoutingConfig,
+    query: &EffectivePolicyQuery,
+) -> Option<Value> {
+    let policy = access.model_policy(pool, &query.client, &query.model)?;
+    let tenant_model_limits = policy["tenant"]
+        .as_str()
+        .and_then(|tenant| config.tenant_model_traffic_limits(tenant, &query.model));
+    let model_limits = config.model_traffic_limits(&query.model);
+    Some(
+        json!({"policy": policy, "tenant_model_limits": tenant_model_limits, "global_model_limits": model_limits}),
+    )
+}
+
+async fn effective_policy(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<EffectivePolicyQuery>,
+) -> AdminResult<Json<Value>> {
+    let active = state.active.read().unwrap();
+    let (pool, access) = active.gateway.as_ref().ok_or(AdminError::NotFound)?;
+    let mut snapshot = model_policy_snapshot(pool, access, &active.revision.config, &query)
+        .ok_or(AdminError::NotFound)?;
+    snapshot["node_id"] = json!(state.node_id);
+    snapshot["revision"] = json!(active.revision.metadata.revision);
+    snapshot["blocked_revision"] = json!(active.blocked_revision);
+    Ok(Json(snapshot))
+}
+
+async fn client_traffic(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<EffectivePolicyQuery>,
+) -> AdminResult<Json<Value>> {
+    let (policy, revision, blocked_revision, local) = {
+        let active = state.active.read().unwrap();
+        let (pool, access) = active.gateway.as_ref().ok_or(AdminError::NotFound)?;
+        let policy = model_policy_snapshot(pool, access, &active.revision.config, &query)
+            .ok_or(AdminError::NotFound)?;
+        let local = access.local_model_traffic(&query.client, &query.model);
+        (
+            policy,
+            active.revision.metadata.revision,
+            active.blocked_revision,
+            local,
+        )
+    };
+    let tenant = policy["policy"]["tenant"].as_str();
+    let (sampled_at_ms, usage) = match local {
+        Some(usage) => (
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as i64,
+            usage,
+        ),
+        None => {
+            let (shared_revision, sampled_at_ms, usage) = state
+                .store
+                .client_traffic(&query.client, &query.model, tenant)
+                .await?;
+            if shared_revision != revision {
+                return Err(AdminError::Conflict(shared_revision));
+            }
+            (sampled_at_ms, usage)
+        }
+    };
+    Ok(Json(json!({
+        "client": query.client, "model": query.model, "tenant": tenant,
+        "node_id": state.node_id, "revision": revision, "blocked_revision": blocked_revision,
+        "sampled_at_ms": sampled_at_ms, "usage": usage,
+        "limits": policy["policy"]["traffic_limits"], "tenant_model_limits": policy["tenant_model_limits"],
+    })))
+}
+
 async fn upstream_health(State(state): State<Arc<Management>>) -> Json<Value> {
     let (mut snapshot, shared) = {
         let active = state.active.read().unwrap();
@@ -671,12 +801,14 @@ async fn upstream_health(State(state): State<Arc<Management>>) -> Json<Value> {
         )
     };
     if shared {
-        if let Ok(Ok((active, requests, cooldowns))) =
+        if let Ok(Ok((active, requests, cooldowns, model_cooldowns, model_traffic))) =
             tokio::time::timeout(Duration::from_secs(2), state.store.shared_upstream_counts()).await
         {
             snapshot["shared_active_requests"] = active;
             snapshot["shared_requests_in_window"] = requests;
             snapshot["shared_retry_after_seconds"] = cooldowns;
+            snapshot["shared_model_retry_after_seconds"] = model_cooldowns;
+            snapshot["shared_provider_model_traffic"] = model_traffic;
         }
     }
     Json(snapshot)
@@ -689,6 +821,54 @@ struct Update {
     config: RoutingConfig,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PolicyPreview {
+    expected_revision: i64,
+    config: RoutingConfig,
+    client: String,
+    model: String,
+}
+
+async fn policy_preview(
+    State(state): State<Arc<Management>>,
+    Extension(actor): Extension<Operator>,
+    Json(preview): Json<PolicyPreview>,
+) -> AdminResult<Json<Value>> {
+    let query = EffectivePolicyQuery {
+        client: preview.client,
+        model: preview.model,
+    };
+    let update = Update {
+        expected_revision: preview.expected_revision,
+        config: preview.config,
+    };
+    let draft = validate_update(&state, &update, &actor)
+        .await?
+        .and_then(|(pool, access)| {
+            let access = access.with_upstream_routes(&pool);
+            model_policy_snapshot(&pool, &access, &update.config, &query)
+        });
+    if let Some(newer) = state.store.latest_after(update.expected_revision).await? {
+        return Err(AdminError::Conflict(newer.metadata.revision));
+    }
+    let active = state.active.read().unwrap();
+    let revision = active.revision.metadata.revision;
+    if revision != update.expected_revision {
+        return Err(AdminError::Conflict(revision));
+    }
+    let current = active.gateway.as_ref().and_then(|(pool, access)| {
+        model_policy_snapshot(pool, access, &active.revision.config, &query)
+    });
+    if current.is_none() && draft.is_none() {
+        return Err(AdminError::NotFound);
+    }
+    Ok(Json(json!({
+        "node_id": state.node_id, "revision": revision, "blocked_revision": active.blocked_revision,
+        "active": current, "draft": draft,
+    })))
+}
+
 async fn validate_update(
     state: &Management,
     update: &Update,
@@ -699,7 +879,8 @@ async fn validate_update(
         if update.expected_revision != active.revision.metadata.revision {
             return Err(AdminError::Conflict(active.revision.metadata.revision));
         }
-        if actor.role != Role::Owner && !update.config.same_upstreams(&active.revision.config) {
+        if actor.role != Role::Owner && !update.config.same_upstream_policy(&active.revision.config)
+        {
             return Err(AdminError::Forbidden);
         }
     }
@@ -778,16 +959,43 @@ async fn usage(
     State(state): State<Arc<Management>>,
     Query(query): Query<UsageQuery>,
 ) -> AdminResult<Json<Value>> {
-    if query.tenant.trim().is_empty()
-        || query
-            .at_ms
-            .is_some_and(|ms| !(0..=253_402_300_799_999).contains(&ms))
+    validate_usage_query(&query)?;
+    Ok(Json(state.store.tenant_usage(query).await?))
+}
+
+async fn usage_csv(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<UsageQuery>,
+) -> AdminResult<impl IntoResponse> {
+    validate_usage_query(&query)?;
+    let csv = state.store.tenant_usage_csv(query).await?;
+    Ok((
+        [
+            (CONTENT_TYPE, "text/csv; charset=utf-8"),
+            (CONTENT_DISPOSITION, "attachment; filename=usage.csv"),
+            (CACHE_CONTROL, "no-store"),
+        ],
+        csv,
+    ))
+}
+
+fn validate_usage_query(query: &UsageQuery) -> AdminResult<()> {
+    if query
+        .tenant
+        .as_ref()
+        .is_some_and(|tenant| tenant.trim().is_empty())
+    {
+        return Err(AdminError::BadRequest("tenant must not be blank".into()));
+    }
+    if query
+        .at_ms
+        .is_some_and(|ms| !(0..=253_402_300_799_999).contains(&ms))
     {
         return Err(AdminError::BadRequest(
-            "expected a tenant and valid Unix milliseconds for at_ms".into(),
+            "expected valid Unix milliseconds for at_ms".into(),
         ));
     }
-    Ok(Json(state.store.tenant_usage(query).await?))
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -841,14 +1049,72 @@ async fn quota_overview(
             "expected a tenant name and limit between 1 and 100".into(),
         ));
     }
-    match state
-        .store
-        .quota_overview(&query.tenant, query.revision, query.offset, limit)
-        .await?
+    quota_page(
+        state
+            .store
+            .quota_overview(&query.tenant, query.revision, query.offset, limit)
+            .await?,
+    )
+}
+
+async fn quota_reservations(
+    State(state): State<Arc<Management>>,
+    Query(mut query): Query<QuotaReservationsQuery>,
+) -> AdminResult<Json<Value>> {
+    let limit = query.limit.unwrap_or(25);
+    if query.tenant.trim().is_empty()
+        || query.revision <= 0
+        || query.window_start.len() != 10
+        || !(1..=100).contains(&limit)
     {
+        return Err(AdminError::BadRequest(
+            "expected a tenant, revision, UTC window start, and limit between 1 and 100".into(),
+        ));
+    }
+    query.after = query.after.as_deref().map(request_id).transpose()?;
+    quota_page(state.store.quota_reservations(query, limit).await?)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QuotaReservationRelease {
+    tenant: String,
+    reason: String,
+}
+
+async fn release_quota_reservation(
+    State(state): State<Arc<Management>>,
+    Extension(actor): Extension<Operator>,
+    Path(id): Path<String>,
+    Json(input): Json<QuotaReservationRelease>,
+) -> AdminResult<Json<Value>> {
+    let id = request_id(&id)?;
+    let tenant = input.tenant.trim();
+    let reason = input.reason.trim();
+    if tenant.is_empty()
+        || tenant.contains('\0')
+        || reason.is_empty()
+        || reason.chars().count() > 500
+        || reason.chars().any(char::is_control)
+    {
+        return Err(AdminError::BadRequest(
+            "expected a tenant and a one-line reason of 1 to 500 characters".into(),
+        ));
+    }
+    state
+        .store
+        .release_quota_reservation(tenant, &id, &actor.name, reason)
+        .await?
+        .map(Json)
+        .ok_or(AdminError::QuotaReservationNotReleasable)
+}
+
+fn quota_page(result: QuotaOverview) -> AdminResult<Json<Value>> {
+    match result {
         QuotaOverview::Page(page) => Ok(Json(page)),
         QuotaOverview::RevisionChanged(revision) => Err(AdminError::Conflict(revision)),
-        QuotaOverview::UnknownTenant => Err(AdminError::NotFound),
+        QuotaOverview::WindowChanged => Err(AdminError::QuotaWindowChanged),
+        QuotaOverview::NotFound => Err(AdminError::NotFound),
     }
 }
 
@@ -868,6 +1134,24 @@ async fn tenant_traffic(
     state
         .store
         .tenant_traffic(&query.tenant)
+        .await?
+        .map(Json)
+        .ok_or(AdminError::NotFound)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ModelTrafficQuery {
+    model: String,
+}
+
+async fn model_traffic(
+    State(state): State<Arc<Management>>,
+    Query(query): Query<ModelTrafficQuery>,
+) -> AdminResult<Json<Value>> {
+    state
+        .store
+        .model_traffic(&query.model)
         .await?
         .map(Json)
         .ok_or(AdminError::NotFound)
@@ -906,6 +1190,8 @@ async fn logs(
         &query.node_id,
         &query.endpoint,
         &query.attempted_upstream,
+        &query.attempt_outcome,
+        &query.skipped_upstream,
     ]
     .into_iter()
     .flatten()
@@ -918,6 +1204,14 @@ async fn logs(
     if query.config_revision.is_some_and(|revision| revision <= 0) {
         return Err(AdminError::BadRequest(
             "config_revision must be positive".into(),
+        ));
+    }
+    if query
+        .attempt_status
+        .is_some_and(|status| !(100..=999).contains(&status))
+    {
+        return Err(AdminError::BadRequest(
+            "attempt_status must be a three-digit HTTP status".into(),
         ));
     }
     let cursor = query
@@ -942,9 +1236,9 @@ async fn overview(State(state): State<Arc<Management>>) -> AdminResult<Json<Valu
 }
 
 async fn nodes(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
-    Ok(Json(
-        json!({"current": state.node_id, "nodes": state.store.nodes().await?}),
-    ))
+    let mut snapshot = state.store.nodes().await?;
+    snapshot["current"] = json!(state.node_id);
+    Ok(Json(snapshot))
 }
 
 async fn system(State(state): State<Arc<Management>>) -> AdminResult<Json<Value>> {
@@ -1262,6 +1556,151 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
+    async fn postgres_strict_revision_blocks_new_requests_and_preserves_admitted_sse() {
+        use axum::body::Bytes;
+        use orbigate::{ClientAccess, ClientSuspension, Protocol, Upstream, UpstreamInstance};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::{net::TcpListener, sync::Notify};
+
+        crate::store::tests::with_test_schema(|url| async move {
+            let store = Store::connect(url.as_str()).await.unwrap();
+            let initial = RoutingConfig::default();
+            store
+                .replace(0, "bootstrap", &initial)
+                .await
+                .unwrap()
+                .unwrap();
+            let calls = Arc::new(AtomicUsize::new(0));
+            let finish = Arc::new(Notify::new());
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            let upstream = Router::new().route(
+                "/v1/chat/completions",
+                post({
+                    let calls = calls.clone();
+                    let finish = finish.clone();
+                    move || {
+                        let finish = finish.clone();
+                        calls.fetch_add(1, Ordering::Relaxed);
+                        async move {
+                            let events = stream::iter([Ok::<_, io::Error>(Bytes::from_static(
+                                b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n",
+                            ))])
+                            .chain(stream::once(async move {
+                                finish.notified().await;
+                                Ok(Bytes::from_static(b"data: [DONE]\n\n"))
+                            }));
+                            (
+                                [(CONTENT_TYPE, "text/event-stream")],
+                                Body::from_stream(events),
+                            )
+                        }
+                    }
+                }),
+            );
+            tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
+            let node = |id, revision, paused: bool| {
+                let pool = UpstreamPool::new(vec![UpstreamInstance {
+                    name: "fixture".into(),
+                    upstream: Upstream::new(
+                        format!("http://{address}/v1").parse().unwrap(),
+                        None,
+                        "test".into(),
+                        Duration::from_secs(3),
+                        None,
+                    )
+                    .unwrap(),
+                    protocols: vec![Protocol::ChatCompletions],
+                }])
+                .unwrap();
+                let client = ClientAccess::new("client".into(), "client-key", vec!["test".into()])
+                    .unwrap()
+                    .with_suspension(paused.then_some(ClientSuspension::Client));
+                build_router(
+                    Some((pool, AccessControl::new(vec![client]).unwrap())),
+                    revision,
+                    id,
+                    Observer::new(None).unwrap(),
+                    &mut TrafficRegistry::default(),
+                    &mut TrafficRegistry::default(),
+                    Some(&store),
+                )
+                .0
+            };
+            let generate = || {
+                Request::post("/v1/chat/completions")
+                    .header(AUTHORIZATION, "Bearer client-key")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"model":"test","messages":[{}],"stream":true}"#,
+                    ))
+                    .unwrap()
+            };
+            let models = |key| {
+                Request::get("/v1/models")
+                    .header(AUTHORIZATION, key)
+                    .body(Body::empty())
+                    .unwrap()
+            };
+            let lagging = node("b", 1, false);
+            let response = lagging.clone().oneshot(generate()).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut body = response.into_body().into_data_stream();
+            assert!(body.next().await.unwrap().unwrap().ends_with(b"\n\n"));
+
+            store
+                .replace(1, "publisher", &initial)
+                .await
+                .unwrap()
+                .unwrap();
+            let current = node("a", 2, true);
+            assert_eq!(
+                current.clone().oneshot(generate()).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+            for request in [generate(), models("Bearer client-key")] {
+                let stale = lagging.clone().oneshot(request).await.unwrap();
+                assert_eq!(stale.status(), StatusCode::SERVICE_UNAVAILABLE);
+                let result: Value =
+                    serde_json::from_slice(&to_bytes(stale.into_body(), 4096).await.unwrap())
+                        .unwrap();
+                assert_eq!(result["error"]["code"], "configuration_stale");
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            finish.notify_one();
+            let end = tokio::time::timeout(Duration::from_secs(2), body.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert_eq!(end, "data: [DONE]\n\n");
+            assert!(body.next().await.is_none());
+
+            store.0.close().await;
+            let unavailable = current
+                .clone()
+                .oneshot(models("Bearer client-key"))
+                .await
+                .unwrap();
+            assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let result: Value =
+                serde_json::from_slice(&to_bytes(unavailable.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(result["error"]["code"], "configuration_unavailable");
+            assert_eq!(
+                current
+                    .oneshot(models("Bearer invalid-key"))
+                    .await
+                    .unwrap()
+                    .status(),
+                StatusCode::UNAUTHORIZED
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ORBIGATE_TEST_DATABASE_URL pointing to a PostgreSQL test database"]
     async fn postgres_sync_recovers_after_an_incompatible_revision() {
         crate::store::tests::with_test_schema(|url| async move {
             let store = Store::connect(url.as_str()).await.unwrap();
@@ -1276,6 +1715,7 @@ mod tests {
                 active: RwLock::new(Active {
                     revision: active,
                     router: app(),
+                    gateway: None,
                     blocked_revision: None,
                     traffic: TrafficRegistry::default(),
                     upstream_traffic: TrafficRegistry::default(),
@@ -1289,6 +1729,7 @@ mod tests {
                 observer: Observer::new(None).unwrap(),
                 vault: None,
                 node_id: "test".into(),
+                require_current_revision: true,
                 control: None,
             });
             let incompatible: RoutingConfig = serde_json::from_value(json!({
@@ -1300,7 +1741,28 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
+            store.heartbeat("test", 1, None).await.unwrap();
+            store.heartbeat("publisher", 2, None).await.unwrap();
+            store.heartbeat("stopped", 1, Some(2)).await.unwrap();
+            sqlx::query("UPDATE orbigate_nodes SET last_seen = now() - interval '21 seconds' WHERE id = 'stopped'")
+                .execute(&store.0).await.unwrap();
+            let snapshot = nodes(State(state.clone())).await.unwrap().0;
+            assert_eq!(snapshot["current"], "test");
+            assert_eq!(snapshot["published_revision"], 2);
+            assert!(snapshot["sampled_at_ms"].as_i64().unwrap() > 0);
+            assert_eq!(snapshot["nodes"][0]["config_status"], "applied");
+            assert_eq!(snapshot["nodes"][1]["config_status"], "offline");
+            assert_eq!(snapshot["nodes"][2]["config_status"], "pending");
+            let pending = readiness(State(state.clone())).await;
+            assert_eq!(pending.status(), StatusCode::SERVICE_UNAVAILABLE);
+            let payload: Value = serde_json::from_slice(&to_bytes(pending.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(payload["pending_revision"], 2);
             sync_config(&state).await.unwrap();
+            // A heartbeat started before the failed update cannot erase the failure.
+            store.heartbeat("test", 1, None).await.unwrap();
+            let snapshot = nodes(State(state.clone())).await.unwrap().0;
+            assert_eq!(snapshot["nodes"][2]["config_status"], "blocked");
+            assert_eq!(snapshot["nodes"][2]["blocked_revision"], 2);
             assert_eq!(
                 readiness(State(state.clone())).await.status(),
                 StatusCode::SERVICE_UNAVAILABLE
@@ -1332,6 +1794,11 @@ mod tests {
             );
             store.replace(2, "peer", &initial).await.unwrap().unwrap();
             sync_config(&state).await.unwrap();
+            store.heartbeat("test", 1, Some(2)).await.unwrap();
+            let snapshot = nodes(State(state.clone())).await.unwrap().0;
+            assert_eq!(snapshot["published_revision"], 3);
+            assert_eq!(snapshot["nodes"][2]["config_status"], "applied");
+            assert!(snapshot["nodes"][2]["blocked_revision"].is_null());
             assert_eq!(
                 readiness(State(state.clone())).await.status(),
                 StatusCode::OK
@@ -1357,7 +1824,7 @@ mod tests {
             let router = admin_router(Arc::new(Management {
                 store: store.clone(),
                 active: RwLock::new(Active {
-                    revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                    revision: active, router: app(), gateway: None, blocked_revision: None, traffic: TrafficRegistry::default(),
                     upstream_traffic: TrafficRegistry::default(),
                 }),
                 recovery: watch::channel(None).0,
@@ -1367,6 +1834,7 @@ mod tests {
                 observer,
                 vault: None,
                 node_id: "test".into(),
+                require_current_revision: false,
                 control: None,
             }));
             let send = |method, path, payload: Value| {
@@ -1398,6 +1866,16 @@ mod tests {
             let current = store.latest().await.unwrap().unwrap();
             assert_eq!(current.metadata.revision, 3);
             assert_eq!(serde_json::to_value(current.config).unwrap(), history["config"]);
+            store.replace(3, "peer", &first).await.unwrap().unwrap();
+            let preview = send(Method::POST, "/v1/admin/config/policy-preview", json!({
+                "expected_revision": 3, "config": first, "client": "client", "model": "model",
+            })).await;
+            assert_eq!(preview.status(), StatusCode::CONFLICT);
+            let conflict: Value = serde_json::from_slice(&to_bytes(preview.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(conflict["error"]["current_revision"], 4);
+            let current = send(Method::GET, "/v1/admin/config", Value::Null).await;
+            let current: Value = serde_json::from_slice(&to_bytes(current.into_body(), 4096).await.unwrap()).unwrap();
+            assert_eq!(current["revision"], 3);
         }).await;
     }
 
@@ -1412,7 +1890,7 @@ mod tests {
             let router = admin_router(Arc::new(Management {
                 store: store.clone(),
                 active: RwLock::new(Active {
-                    revision: active, router: app(), blocked_revision: None, traffic: TrafficRegistry::default(),
+                    revision: active, router: app(), gateway: None, blocked_revision: None, traffic: TrafficRegistry::default(),
                     upstream_traffic: TrafficRegistry::default(),
                 }),
                 recovery: watch::channel(None).0,
@@ -1422,6 +1900,7 @@ mod tests {
                 observer: Observer::new(None).unwrap(),
                 vault: None,
                 node_id: "test".into(),
+                require_current_revision: false,
                 control: None,
             }));
             let send = |key: &str, method, path: &str, body: Value| {
@@ -1458,6 +1937,19 @@ mod tests {
             let upstream_change = json!({"expected_revision": 1, "config": {
                 "upstream": {"base_url": "https://example.invalid/v1", "model": "test", "timeout_secs": 5}
             }});
+            let model_pause = json!({"expected_revision": 1, "config": {"suspended_models": ["test"]}});
+            assert_eq!(send(&operators["editor"].0, Method::POST, "/v1/admin/config/validate", model_pause.clone()).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&operators["editor"].0, Method::PUT, config_path, model_pause).await.status(), StatusCode::FORBIDDEN);
+            let preview_path = "/v1/admin/config/policy-preview";
+            let mut preview = upstream_change.clone();
+            preview["client"] = json!("client");
+            preview["model"] = json!("test");
+            assert_eq!(send(&operators["editor"].0, Method::POST, preview_path, preview).await.status(), StatusCode::FORBIDDEN);
+            let mut preview = change.clone();
+            preview["client"] = json!("client");
+            preview["model"] = json!("test");
+            assert_eq!(send(&operators["viewer"].0, Method::POST, preview_path, preview.clone()).await.status(), StatusCode::FORBIDDEN);
+            assert_eq!(send(&operators["editor"].0, Method::POST, preview_path, preview).await.status(), StatusCode::NOT_FOUND);
             assert_eq!(send(&operators["editor"].0, Method::PUT, config_path, upstream_change).await.status(), StatusCode::FORBIDDEN);
             assert_eq!(send(&operators["editor"].0, Method::PUT, config_path, change).await.status(), StatusCode::OK);
 

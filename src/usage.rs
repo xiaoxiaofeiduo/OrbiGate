@@ -6,6 +6,10 @@ use crate::upstream::Protocol;
 pub(crate) struct Usage {
     pub(crate) input: Option<u64>,
     pub(crate) input_cache_hit: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input_cache_write: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) input_cache_write_1h: Option<u64>,
     pub(crate) output: Option<u64>,
 }
 
@@ -64,11 +68,15 @@ impl UsageAccumulator {
                 input_cache_hit: reported
                     .prompt_cache_hit_tokens
                     .or(reported.prompt_tokens_details.cached_tokens),
+                input_cache_write: None,
+                input_cache_write_1h: None,
                 output: reported.completion_tokens,
             },
             Protocol::Responses => Usage {
                 input: reported.input_tokens,
                 input_cache_hit: reported.input_tokens_details.cached_tokens,
+                input_cache_write: None,
+                input_cache_write_1h: None,
                 output: reported.output_tokens,
             },
             Protocol::Messages => Usage {
@@ -78,6 +86,11 @@ impl UsageAccumulator {
                         .checked_add(reported.cache_creation_input_tokens.unwrap_or(0))
                 }),
                 input_cache_hit: reported.cache_read_input_tokens,
+                input_cache_write: reported.cache_creation_input_tokens,
+                input_cache_write_1h: reported
+                    .cache_creation
+                    .as_ref()
+                    .and_then(|details| details.ephemeral_1h_input_tokens),
                 output: reported.output_tokens,
             },
         }
@@ -112,6 +125,7 @@ struct Reported {
     input_tokens_details: InputDetails,
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
+    cache_creation: Option<CacheCreation>,
     output_tokens: Option<u64>,
 }
 
@@ -134,11 +148,23 @@ impl Reported {
         self.cache_read_input_tokens = newer
             .cache_read_input_tokens
             .or(self.cache_read_input_tokens);
+        if newer.cache_creation.is_some()
+            || newer
+                .cache_creation_input_tokens
+                .is_some_and(|total| Some(total) != self.cache_creation_input_tokens)
+        {
+            self.cache_creation = newer.cache_creation;
+        }
         self.cache_creation_input_tokens = newer
             .cache_creation_input_tokens
             .or(self.cache_creation_input_tokens);
         self.output_tokens = newer.output_tokens.or(self.output_tokens);
     }
+}
+
+#[derive(Deserialize)]
+struct CacheCreation {
+    ephemeral_1h_input_tokens: Option<u64>,
 }
 
 #[derive(Default, Deserialize)]
@@ -172,6 +198,7 @@ mod tests {
                 ("output", Some(5))
             ]
         );
+        assert_eq!(usage.usage(Protocol::Messages).input_cache_write, Some(2));
     }
 
     #[test]
@@ -188,6 +215,33 @@ mod tests {
             br#"{"response":{"usage":{"input_tokens_details":{"cached_tokens":0}}}}"#,
         );
         assert_eq!(usage.usage(Protocol::Responses).input_cache_hit, Some(0));
+    }
+
+    #[test]
+    fn messages_keeps_the_hourly_breakdown_until_the_write_count_changes() {
+        let mut usage = UsageAccumulator::default();
+        usage.observe(Protocol::Messages, br#"{"message":{"usage":{"input_tokens":5,"cache_creation_input_tokens":3,"cache_creation":{"ephemeral_5m_input_tokens":2,"ephemeral_1h_input_tokens":1}}}}"#);
+        usage.observe(Protocol::Messages, br#"{"usage":{"output_tokens":4}}"#);
+        assert_eq!(
+            usage.usage(Protocol::Messages).input_cache_write_1h,
+            Some(1)
+        );
+        usage.observe(
+            Protocol::Messages,
+            br#"{"usage":{"cache_creation_input_tokens":3}}"#,
+        );
+        assert_eq!(
+            usage.usage(Protocol::Messages).input_cache_write_1h,
+            Some(1)
+        );
+        usage.observe(
+            Protocol::Messages,
+            br#"{"usage":{"cache_creation_input_tokens":4}}"#,
+        );
+        let usage = usage.usage(Protocol::Messages);
+        assert_eq!(usage.input, Some(9));
+        assert_eq!(usage.input_cache_write, Some(4));
+        assert_eq!(usage.input_cache_write_1h, None);
     }
 
     #[test]

@@ -19,8 +19,8 @@ use axum::{
 use futures_util::{stream, StreamExt};
 use orbigate::{
     routed_app, AccessControl, ArchiveConfig, ClientAccess, ClientLimits, Observer,
-    PersistenceSinks, Protocol, ResiliencePolicy, TrafficRegistry, Upstream, UpstreamInstance,
-    UpstreamPool,
+    PersistenceSinks, Protocol, ResiliencePolicy, TenantRequestLimits, TrafficRegistry, Upstream,
+    UpstreamInstance, UpstreamPool,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -213,10 +213,12 @@ async fn upstream_capacity_shares_protocol_slots_and_skips_busy_instances_before
         .with_model_upstreams([("example".into(), vec!["primary".into()])].into())
         .unwrap();
     let other = ClientAccess::new("other".into(), "other-key", vec!["example".into()]).unwrap();
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
     let gateway = routed_app(
         pool,
         AccessControl::new(vec![limited, other]).unwrap(),
-        Observer::new(None).unwrap(),
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap(),
     );
     let response = send(&gateway, "limited", true).await;
     assert_eq!(response.status(), StatusCode::OK);
@@ -234,10 +236,18 @@ async fn upstream_capacity_shares_protocol_slots_and_skips_busy_instances_before
     assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(blocked.headers()[header::RETRY_AFTER], "1");
     assert_eq!(json_body(blocked).await["error"]["code"], "upstreams_busy");
+    let blocked = records.try_recv().unwrap();
+    let skip = json!([{"upstream":"primary", "reason":"concurrency"}]);
+    assert_eq!(blocked["upstream_skips"], skip);
+    assert_eq!(blocked["upstream_attempts"], json!([]));
     assert_eq!(
         json_body(send(&gateway, "other", false).await).await["backend"],
         "backup"
     );
+    let served = records.try_recv().unwrap();
+    assert_eq!(served["upstream_skips"], skip);
+    assert_eq!(served["upstream_attempts"][0]["upstream"], "backup");
+    assert_eq!(served["outcome"], "success");
     drop(held);
     assert_eq!(
         json_body(send(&gateway, "limited", false).await).await["backend"],
@@ -420,8 +430,212 @@ async fn stream_first_output_limit_expires_on_heartbeats_and_releases_admission(
     assert!(body.ends_with(b"data: [DONE]\n\n"));
     let logged = std::iter::from_fn(|| records.try_recv().ok())
         .filter(|record| record["outcome"] == "stream_first_output_timeout")
+        .inspect(|record| {
+            assert_eq!(record["request_limit"]["metric"], "stream_first_output_ms");
+            assert_eq!(record["request_limit"]["limit"], 1000);
+            assert!(record["request_limit"]["observed"].as_u64().unwrap() >= 1000);
+        })
         .count();
     assert_eq!(logged, 2);
+}
+
+#[tokio::test]
+async fn stream_response_byte_limit_counts_heartbeats_and_preserves_terminal_events() {
+    const DONE: &str = "data: [DONE]\n\n";
+    let cap = (FIRST_EVENT.len() + DONE.len()) as u32;
+    let mock = Router::new().route(
+        CHAT,
+        post(|Json(body): Json<Value>| async move {
+            if body["stream"] != true {
+                return Json(json!({"ok":true})).into_response();
+            }
+            let ending = if body["messages"][0]["content"] == "oversize" {
+                ": heartbeat beyond the byte limit\n\ndata: [DONE]\n\n"
+            } else {
+                "data: [DONE]\n\n: bytes after the terminal event\n\n"
+            };
+            let chunks = stream::iter([FIRST_EVENT, ending]).map(|event| {
+                Ok::<_, std::convert::Infallible>(Bytes::from_static(event.as_bytes()))
+            });
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+                .into_response()
+        }),
+    );
+    let pool = UpstreamPool::new(vec![instance("backend", mock).await])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            consecutive_failures: NonZeroU32::new(1),
+            ..Default::default()
+        });
+    let tenant: TenantRequestLimits = serde_json::from_value(json!({
+        "max_stream_response_bytes": cap + 20,
+        "models": {"example": {"max_stream_response_bytes": cap}},
+    }))
+    .unwrap();
+    let client = ClientAccess::new("limited".into(), "limited-key", vec!["example".into()])
+        .unwrap()
+        .with_limits(ClientLimits {
+            max_concurrent_requests: NonZeroUsize::new(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_stream_response_limits(
+            NonZeroU32::new(cap + 40),
+            [("example".into(), NonZeroU32::new(cap + 10).unwrap())].into(),
+        )
+        .unwrap()
+        .with_tenant_request_limits(&tenant);
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(vec![client]).unwrap(), observer);
+
+    let request = Request::post(CHAT)
+        .header(header::AUTHORIZATION, "Bearer limited-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"example","messages":[{"role":"user","content":"oversize"}],"stream":true}"#))
+        .unwrap();
+    let response = gateway.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut chunks = response.into_body().into_data_stream();
+    let mut received = Vec::new();
+    let error = loop {
+        match chunks
+            .next()
+            .await
+            .expect("SSE byte limit must fail the body")
+        {
+            Ok(bytes) => received.extend_from_slice(&bytes),
+            Err(error) => break error,
+        }
+    };
+    assert!(error.to_string().contains("configured byte limit"));
+    assert_eq!(received.len(), cap as usize);
+    assert!(received.starts_with(FIRST_EVENT.as_bytes()));
+    drop(chunks);
+
+    let log = records.try_recv().unwrap();
+    assert_eq!(log["outcome"], "stream_response_limit_exceeded");
+    assert_eq!(log["request_limit"]["metric"], "stream_response_bytes");
+    assert_eq!(log["request_limit"]["limit"], cap);
+    assert!(log["request_limit"]["observed"].as_u64().unwrap() > u64::from(cap));
+    assert_eq!(log["usage_final"], false);
+
+    let normal = send(&gateway, "limited", true).await;
+    let body = to_bytes(normal.into_body(), 4096).await.unwrap();
+    assert_eq!(body, format!("{FIRST_EVENT}{DONE}"));
+    let json = send(&gateway, "limited", false).await;
+    assert_eq!(json_body(json).await, json!({"ok":true}));
+}
+
+#[tokio::test]
+async fn stream_output_idle_limit_ignores_heartbeats_and_restarts_on_new_output() {
+    let mock = Router::new().route(
+        CHAT,
+        post(|Json(body): Json<Value>| async move {
+            if body["stream"] != true {
+                return Json(json!({"ok":true})).into_response();
+            }
+            let chunks = if body["messages"][0]["content"] == "progress" {
+                stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                    b": start\n\n",
+                ))])
+                .chain(
+                    stream::iter([
+                        (1150, FIRST_EVENT),
+                        (600, FIRST_EVENT),
+                        (600, "data: [DONE]\n\n"),
+                    ])
+                    .then(|(wait, event)| async move {
+                        tokio::time::sleep(Duration::from_millis(wait)).await;
+                        Ok(Bytes::from_static(event.as_bytes()))
+                    }),
+                )
+                .boxed()
+            } else {
+                stream::iter([Ok(Bytes::from_static(FIRST_EVENT.as_bytes()))])
+                    .chain(stream::unfold((), |()| async {
+                        tokio::time::sleep(Duration::from_millis(70)).await;
+                        Some((Ok(Bytes::from_static(b": heartbeat\n\n")), ()))
+                    }))
+                    .boxed()
+            };
+            (
+                [(header::CONTENT_TYPE, "text/event-stream")],
+                Body::from_stream(chunks),
+            )
+                .into_response()
+        }),
+    );
+    let pool = UpstreamPool::new(vec![instance("backend", mock).await])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            consecutive_failures: NonZeroU32::new(1),
+            ..Default::default()
+        });
+    let limits =
+        serde_json::from_value(json!({"models":{"example":{"max_stream_output_idle_secs":1}}}))
+            .unwrap();
+    let client = ClientAccess::new("limited".into(), "limited-key", vec!["example".into()])
+        .unwrap()
+        .with_limits(ClientLimits {
+            max_concurrent_requests: NonZeroUsize::new(1),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_stream_output_idle_limits(NonZeroU32::new(3), Default::default())
+        .unwrap()
+        .with_tenant_request_limits(&limits);
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(vec![client]).unwrap(), observer);
+
+    let response = send(&gateway, "limited", true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut chunks = response.into_body().into_data_stream();
+    assert_eq!(chunks.next().await.unwrap().unwrap(), FIRST_EVENT);
+    assert_eq!(
+        send(&gateway, "limited", false).await.status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let error = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if let Err(error) = chunks
+                .next()
+                .await
+                .expect("output idle timeout must end the body")
+            {
+                break error;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert!(error.to_string().contains("configured output idle timeout"));
+    drop(chunks);
+    assert_eq!(
+        send(&gateway, "limited", false).await.status(),
+        StatusCode::OK
+    );
+    let log = std::iter::from_fn(|| records.try_recv().ok())
+        .find(|log| log["outcome"] == "stream_output_idle_timeout")
+        .unwrap();
+    assert_eq!(log["request_limit"]["metric"], "stream_output_idle_ms");
+    assert_eq!(log["request_limit"]["limit"], 1000);
+    assert!(log["request_limit"]["observed"].as_u64().unwrap() >= 1000);
+
+    let request = Request::post(CHAT).header(header::AUTHORIZATION, "Bearer limited-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"model":"example","messages":[{"role":"user","content":"progress"}],"stream":true}"#)).unwrap();
+    let progressed = gateway.oneshot(request).await.unwrap();
+    let body = to_bytes(progressed.into_body(), 4096).await.unwrap();
+    assert!(body.ends_with(b"data: [DONE]\n\n"));
 }
 
 #[tokio::test]
@@ -525,9 +739,184 @@ async fn stream_duration_limits_bound_active_streams_without_ejecting_the_upstre
         .filter(|record| record["outcome"] == "stream_duration_exceeded")
         .collect();
     assert_eq!(expired.len(), 2);
+    for record in &expired {
+        assert_eq!(record["request_limit"]["metric"], "stream_duration_ms");
+        assert_eq!(record["request_limit"]["limit"], 1000);
+        assert!(record["request_limit"]["observed"].as_u64().unwrap() >= 1000);
+    }
     assert_eq!(expired[0]["status"], 200);
     assert_eq!(expired[0]["usage_final"], false);
     assert_eq!(expired[1]["status"], 504);
+}
+
+#[tokio::test]
+async fn json_response_cap_stops_reads_without_ejecting_or_retaining_concurrency() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move || async move {
+                let call = calls.fetch_add(1, Ordering::Relaxed);
+                if call >= 2 {
+                    return (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        [(header::RETRY_AFTER, "7")],
+                        Json(json!({"error": "upstream limit"})),
+                    )
+                        .into_response();
+                }
+                let tail = if call == 0 {
+                    b":123}".as_slice()
+                } else {
+                    b":1}".as_slice()
+                };
+                let body = Body::from_stream(stream::iter(
+                    [Bytes::from_static(br#"{"ok""#), Bytes::from_static(tail)]
+                        .map(Ok::<_, std::convert::Infallible>),
+                ));
+                ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+            }
+        }),
+    );
+    let mut target = instance("backend", mock).await;
+    target.upstream = target
+        .upstream
+        .with_max_concurrent_requests(NonZeroUsize::MIN);
+    let pool = UpstreamPool::new(vec![target])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            consecutive_failures: Some(NonZeroU32::MIN),
+            ..Default::default()
+        });
+    let client = ClientAccess::new("limited".into(), "limited-key", vec!["example".into()])
+        .unwrap()
+        .with_limits(ClientLimits {
+            max_concurrent_requests: Some(NonZeroUsize::MIN),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_json_response_limits(NonZeroU32::new(8), Default::default())
+        .unwrap();
+    let gateway = routed_app(
+        pool,
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::new(None).unwrap(),
+    );
+
+    let rejected = send(&gateway, "limited", false).await;
+    assert_eq!(rejected.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(
+        json_body(rejected).await["error"]["code"],
+        "json_response_limit_exceeded"
+    );
+
+    let accepted = send(&gateway, "limited", false).await;
+    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_eq!(json_body(accepted).await, json!({"ok": 1}));
+
+    let limited = send(&gateway, "limited", false).await;
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()[header::RETRY_AFTER], "7");
+    assert_eq!(json_body(limited).await, json!({"error": "upstream limit"}));
+    assert_eq!(calls.load(Ordering::Relaxed), 3);
+}
+
+#[tokio::test]
+async fn json_duration_counts_fallback_and_response_reads_without_ejecting_the_backup() {
+    let primary = Router::new().route(
+        CHAT,
+        post(|| async {
+            tokio::time::sleep(Duration::from_millis(600)).await;
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"retry": true})),
+            )
+        }),
+    );
+    let backup = Router::new().route(
+        CHAT,
+        post(|Json(request): Json<Value>| async move {
+            let slow = request["messages"][0]["content"] == "slow body";
+            let chunks = stream::iter([Ok::<_, std::convert::Infallible>(Bytes::from_static(
+                b"{",
+            ))])
+            .chain(stream::once(async move {
+                if slow {
+                    tokio::time::sleep(Duration::from_millis(750)).await;
+                }
+                Ok(Bytes::from_static(br#""backup":true}"#))
+            }));
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(chunks),
+            )
+        }),
+    );
+    let primary = instance("primary", primary).await;
+    let mut backup = instance("backup", backup).await;
+    backup.upstream = backup
+        .upstream
+        .with_priority(10)
+        .with_max_concurrent_requests(NonZeroUsize::MIN);
+    let pool = UpstreamPool::new(vec![primary, backup])
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(2).unwrap(),
+            consecutive_failures: NonZeroU32::new(1),
+            ..Default::default()
+        });
+    let client = ClientAccess::new("limited".into(), "limited-key", vec!["example".into()])
+        .unwrap()
+        .with_limits(ClientLimits {
+            max_concurrent_requests: Some(NonZeroUsize::MIN),
+            ..Default::default()
+        })
+        .unwrap()
+        .with_json_duration_limits(NonZeroU32::new(2), Default::default())
+        .unwrap()
+        .with_tenant_request_limits(
+            &serde_json::from_value(json!({
+                "models": {"example": {"max_json_duration_secs": 1}}
+            }))
+            .unwrap(),
+        );
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(vec![client]).unwrap(), observer);
+    let request = Request::post(CHAT)
+        .header(header::AUTHORIZATION, "Bearer limited-key")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "example", "messages": [{"role": "user", "content": "slow body"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let response = gateway.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(
+        json_body(response).await["error"]["code"],
+        "json_duration_exceeded"
+    );
+    let log = records.try_recv().unwrap();
+    assert_eq!(log["outcome"], "json_duration_exceeded");
+    assert_eq!(log["request_limit"]["metric"], "json_duration_ms");
+    assert_eq!(log["request_limit"]["limit"], 1000);
+    assert!(log["request_limit"]["observed"].as_u64().unwrap() >= 1000);
+    assert_eq!(log["upstream_attempts"][0]["outcome"], "upstream_5xx");
+    assert_eq!(log["upstream_attempts"][1]["status"], 200);
+    assert_eq!(
+        log["upstream_attempts"][1]["outcome"],
+        "json_duration_exceeded"
+    );
+    assert_eq!(
+        json_body(send(&gateway, "limited", false).await).await,
+        json!({"backup": true})
+    );
 }
 
 struct Directory(PathBuf);
@@ -628,6 +1017,74 @@ async fn falls_back_on_service_unavailability_and_archives_both_attempts() {
 }
 
 #[tokio::test]
+async fn scoped_attempt_limits_stop_fallback_without_changing_the_upstream_error() {
+    let mut upstreams = Vec::new();
+    for (priority, name, status) in [
+        (0, "primary", StatusCode::BAD_GATEWAY),
+        (1, "secondary", StatusCode::SERVICE_UNAVAILABLE),
+        (2, "healthy", StatusCode::OK),
+    ] {
+        let mut upstream = instance(
+            name,
+            Router::new().route(
+                CHAT,
+                post(move || async move { (status, Json(json!({"backend":name}))) }),
+            ),
+        )
+        .await;
+        upstream.upstream = upstream.upstream.with_priority(priority);
+        upstreams.push(upstream);
+    }
+    let pool = UpstreamPool::new(upstreams)
+        .unwrap()
+        .with_resilience(ResiliencePolicy {
+            max_attempts: NonZeroUsize::new(3).unwrap(),
+            ..Default::default()
+        });
+    let tenant_limits: TenantRequestLimits = serde_json::from_value(json!({
+        "max_upstream_attempts": 4, "models": {"example": {"max_upstream_attempts": 2}}
+    }))
+    .unwrap();
+    tenant_limits.validate(&pool).unwrap();
+    let client = |name: &str| {
+        ClientAccess::new(name.into(), &format!("{name}-key"), vec!["example".into()]).unwrap()
+    };
+    let members = vec![
+        client("member").with_tenant_request_limits(&tenant_limits),
+        client("single")
+            .with_upstream_attempt_limits(
+                NonZeroUsize::new(3),
+                &[("example".into(), NonZeroUsize::MIN)].into(),
+            )
+            .unwrap()
+            .with_tenant_request_limits(&tenant_limits),
+        client("other"),
+    ];
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = routed_app(pool, AccessControl::new(members).unwrap(), observer);
+    for (name, attempts, status, backend) in [
+        ("single", 1, StatusCode::BAD_GATEWAY, "primary"),
+        ("member", 2, StatusCode::SERVICE_UNAVAILABLE, "secondary"),
+        ("other", 3, StatusCode::OK, "healthy"),
+    ] {
+        let response = send(&gateway, name, false).await;
+        assert_eq!(response.status(), status);
+        assert_eq!(json_body(response).await["backend"], backend);
+        let log = records.try_recv().unwrap();
+        assert_eq!(log["upstream_attempts"].as_array().unwrap().len(), attempts);
+        if status != StatusCode::OK {
+            assert_eq!(
+                log["request_limit"],
+                json!({"metric":"upstream_attempts", "limit":attempts, "observed":attempts})
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn ejects_backend_and_resumes_traffic_after_a_successful_probe() {
     let needs_recovery = Arc::new(AtomicBool::new(true));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -650,6 +1107,8 @@ async fn ejects_backend_and_resumes_traffic_after_a_successful_probe() {
         }),
     );
     let upstream = instance("backend", mock).await;
+    let (logs, mut records) = tokio::sync::mpsc::channel(8);
+    let (exchanges, _archives) = tokio::sync::mpsc::channel(1);
     let gateway = gateway(
         vec![upstream],
         ClientLimits::default(),
@@ -658,14 +1117,22 @@ async fn ejects_backend_and_resumes_traffic_after_a_successful_probe() {
             cooldown: Duration::from_millis(300),
             ..Default::default()
         },
-        Observer::new(None).unwrap(),
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap(),
     );
     let original = send(&gateway, "limited", false).await;
     assert_eq!(original.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(json_body(original).await["backend"], "failing");
+    let _ = records.try_recv().unwrap();
     let ejected = send(&gateway, "limited", false).await;
     assert_eq!(
         json_body(ejected).await["error"]["code"],
         "upstreams_unavailable"
+    );
+    let ejected = records.try_recv().unwrap();
+    assert_eq!(ejected["upstream_attempts"], json!([]));
+    assert_eq!(
+        ejected["upstream_skips"],
+        json!([{"upstream":"backend", "reason":"circuit_unavailable"}])
     );
     assert_eq!(calls.load(Ordering::Relaxed), 1);
     needs_recovery.store(false, Ordering::Relaxed);

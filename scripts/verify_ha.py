@@ -384,6 +384,7 @@ listen = "0.0.0.0:9091"
             stream.finish(True)
             eventually("completed stream log and archive", lambda: self.archive_visible(peer, stream))
         eventually(f"node {node} drained", lambda: self.stats(node)["scur"] == "0")
+        survivor = Stream(self.proxy, "/v1/chat/completions", peer, model)
         self.env[f"ORBIGATE_IMAGE_{node.upper()}"] = image
         stop = Event()
         probes = []
@@ -397,19 +398,24 @@ listen = "0.0.0.0:9091"
                 stop.wait(0.2)
 
         monitor = Thread(target=sample_peer)
-        monitor.start()
         try:
-            # The previous image may not handle SIGTERM when running as PID 1.
-            self.compose("stop", "-t", "2", "gateway-" + node)
-            self.compose("up", "-d", "--no-build", "--no-deps", "--wait", "gateway-" + node)
+            monitor.start()
+            try:
+                # The previous image may not handle SIGTERM when running as PID 1.
+                self.compose("stop", "-t", "2", "gateway-" + node)
+                self.compose("up", "-d", "--no-build", "--no-deps", "--wait", "gateway-" + node)
+            finally:
+                stop.set()
+                monitor.join()
+            survivor.finish(True)
         finally:
-            stop.set()
-            monitor.join()
+            survivor.connection.close()
         assert probes and all(probes), probes
         self.wait_node(node, revision)
+        eventually("serving peer's stream archive visible after replacement", lambda: self.archive_visible(node, survivor))
         self.only(node)
         assert self.probe(node, model)
-        print(f"{node} loaded {image}: 3/3 established SSE completed with archives; "
+        print(f"{node} loaded {image}: 3/3 drained SSE and the serving peer's SSE completed with archives; "
               f"{len(probes)}/{len(probes)} replacement probes succeeded on {peer}", flush=True)
 
     def restore_backup(self, backup):

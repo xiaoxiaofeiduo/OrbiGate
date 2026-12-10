@@ -5,7 +5,7 @@ use tokio::sync::watch;
 
 use crate::store::Store;
 
-const INDEXES: [(&str, &str, &str); 2] = [
+const INDEXES: [(&str, &str, &str); 3] = [
     (
         "orbigate_request_logs_node_time_idx",
         "CREATE INDEX CONCURRENTLY orbigate_request_logs_node_time_idx
@@ -18,6 +18,13 @@ const INDEXES: [(&str, &str, &str); 2] = [
         "CREATE INDEX CONCURRENTLY orbigate_request_logs_upstream_attempts_idx
          ON orbigate_request_logs USING GIN ((record->'upstream_attempts') jsonb_path_ops)",
         "DROP INDEX CONCURRENTLY orbigate_request_logs_upstream_attempts_idx",
+    ),
+    (
+        "orbigate_request_logs_upstream_skips_idx",
+        "CREATE INDEX CONCURRENTLY orbigate_request_logs_upstream_skips_idx
+         ON orbigate_request_logs USING GIN ((record->'upstream_skips') jsonb_path_ops)
+         WHERE record->'upstream_skips' IS NOT NULL",
+        "DROP INDEX CONCURRENTLY orbigate_request_logs_upstream_skips_idx",
     ),
 ];
 

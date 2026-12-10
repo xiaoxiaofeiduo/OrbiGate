@@ -60,6 +60,9 @@ class Fixture(ThreadingHTTPServer):
 
 
 class Upstream(BaseHTTPRequestHandler):
+    def json_reply(self, reply, _request):
+        return reply
+
     def do_POST(self):
         _, reply, first, terminal = CASES[self.path]
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -72,7 +75,7 @@ class Upstream(BaseHTTPRequestHandler):
             sleep(0.015)
             self.wfile.write(terminal)
         else:
-            data = json.dumps(reply).encode()
+            data = json.dumps(self.json_reply(reply, body)).encode()
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()

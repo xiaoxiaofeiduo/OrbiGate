@@ -19,7 +19,7 @@ use crate::{cluster_traffic::ClusterPermit, observe::Observation};
 
 pub(crate) const TRAFFIC_STATE_UNAVAILABLE: &str = "traffic_state_unavailable";
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientLimits {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -63,11 +63,18 @@ struct Counters {
     window: Option<Window>,
     upstream_suspended: bool,
     upstream_retry_at: Option<Instant>,
+    upstream_model_retry_at: BTreeMap<String, Instant>,
 }
 
 struct Window {
     start: Instant,
     used: u64,
+}
+
+#[derive(Serialize)]
+pub(crate) struct TrafficUsage {
+    active_requests: usize,
+    requests_in_window: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,14 +87,44 @@ pub enum TrafficDenied {
     TenantConcurrency,
     TenantModelRate,
     TenantModelConcurrency,
+    GlobalModelRate,
+    GlobalModelConcurrency,
     UpstreamCooldown(u64),
     Unavailable,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct TrafficRejection {
+    pub reason: TrafficDenied,
+    /// The observed count and configured limit from the same admission decision.
+    pub occupancy: Option<(u64, u64)>,
+}
+
+impl TrafficRejection {
+    pub fn at_limit(reason: TrafficDenied, used: u64, limit: u64) -> Self {
+        Self {
+            reason,
+            occupancy: Some((used, limit)),
+        }
+    }
+}
+
+impl From<TrafficDenied> for TrafficRejection {
+    fn from(reason: TrafficDenied) -> Self {
+        Self {
+            reason,
+            occupancy: None,
+        }
+    }
 }
 
 pub(crate) enum UpstreamAdmission {
     Suspended,
     Busy,
-    RateLimited(u64),
+    RateLimited,
+    ModelBusy,
+    ModelRateLimited,
+    Cooldown(u64),
     Unavailable,
 }
 
@@ -148,37 +185,72 @@ impl Traffic {
         self
     }
 
-    pub(crate) fn upstream_available(&self) -> bool {
+    pub(crate) fn upstream_available(&self, cooldown_model: Option<&str>, model: &Self) -> bool {
         let counts = self.counters.lock().unwrap();
+        let per_model = model.counters.lock().unwrap();
+        let now = Instant::now();
         !counts.upstream_suspended
             && !counts.at_concurrency_limit(&self.limits)
-            && !counts.at_rate_limit(&self.limits, Instant::now())
-            && (!self.respect_upstream_retry_after || counts.upstream_retry_after().is_none())
+            && !counts.at_rate_limit(&self.limits, now)
+            && !per_model.at_concurrency_limit(&model.limits)
+            && !per_model.at_rate_limit(&model.limits, now)
+            && (!self.respect_upstream_retry_after
+                || counts.upstream_retry_after(cooldown_model).is_none())
     }
 
     pub(crate) fn requests_in_window(&self) -> u64 {
         self.counters
             .lock()
             .unwrap()
-            .window
-            .as_ref()
-            .filter(|window| window.current(Instant::now()))
-            .map_or(0, |window| window.used)
+            .requests_in_window(Instant::now())
+    }
+
+    pub(crate) fn usage(&self) -> TrafficUsage {
+        self.counters.lock().unwrap().usage(Instant::now())
+    }
+
+    pub(crate) fn client_model_usage(&self, model: &Self) -> (TrafficUsage, TrafficUsage) {
+        // Take both readings under the same locks used for admission.
+        let client = self.counters.lock().unwrap();
+        let model = model.counters.lock().unwrap();
+        let now = Instant::now();
+        (client.usage(now), model.usage(now))
     }
 
     pub(crate) fn upstream_retry_after(&self) -> Option<u64> {
         if self.respect_upstream_retry_after {
-            self.counters.lock().unwrap().upstream_retry_after()
+            self.counters.lock().unwrap().upstream_retry_after(None)
         } else {
             None
         }
     }
 
-    pub(crate) fn extend_upstream_cooldown(&self, delay: Duration) {
+    pub(crate) fn upstream_model_cooldowns(&self) -> BTreeMap<String, u64> {
+        let now = Instant::now();
+        self.counters
+            .lock()
+            .unwrap()
+            .upstream_model_retry_at
+            .iter()
+            .filter_map(|(model, &until)| {
+                retry_seconds(until, now).map(|seconds| (model.clone(), seconds))
+            })
+            .collect()
+    }
+
+    pub(crate) fn extend_upstream_cooldown(&self, provider_model: Option<&str>, delay: Duration) {
         if !delay.is_zero() {
-            let until = Instant::now() + delay;
+            let now = Instant::now();
+            let until = now + delay;
             let mut counts = self.counters.lock().unwrap();
-            counts.upstream_retry_at = counts.upstream_retry_at.max(Some(until));
+            if let Some(model) = provider_model {
+                let cooldowns = &mut counts.upstream_model_retry_at;
+                cooldowns.retain(|_, time| *time > now);
+                let retry_at = cooldowns.entry(model.into()).or_insert(until);
+                *retry_at = (*retry_at).max(until);
+            } else {
+                counts.upstream_retry_at = counts.upstream_retry_at.max(Some(until));
+            }
         }
     }
 
@@ -189,53 +261,68 @@ impl Traffic {
     pub(crate) fn enter_upstream(
         &self,
         count_locally: bool,
+        cooldown_model: Option<&str>,
+        model: &Self,
     ) -> Result<LocalPermits, UpstreamAdmission> {
         let mut counts = self.counters.lock().unwrap();
         if counts.upstream_suspended {
             return Err(UpstreamAdmission::Suspended);
         }
         if self.respect_upstream_retry_after {
-            if let Some(seconds) = counts.upstream_retry_after() {
-                return Err(UpstreamAdmission::RateLimited(seconds));
+            if let Some(seconds) = counts.upstream_retry_after(cooldown_model) {
+                return Err(UpstreamAdmission::Cooldown(seconds));
             }
         }
         if counts.at_concurrency_limit(&self.limits) {
             return Err(UpstreamAdmission::Busy);
         }
+        let mut per_model = model.counters.lock().unwrap();
+        if per_model.at_concurrency_limit(&model.limits) {
+            return Err(UpstreamAdmission::ModelBusy);
+        }
         if count_locally {
             let now = Instant::now();
             if counts.at_rate_limit(&self.limits, now) {
-                return Err(UpstreamAdmission::RateLimited(1));
+                return Err(UpstreamAdmission::RateLimited);
+            }
+            if per_model.at_rate_limit(&model.limits, now) {
+                return Err(UpstreamAdmission::ModelRateLimited);
             }
             counts.record_admission(now);
+            per_model.record_admission(now);
         } else {
             counts.active += 1;
+            per_model.active += 1;
         }
         Ok(LocalPermits {
             client: self.counters.clone(),
-            model: None,
+            model: Some(model.counters.clone()),
         })
     }
 
-    pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, TrafficDenied> {
+    pub(crate) fn enter(&self, model: Option<&Self>) -> Result<LocalPermits, TrafficRejection> {
         // Keep the lock order client then model. Charge both scopes only after both pass.
         let mut client_counts = self.counters.lock().unwrap();
         let mut model_counts = model.map(|traffic| traffic.counters.lock().unwrap());
         let now = Instant::now();
-        if client_counts.at_concurrency_limit(&self.limits) {
-            return Err(TrafficDenied::Concurrency);
+        if let Some(error) =
+            client_counts.concurrency_denial(&self.limits, TrafficDenied::Concurrency)
+        {
+            return Err(error);
         }
         if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
-            if counts.at_concurrency_limit(&model.limits) {
-                return Err(TrafficDenied::ModelConcurrency);
+            if let Some(error) =
+                counts.concurrency_denial(&model.limits, TrafficDenied::ModelConcurrency)
+            {
+                return Err(error);
             }
         }
-        if client_counts.at_rate_limit(&self.limits, now) {
-            return Err(TrafficDenied::Rate);
+        if let Some(error) = client_counts.rate_denial(&self.limits, now, TrafficDenied::Rate) {
+            return Err(error);
         }
         if let Some((model, counts)) = model.zip(model_counts.as_deref()) {
-            if counts.at_rate_limit(&model.limits, now) {
-                return Err(TrafficDenied::ModelRate);
+            if let Some(error) = counts.rate_denial(&model.limits, now, TrafficDenied::ModelRate) {
+                return Err(error);
             }
         }
         client_counts.record_admission(now);
@@ -250,27 +337,55 @@ impl Traffic {
 }
 
 impl Counters {
-    fn upstream_retry_after(&self) -> Option<u64> {
-        let remaining = self
-            .upstream_retry_at?
-            .checked_duration_since(Instant::now())?;
-        (!remaining.is_zero())
-            .then(|| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
+    fn requests_in_window(&self, now: Instant) -> u64 {
+        self.window
+            .as_ref()
+            .filter(|window| window.current(now))
+            .map_or(0, |window| window.used)
+    }
+
+    fn usage(&self, now: Instant) -> TrafficUsage {
+        TrafficUsage {
+            active_requests: self.active,
+            requests_in_window: self.requests_in_window(now),
+        }
+    }
+
+    fn upstream_retry_after(&self, provider_model: Option<&str>) -> Option<u64> {
+        let model_retry_at = provider_model
+            .and_then(|model| self.upstream_model_retry_at.get(model))
+            .copied();
+        retry_seconds(self.upstream_retry_at.max(model_retry_at)?, Instant::now())
     }
 
     fn at_concurrency_limit(&self, limits: &ClientLimits) -> bool {
-        limits
-            .max_concurrent_requests
-            .is_some_and(|limit| self.active >= limit.get())
+        self.concurrency_denial(limits, TrafficDenied::Concurrency)
+            .is_some()
+    }
+
+    fn concurrency_denial(
+        &self,
+        limits: &ClientLimits,
+        reason: TrafficDenied,
+    ) -> Option<TrafficRejection> {
+        let limit = limits.max_concurrent_requests?.get();
+        (self.active >= limit)
+            .then(|| TrafficRejection::at_limit(reason, self.active as u64, limit as u64))
     }
 
     fn at_rate_limit(&self, limits: &ClientLimits, now: Instant) -> bool {
-        limits
-            .requests_per_second
-            .zip(self.window.as_ref())
-            .is_some_and(|(limit, window)| {
-                window.current(now) && window.used >= u64::from(limit.get())
-            })
+        self.rate_denial(limits, now, TrafficDenied::Rate).is_some()
+    }
+
+    fn rate_denial(
+        &self,
+        limits: &ClientLimits,
+        now: Instant,
+        reason: TrafficDenied,
+    ) -> Option<TrafficRejection> {
+        let limit = u64::from(limits.requests_per_second?.get());
+        let used = self.requests_in_window(now);
+        (used >= limit).then(|| TrafficRejection::at_limit(reason, used, limit))
     }
 
     fn record_admission(&mut self, now: Instant) {
@@ -285,6 +400,11 @@ impl Counters {
             }
         }
     }
+}
+
+fn retry_seconds(until: Instant, now: Instant) -> Option<u64> {
+    let remaining = until.checked_duration_since(now)?;
+    (!remaining.is_zero()).then(|| remaining.as_secs() + u64::from(remaining.subsec_nanos() > 0))
 }
 
 impl Window {
@@ -416,12 +536,18 @@ mod tests {
         registry.attach("app", Some("chat"), &mut model);
         assert!(matches!(
             client.enter(Some(&model)),
-            Err(TrafficDenied::Concurrency)
+            Err(TrafficRejection {
+                reason: TrafficDenied::Concurrency,
+                occupancy: Some((2, 2))
+            })
         ));
         drop(first);
         assert!(matches!(
             client.enter(Some(&model)),
-            Err(TrafficDenied::ModelConcurrency)
+            Err(TrafficRejection {
+                reason: TrafficDenied::ModelConcurrency,
+                occupancy: Some((1, 1))
+            })
         ));
         drop(second);
         assert!(client.enter(Some(&model)).is_ok());
@@ -450,9 +576,18 @@ mod tests {
         registry.attach("app", Some("chat"), &mut new_model);
         assert!(matches!(
             new_client.enter(Some(&new_model)),
-            Err(TrafficDenied::ModelRate)
+            Err(TrafficRejection {
+                reason: TrafficDenied::ModelRate,
+                occupancy: Some((1, 1))
+            })
         ));
         assert!(new_client.enter(None).is_ok());
-        assert!(matches!(new_client.enter(None), Err(TrafficDenied::Rate)));
+        assert!(matches!(
+            new_client.enter(None),
+            Err(TrafficRejection {
+                reason: TrafficDenied::Rate,
+                occupancy: Some((2, 2))
+            })
+        ));
     }
 }

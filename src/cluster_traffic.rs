@@ -14,7 +14,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-use crate::{ClientLimits, TrafficDenied};
+use crate::{ClientLimits, TrafficDenied, TrafficRejection};
 
 pub const CLUSTER_LEASE_SECONDS: i32 = 30;
 const LEASE_DURATION: Duration = Duration::from_secs(CLUSTER_LEASE_SECONDS as u64);
@@ -33,11 +33,36 @@ pub struct ClusterAdmission<'a> {
     pub tenant: Option<(&'a str, &'a ClientLimits)>,
 }
 
+pub struct UpstreamClusterAdmission<'a> {
+    pub id: Uuid,
+    pub upstream: &'a str,
+    pub provider_model: &'a str,
+    pub revision: i64,
+    pub instance_limits: ClientLimits,
+    pub model_limits: &'a ClientLimits,
+    pub retry_after: bool,
+    pub retry_after_by_model: bool,
+}
+
 pub trait ClusterTrafficStore: Send + Sync {
+    /// Read the published routing revision for a node that requires current policies.
+    fn published_config_revision(&self) -> BoxFuture<'_, Result<i64, TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
     fn admit<'a>(
         &'a self,
         request: ClusterAdmission<'a>,
     ) -> BoxFuture<'a, Result<(), TrafficDenied>>;
+
+    /// Report limit occupancy when the store can return it from the admission decision.
+    fn admit_with_details<'a>(
+        &'a self,
+        request: ClusterAdmission<'a>,
+    ) -> BoxFuture<'a, Result<(), TrafficRejection>> {
+        Box::pin(async move { self.admit(request).await.map_err(TrafficRejection::from) })
+    }
+
     fn renew<'a>(&'a self, id: Uuid, client: &'a str)
         -> BoxFuture<'a, Result<bool, TrafficDenied>>;
     fn release(&self, id: Uuid) -> BoxFuture<'_, ()>;
@@ -97,6 +122,75 @@ pub trait ClusterTrafficStore: Send + Sync {
     ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
         Box::pin(async { Err(TrafficDenied::Unavailable) })
     }
+
+    fn admit_upstream_with_model_cooldown<'a>(
+        &'a self,
+        _id: Uuid,
+        _upstream: &'a str,
+        _provider_model: &'a str,
+        _revision: i64,
+        _max_concurrent: Option<NonZeroUsize>,
+        _requests_per_second: Option<NonZeroU32>,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
+    fn defer_upstream_model<'a>(
+        &'a self,
+        _upstream: &'a str,
+        _provider_model: &'a str,
+        _delay: Duration,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        Box::pin(async { Err(TrafficDenied::Unavailable) })
+    }
+
+    /// Admits one attempt under the instance and provider-model limits together.
+    fn admit_upstream_scoped<'a>(
+        &'a self,
+        request: UpstreamClusterAdmission<'a>,
+    ) -> BoxFuture<'a, Result<(), TrafficDenied>> {
+        if !request.model_limits.is_empty() {
+            return Box::pin(async { Err(TrafficDenied::Unavailable) });
+        }
+        let UpstreamClusterAdmission {
+            id,
+            upstream,
+            provider_model,
+            revision,
+            instance_limits,
+            retry_after,
+            retry_after_by_model,
+            ..
+        } = request;
+        let ClientLimits {
+            max_concurrent_requests,
+            requests_per_second,
+        } = instance_limits;
+        match (retry_after, retry_after_by_model) {
+            (true, true) => self.admit_upstream_with_model_cooldown(
+                id,
+                upstream,
+                provider_model,
+                revision,
+                max_concurrent_requests,
+                requests_per_second,
+            ),
+            (true, false) => self.admit_upstream_with_cooldown(
+                id,
+                upstream,
+                revision,
+                max_concurrent_requests,
+                requests_per_second,
+            ),
+            (false, _) => self.admit_upstream_with_rate(
+                id,
+                upstream,
+                revision,
+                max_concurrent_requests,
+                requests_per_second,
+            ),
+        }
+    }
 }
 
 enum LeaseScope {
@@ -114,11 +208,11 @@ impl ClusterPermit {
     pub(crate) async fn acquire(
         store: &Arc<dyn ClusterTrafficStore>,
         request: ClusterAdmission<'_>,
-    ) -> Result<Self, TrafficDenied> {
+    ) -> Result<Self, TrafficRejection> {
         let id = request.id;
         let scope = LeaseScope::Client(request.client.to_owned());
         let started = Instant::now();
-        timeout(ADMISSION_TIMEOUT, store.admit(request))
+        timeout(ADMISSION_TIMEOUT, store.admit_with_details(request))
             .await
             .map_err(|_| TrafficDenied::Unavailable)??;
         Ok(Self::start(store, id, scope, started))
@@ -126,40 +220,15 @@ impl ClusterPermit {
 
     pub(crate) async fn acquire_upstream(
         store: &Arc<dyn ClusterTrafficStore>,
-        upstream: &str,
-        revision: i64,
-        max_concurrent: Option<NonZeroUsize>,
-        requests_per_second: Option<NonZeroU32>,
-        respect_retry_after: bool,
+        request: UpstreamClusterAdmission<'_>,
     ) -> Result<Self, TrafficDenied> {
-        let id = Uuid::new_v4();
+        let id = request.id;
+        let scope = LeaseScope::Upstream(request.upstream.to_owned());
         let started = Instant::now();
-        let admission = if respect_retry_after {
-            store.admit_upstream_with_cooldown(
-                id,
-                upstream,
-                revision,
-                max_concurrent,
-                requests_per_second,
-            )
-        } else {
-            store.admit_upstream_with_rate(
-                id,
-                upstream,
-                revision,
-                max_concurrent,
-                requests_per_second,
-            )
-        };
-        timeout(ADMISSION_TIMEOUT, admission)
+        timeout(ADMISSION_TIMEOUT, store.admit_upstream_scoped(request))
             .await
             .map_err(|_| TrafficDenied::Unavailable)??;
-        Ok(Self::start(
-            store,
-            id,
-            LeaseScope::Upstream(upstream.to_owned()),
-            started,
-        ))
+        Ok(Self::start(store, id, scope, started))
     }
 
     fn start(

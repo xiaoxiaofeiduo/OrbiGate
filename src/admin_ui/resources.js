@@ -1,8 +1,9 @@
 import {
-  el, box, button, tag, card, cardHead, grid, field, choices, read, integer, micros, amount, duration, metrics, time, utcDateTime,
+  el, box, button, tag, card, cardHead, grid, field, choices, read, integer, micros, amount, duration, metrics, time, utcDateTime, encode,
 } from "/admin/components.js";
 
-import {t, calendarPeriods, endpointName, formatNumber, formatList, tokenCategories, tokenCategoryName, translatedOptions} from "/admin/i18n.js";
+import {t, calendarPeriods, endpointName, formatNumber, formatList, tokenCategories, tokenCategoryName, translatedOptions,
+  generationModes, generationModeName} from "/admin/i18n.js";
 
 const protocols = [["chat_completions", "Chat Completions"], ["responses", "Responses"], ["messages", "Messages"]];
 const periods = calendarPeriods.map((period) => [period, period]);
@@ -24,10 +25,31 @@ const modelPriority = (source, model) => Object.hasOwn(source.model_priorities |
 const modelWeight = (source, model) => Object.hasOwn(source.model_weights || {}, model) ? source.model_weights[model] : source.weight ?? 1;
 const modelNames = (value) => value.split(/[,，\n]/).map((name) => name.trim()).filter(Boolean);
 const models = (config) => [...new Set(sources(config).flatMap(sourceModels))].sort();
+const globallyPaused = (config, model) => config.suspended_models?.includes(model);
+const affinityEnabled = (config, model) => config.session_affinity_models?.includes(model);
+function policyEntries(...configs) {
+  const grants = new Map();
+  for (const config of configs) {
+    const configured = new Set(models(config));
+    for (const client of config.access?.clients || []) {
+      const visible = client.models.filter((model) => configured.has(model));
+      if (visible.length) grants.set(client.name, [...new Set([...(grants.get(client.name) || []), ...visible])]);
+    }
+  }
+  return [...grants];
+}
 const upstreamChoices = (config, model, current = []) => {
   const names = sources(config).filter((source) => sourceModels(source).includes(model)).map((source) => source.name || "default");
   return [...new Set([...names, ...current])].map((name) => [name, name === "default" ? t("defaultInstance") : name]);
 };
+const priorityFields = (config, model, options, overrides, prefix) => options.map(([name, label], index) => {
+  const id = `${prefix}_${index}`;
+  const source = sources(config).find((source) => (source.name || "default") === name);
+  const inherited = source ? String(modelPriority(source, model)) : "";
+  const wrapper = field(id, label, {pattern: "[0-9]+", placeholder: inherited,
+    value: Object.hasOwn(overrides, name) ? overrides[name] : undefined});
+  return {name, id, wrapper, inherited, input: wrapper.querySelector("input")};
+});
 const list = (items) => items?.length ? formatList(items) : t("all");
 const tenantPaused = (config, name) => {
   const tenants = config.access?.tenants || {};
@@ -38,17 +60,57 @@ const clientTrafficStatus = (config, client) => !client ? "trafficUnpublished"
   : client.suspended ? "trafficPaused" : "trafficEnabled";
 const digits = (name, label, value, required = false, help) =>
   field(name, label, {value, pattern: "[0-9]+", required, help});
-const modelRequestFields = [
+const sourceNetworksLabel = (networks) => networks?.length ? formatList(networks) : t("anySourceNetwork");
+const readSourceNetworks = (values) => values.get("allowed_source_cidrs").split(/[,，]/).map((cidr) => cidr.trim()).filter(Boolean);
+const maxJsonResponseBytes = 16 * 1024 * 1024;
+const requestLimitFields = [
+  ["max_request_body_bytes", "requestBodyBytesLimit"],
+  ["max_request_upload_secs", "requestUploadLimit"],
   ["max_output_tokens", "requestOutputTokenLimit"],
+  ["max_json_duration_secs", "jsonDurationLimit"],
+  ["max_json_response_bytes", "jsonResponseBytesLimit"],
   ["max_stream_duration_secs", "streamDurationLimit"],
   ["max_stream_first_output_secs", "streamFirstOutputLimit"],
+  ["max_stream_output_idle_secs", "streamOutputIdleLimit"],
+  ["max_stream_response_bytes", "streamResponseBytesLimit"],
 ];
-const tenantRequestFields = [["max_request_body_bytes", "requestBodyBytesLimit"], ...modelRequestFields];
+const tenantRequestLimitFields = [...requestLimitFields, ["max_upstream_attempts", "upstreamAttemptLimit"]];
+const modelRequestLimitFields = tenantRequestLimitFields.filter(([key]) => key !== "max_request_upload_secs");
 
 function problem(message, field) {
   const error = new Error(message);
   error.field = field;
   throw error;
+}
+
+function readPriorities(values, fields, section) {
+  return fields.flatMap(({name, id}) => {
+    const priority = integer(values.get(id));
+    if (priority == null) return [];
+    if (priority > 65535) {
+      if (section) section.open = true;
+      problem(t("priorityOutOfRange"), id);
+    }
+    return [[name, priority]];
+  });
+}
+
+function readRequestLimits(values, fields, suffix = "", panel) {
+  return Object.fromEntries(fields.flatMap(([key]) => {
+    const name = key + suffix;
+    const value = integer(values.get(name));
+    let error;
+    if (key === "max_request_body_bytes" && (value === 0 || value > 2097152)) error = "requestBodyLimitOutOfRange";
+    else if (key === "max_json_response_bytes" && (value === 0 || value > maxJsonResponseBytes)) error = "jsonResponseBytesOutOfRange";
+    else if (key === "max_stream_response_bytes" && (value === 0 || value > 4294967295)) error = "streamResponseBytesOutOfRange";
+    else if (value === 0) error = "positiveValueOrBlank";
+    else if (key.endsWith("_secs") && value > 4294967295) error = "tenantRequestSecondsOutOfRange";
+    if (error) {
+      if (panel) panel.open = true;
+      problem(t(error), name);
+    }
+    return value == null ? [] : [[key, value]];
+  }));
 }
 
 function validName(value, label) {
@@ -94,16 +156,107 @@ export function resourcePages(ctx) {
       published === draft ? null : el("small", t("trafficDraftStatus", {status: t(draft)})));
   }
 
-  function toggleTraffic(paused, settings) {
-    return button(t(paused ? "resumeTraffic" : "pauseTraffic"), async () => {
+  function toggleTraffic(paused, settings, model) {
+    const label = model == null ? (paused ? "resumeTraffic" : "pauseTraffic")
+      : (paused ? "resumeModelTraffic" : "pauseModelTraffic");
+    return button(t(label), async () => {
       try {
         const next = clone();
         const target = settings(next);
-        if (paused) delete target.suspended;
-        else target.suspended = true;
+        if (model == null) {
+          if (paused) delete target.suspended;
+          else target.suspended = true;
+        } else {
+          const models = new Set(target.suspended_models || []);
+          if (paused) models.delete(model);
+          else models.add(model);
+          if (models.size) target.suspended_models = [...models].sort();
+          else delete target.suspended_models;
+        }
         await ctx.commitDraft(next);
       } catch (error) { ctx.notify(error.message, true); }
     }, "text-button");
+  }
+
+  function editModelTrafficLimits(model) {
+    const limits = Object.hasOwn(ctx.draft.model_traffic_limits || {}, model) ? ctx.draft.model_traffic_limits[model] : {};
+    const localClients = (ctx.draft.access?.clients || []).filter((client) =>
+      client.models.includes(model) && client.traffic_scope !== "cluster");
+    ctx.drawer(t("editGlobalModelLimits", {model}), [
+      digits("rate", t("requestsPerSecond"), limits.requests_per_second, false, t("blankUnlimited")),
+      digits("concurrency", t("concurrencyLimit"), limits.max_concurrent_requests, false, t("blankUnlimited")),
+      localClients.length ? choices("move_clients", t("trafficLimitScope"), [
+        ["cluster", t("moveModelClientsToCluster", {clients: formatList(localClients.map((client) => client.name))})],
+      ], []) : null,
+    ], async (form) => {
+      const input = read(form);
+      const rate = integer(input.get("rate"));
+      const concurrent = integer(input.get("concurrency"));
+      if (rate === 0) problem(t("positiveRequestRate"), "rate");
+      if (concurrent === 0) problem(t("positiveConcurrency"), "concurrency");
+      const next = clone();
+      const all = new Map(Object.entries(next.model_traffic_limits || {}));
+      if (rate == null && concurrent == null) all.delete(model);
+      else {
+        if (localClients.length && input.get("move_clients") !== "cluster") problem(t("modelClientsRequireCluster"), "move_clients");
+        for (const client of next.access?.clients || []) {
+          if (client.models.includes(model)) client.traffic_scope = "cluster";
+        }
+        all.set(model, {requests_per_second: rate ?? undefined, max_concurrent_requests: concurrent ?? undefined});
+      }
+      if (all.size) next.model_traffic_limits = Object.fromEntries(all);
+      else delete next.model_traffic_limits;
+      await ctx.commitDraft(next);
+    });
+  }
+
+  function editSessionAffinity(model) {
+    ctx.drawer(t("editSessionAffinityFor", {model}), [field("session_affinity", t("sessionAffinity"), {
+      choices: [["off", t("disabled")], ["on", t("enabled")]],
+      value: affinityEnabled(ctx.draft, model) ? "on" : "off", help: t("sessionAffinityHelp"),
+    })], async (form) => {
+      const next = clone();
+      const selected = new Set(next.session_affinity_models || []);
+      if (read(form).get("session_affinity") === "on") selected.add(model);
+      else selected.delete(model);
+      if (selected.size) next.session_affinity_models = [...selected].sort();
+      else delete next.session_affinity_models;
+      await ctx.commitDraft(next);
+    });
+  }
+
+  function editModelRequestLimits(model) {
+    const current = ctx.draft.model_request_limits || {};
+    const limits = Object.hasOwn(current, model) ? current[model] : {};
+    ctx.drawer(t("editPublicModelRequestLimits", {model}), [
+      el("p", t("publicModelRequestLimitsHelp"), "muted"),
+      box("field-row", ...modelRequestLimitFields.map(([key, label]) => digits(key, t(label), limits[key]))),
+    ], async (form) => {
+      const next = clone();
+      const updated = readRequestLimits(read(form), modelRequestLimitFields);
+      const models = new Map(Object.entries(next.model_request_limits || {}));
+      if (Object.keys(updated).length) models.set(model, updated);
+      else models.delete(model);
+      if (models.size) next.model_request_limits = Object.fromEntries(models);
+      else delete next.model_request_limits;
+      await ctx.commitDraft(next);
+    });
+  }
+
+  function viewModelTraffic(model) {
+    const result = box("stack");
+    const query = new URLSearchParams({model});
+    const count = (used, limit) => `${formatNumber(used)} / ${limit == null ? t("unlimited") : formatNumber(limit)}`;
+    ctx.drawer(t("globalModelTrafficFor", {model}), [result], async (form) => {
+      const {revision, sampled_at_ms, requests_in_window, active_requests, limits} = await ctx.api("/model-traffic?" + query);
+      if (!form.isConnected) return;
+      result.replaceChildren(box("actions", tag(t("activeRevisionNumber", {revision})),
+        el("span", t("tenantTrafficSampledAt", {time: time(sampled_at_ms)}), "muted")),
+      metrics([
+        [t("tenantWindowRequests"), count(requests_in_window, limits.requests_per_second)],
+        [t("tenantActiveRequests"), count(active_requests, limits.max_concurrent_requests)],
+      ]));
+    }, {label: t("refresh"), onRender(form) { form.requestSubmit(); }});
   }
 
   function credentialOptions(inventory, kind, allowNone = false) {
@@ -157,6 +310,9 @@ export function resourcePages(ctx) {
     const chatUsage = choices("chat_stream_usage", t("streamUsage"), [["enabled", t("requestChatStreamUsage")]],
       item.request_chat_stream_usage ? ["enabled"] : []);
     chatUsage.append(el("small", t("requestChatStreamUsageHelp")));
+    const cacheWarmup = choices("messages_cache_warmup", t("messagesCacheWarmup"), [["enabled", t("enableMessagesCacheWarmup")]],
+      item.messages_cache_warmup ? ["enabled"] : []);
+    cacheWarmup.append(el("small", t("messagesCacheWarmupHelp")));
     const msgs = field("anthropic", t("messagesUrl"), {
       value: item.anthropic_base_url, type: "url", placeholder: t("defaultMessagesUrlHelp"), pattern: "https?://.+",
     });
@@ -169,6 +325,33 @@ export function resourcePages(ctx) {
       provider_model: new Map(Object.entries(item.model_aliases || {})),
       model_priority: new Map(Object.entries(item.model_priorities || {})),
       model_weight: new Map(Object.entries(item.model_weights || {})),
+    };
+    const providerLimits = el("details");
+    providerLimits.open = Boolean(Object.keys(item.provider_model_traffic_limits || {}).length);
+    const providerLimitFields = box("stack");
+    providerLimits.append(el("summary", t("providerModelTrafficLimits")), box("stack",
+      el("small", t("providerModelTrafficLimitsHelp"), "muted"), providerLimitFields));
+    providerLimits.addEventListener("invalid", () => { providerLimits.open = true; }, true);
+    const limitValues = new Map(Object.entries(item.provider_model_traffic_limits || {}).map(([model, limits]) =>
+      [model, {...limits}]));
+    const providerModels = () => [...new Set(Array.from(mappings.querySelectorAll('input[name="provider_model"]'),
+      (input) => input.value.trim() || input.dataset.model))];
+    const syncProviderLimits = () => {
+      for (const control of providerLimitFields.querySelectorAll("input")) {
+        const {model, limit} = control.dataset;
+        if (!limitValues.has(model)) limitValues.set(model, {});
+        limitValues.get(model)[limit] = control.value;
+      }
+      const providers = providerModels();
+      providerLimits.hidden = !providers.length;
+      providerLimitFields.replaceChildren(...providers.map((model, index) => {
+        const limits = limitValues.get(model) || {};
+        const rate = digits(`provider_rate_${index}`, t("requestsPerSecond"), limits.requests_per_second);
+        const cap = digits(`provider_cap_${index}`, t("upstreamConcurrencyLimit"), limits.max_concurrent_requests);
+        Object.assign(rate.querySelector("input").dataset, {model, limit: "requests_per_second"});
+        Object.assign(cap.querySelector("input").dataset, {model, limit: "max_concurrent_requests"});
+        return box("stack", el("strong", model), box("field-row", rate, cap));
+      }));
     };
     const syncMappings = () => {
       for (const control of mappings.querySelectorAll("input")) {
@@ -186,6 +369,7 @@ export function resourcePages(ctx) {
         weight.querySelector("input").dataset.model = model;
         return box("stack", mapping, box("field-row", priority, weight));
       }));
+      syncProviderLimits();
     };
     function collect(form) {
       const input = read(form);
@@ -209,8 +393,10 @@ export function resourcePages(ctx) {
       if (rate === 0) problem(t("positiveRequestRate"), "upstream_request_rate");
       if (rate > 4294967295) problem(t("numberOutOfRange"), "upstream_request_rate");
       const retryAfter = integer(input.get("retry_after_max_secs"));
+      const retryAfterByModel = input.get("retry_after_scope") === "model";
       if (retryAfter === 0) problem(t("positiveValueOrBlank"), "retry_after_max_secs");
       if (retryAfter > 4294967295) problem(t("numberOutOfRange"), "retry_after_max_secs");
+      if (retryAfterByModel && retryAfter == null) problem(t("modelRetryAfterRequiresLimit"), "retry_after_max_secs");
       const legacy = position === 0 && ctx.draft.upstream;
       const singleModel = item.model === list[0] && list.length === 1;
       const targets = input.all("provider_model").map((value) => value.trim());
@@ -224,6 +410,18 @@ export function resourcePages(ctx) {
       if (overrides.some((value) => value === 0 || value > 65535)) problem(t("weightOutOfRange"), "model_weight");
       const weights = Object.fromEntries(list.map((model, index) => [model, overrides[index]])
         .filter(([, value]) => value != null));
+      const providerTraffic = Object.fromEntries(providerModels().flatMap((model, index) => {
+        const rateField = `provider_rate_${index}`;
+        const capField = `provider_cap_${index}`;
+        const rate = integer(input.get(rateField));
+        const cap = integer(input.get(capField));
+        if (rate === 0) problem(t("positiveRequestRate"), rateField);
+        if (rate > 4294967295) problem(t("numberOutOfRange"), rateField);
+        if (cap === 0) problem(t("positiveConcurrency"), capField);
+        return rate == null && cap == null ? [] : [[model, {
+          requests_per_second: rate ?? undefined, max_concurrent_requests: cap ?? undefined,
+        }]];
+      }));
       return {
         name: legacy && item.name == null && name === "default" ? null : name,
         base_url: input.get("base_url").trim(),
@@ -234,6 +432,7 @@ export function resourcePages(ctx) {
         model_priorities: Object.keys(priorities).length ? priorities : undefined,
         max_concurrent_requests: concurrency ?? undefined,
         requests_per_second: rate ?? undefined,
+        provider_model_traffic_limits: Object.keys(providerTraffic).length ? providerTraffic : undefined,
         traffic_scope: input.get("upstream_traffic_scope") === "cluster" ? "cluster" : undefined,
         suspended: item.suspended || undefined,
         weight: weight ?? undefined,
@@ -241,10 +440,12 @@ export function resourcePages(ctx) {
         protocols: item.protocols == null && supported.length === protocols.length ? null : supported,
         token_count_protocols: countProtocols.length ? countProtocols : undefined,
         request_chat_stream_usage: input.get("chat_stream_usage") === "enabled" ? true : undefined,
+        messages_cache_warmup: input.get("messages_cache_warmup") === "enabled" || undefined,
         recovery_probe_model: recoveryModel || undefined,
         isolate_model_failures: input.get("model_failure_isolation") === "enabled" || undefined,
         fallback_on_rate_limit: input.get("rate_limit_fallback") === "enabled" || undefined,
         retry_after_max_secs: retryAfter ?? undefined,
+        retry_after_by_model: retryAfterByModel || undefined,
         forward_rate_limit_headers: input.get("rate_limit_headers") === "enabled" || undefined,
         timeout_secs: integer(input.get("timeout")),
         ...reference(credential),
@@ -254,7 +455,7 @@ export function resourcePages(ctx) {
     ctx.drawer(position == null ? t("addUpstream") : t("editUpstream"), [
       field("name", t("instanceName"), {value: item.name || (position == null ? "" : "default"), required: true}),
       field("base_url", t("baseUrl"), {type: "url", value: item.base_url, required: true, pattern: "https?://.+"}),
-      protocolChoices, msgs, countChoices, chatUsage,
+      protocolChoices, msgs, countChoices, chatUsage, cacheWarmup,
       field("credential", t("credential"), {value: ref(item) || implicit, choices: options, help: t("credentialManagementHelp")}),
       digits("timeout", t("requestTimeoutSeconds"), item.timeout_secs || 30, true),
       box("field-row", digits("upstream_request_rate", t("requestsPerSecond"), item.requests_per_second, false, t("blankUnlimited")),
@@ -265,13 +466,18 @@ export function resourcePages(ctx) {
       }),
       box("field-row", digits("priority", t("upstreamPriority"), item.priority, false, t("upstreamPriorityHelp")),
         digits("weight", t("upstreamWeight"), item.weight, false, t("upstreamWeightHelp"))),
-      modelField, mappings,
+      modelField, mappings, providerLimits,
       choices("model_failure_isolation", t("failureIsolation"), [["enabled", t("isolateModelFailures")]],
         item.isolate_model_failures ? ["enabled"] : []),
       choices("rate_limit_fallback", t("upstreamRateLimit"), [["enabled", t("fallbackOnRateLimit")]],
         item.fallback_on_rate_limit ? ["enabled"] : []),
       el("small", t("fallbackOnRateLimitHelp")),
-      digits("retry_after_max_secs", t("retryAfterLimit"), item.retry_after_max_secs, false, t("retryAfterLimitHelp")),
+      box("field-row",
+        digits("retry_after_max_secs", t("retryAfterLimit"), item.retry_after_max_secs, false, t("retryAfterLimitHelp")),
+        field("retry_after_scope", t("retryAfterScope"), {
+          choices: [["instance", t("retryAfterInstanceScope")], ["model", t("providerModelId")]],
+          value: item.retry_after_by_model ? "model" : "instance", help: t("retryAfterScopeHelp"),
+        })),
       choices("rate_limit_headers", t("upstreamResponseHeaders"), [["enabled", t("forwardRateLimitHeaders")]],
         item.forward_rate_limit_headers ? ["enabled"] : []),
       el("small", t("forwardRateLimitHeadersHelp")),
@@ -315,9 +521,13 @@ export function resourcePages(ctx) {
           for (const option of countChoices.querySelectorAll("input")) option.disabled = !enabled.includes(option.value);
           countChoices.hidden = !enabled.some((protocol) => protocol !== "chat_completions");
           chatUsage.hidden = chatUsage.querySelector("input").disabled = !enabled.includes("chat_completions");
+          cacheWarmup.hidden = cacheWarmup.querySelector("input").disabled = !enabled.includes("messages");
         };
         protocolChoices.addEventListener("change", sync);
         modelField.addEventListener("input", syncMappings);
+        mappings.addEventListener("input", (event) => {
+          if (event.target.name === "provider_model") syncProviderLimits();
+        });
         form.addEventListener("input", () => result.replaceChildren());
         sync();
         syncMappings();
@@ -345,7 +555,7 @@ export function resourcePages(ctx) {
 
   async function upstreamHealth(view) {
     const {node_id, revision, blocked_revision, health, shared_active_requests, shared_requests_in_window,
-      shared_retry_after_seconds} = await ctx.api("/upstreams/health");
+      shared_retry_after_seconds, shared_model_retry_after_seconds, shared_provider_model_traffic} = await ctx.api("/upstreams/health");
     if (!view.current()) return;
     view.main.append(box("actions",
       tag(t("currentNode", {node: node_id})),
@@ -363,6 +573,13 @@ export function resourcePages(ctx) {
           const sharedWait = instance.shared_retry_after && shared_retry_after_seconds != null &&
             Object.hasOwn(shared_retry_after_seconds, instance.instance) ? shared_retry_after_seconds[instance.instance] : 0;
           const retryAfter = Math.max(instance.rate_limit_remaining_secs ?? 0, sharedWait);
+          const modelWaits = new Map(Object.entries(instance.model_retry_after_seconds || {}));
+          if (instance.retry_after_by_model && instance.shared_retry_after &&
+            Object.hasOwn(shared_model_retry_after_seconds || {}, instance.instance)) {
+            for (const [model, seconds] of Object.entries(shared_model_retry_after_seconds[instance.instance])) {
+              modelWaits.set(model, Math.max(modelWaits.get(model) || 0, seconds));
+            }
+          }
           if (instance.shared_concurrency) {
             active = shared_active_requests == null ? null :
               Object.hasOwn(shared_active_requests, instance.instance) ? shared_active_requests[instance.instance] : 0;
@@ -376,7 +593,9 @@ export function resourcePages(ctx) {
           }
           return [instance.instance === "default" ? t("defaultInstance") : instance.instance,
             box("stack", tag(t(status), status === "upstreamDraining" ? "warn" : "ok"),
-              retryAfter > 0 ? tag(t("upstreamRetryAfterRemaining", {seconds: formatNumber(retryAfter)}), "warn") : null),
+              retryAfter > 0 ? tag(t("upstreamRetryAfterRemaining", {seconds: formatNumber(retryAfter)}), "warn") : null,
+              ...[...modelWaits].sort(([a], [b]) => a.localeCompare(b)).map(([model, seconds]) =>
+                tag(t("upstreamModelRetryAfterRemaining", {model, seconds: formatNumber(seconds)}), "warn"))),
             t(scope),
             active == null ? t("trafficStateUnavailable") :
               tag(`${formatNumber(active)} / ${cap == null ? t("unlimited") : formatNumber(cap)}`,
@@ -384,6 +603,23 @@ export function resourcePages(ctx) {
             rate == null ? t("unlimited") : admitted == null ? t("trafficStateUnavailable") :
               tag(`${formatNumber(admitted)} / ${formatNumber(rate)}`, admitted >= rate ? "warn" : "")];
         }))));
+      const modelRows = health.instances.flatMap((instance) => Object.entries(instance.provider_model_traffic || {})
+        .map(([model, limits]) => {
+          const shared = shared_provider_model_traffic && Object.hasOwn(shared_provider_model_traffic, instance.instance)
+            ? shared_provider_model_traffic[instance.instance] : {};
+          const usage = instance.shared_concurrency ? (shared_provider_model_traffic == null ? null :
+            Object.hasOwn(shared, model) ? shared[model] : {active_requests: 0, requests_in_window: 0}) : limits.usage;
+          const reading = (value, limit) => value == null ? t("trafficStateUnavailable") :
+            tag(`${formatNumber(value)} / ${limit == null ? t("unlimited") : formatNumber(limit)}`,
+              limit != null && value >= limit ? "warn" : "");
+          return [instance.instance === "default" ? t("defaultInstance") : instance.instance, model,
+            t(instance.shared_concurrency ? "trafficScopeCluster" : "trafficScopeNode"),
+            reading(usage?.active_requests, limits.max_concurrent_requests),
+            reading(usage?.requests_in_window, limits.requests_per_second)];
+        }));
+      if (modelRows.length) view.main.append(card(t("providerModelTrafficLimits"),
+        grid([t("instance"), t("providerModelId"), t("trafficLimitScope"), t("upstreamConcurrencyStatus"),
+          t("upstreamRateStatus")], modelRows)));
     }
     const rows = health?.endpoints.map((endpoint) => {
       const [label, tone] = Object.hasOwn(circuitStates, endpoint.state) ? circuitStates[endpoint.state] : [endpoint.state];
@@ -416,8 +652,21 @@ export function resourcePages(ctx) {
     const add = ctx.can("owner") ? button(t("addUpstream"), () => upstreamEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null;
     const items = sources(ctx.draft);
     if (selectedUpstreamTab === "routes") {
-      view.main.append(listFilter(t("modelRouting"), [t("model"), ...protocols.map(([, title]) => title)],
-        models(ctx.draft).map((model) => [model, ...protocols.map(([protocol]) => formatList(items.filter((item) =>
+      const published = new Set(models(ctx.active.config));
+      const configured = [...new Set([...models(ctx.draft), ...(ctx.draft.suspended_models || []),
+        ...(ctx.draft.session_affinity_models || []), ...Object.keys(ctx.draft.model_traffic_limits || {}),
+        ...Object.keys(ctx.draft.model_request_limits || {})])].sort();
+      const status = (config, model) => globallyPaused(config, model) ? "trafficGlobalModelPaused" : "trafficEnabled";
+      const owner = ctx.can("owner");
+      view.main.append(listFilter(t("modelRouting"), [
+        t("model"), t("trafficAccess"), t("sessionAffinity"), ...protocols.map(([, title]) => title), t("actions"),
+      ], configured.map((model) => [
+        model,
+        trafficStatus(published.has(model) ? status(ctx.active.config, model) : "trafficUnpublished", status(ctx.draft, model)),
+        box("stack", el("span", t(!published.has(model) ? "trafficUnpublished" : affinityEnabled(ctx.active.config, model) ? "enabled" : "disabled")),
+          Boolean(affinityEnabled(ctx.active.config, model)) !== Boolean(affinityEnabled(ctx.draft, model))
+            ? el("small", t("trafficDraftStatus", {status: t(affinityEnabled(ctx.draft, model) ? "enabled" : "disabled")})) : null),
+        ...protocols.map(([protocol]) => formatList(items.filter((item) =>
           sourceModels(item).includes(model) && (!item.protocols || item.protocols.includes(protocol)))
           .sort((a, b) => modelPriority(a, model) - modelPriority(b, model)).map((item) => {
             const provider = providerModel(item, model);
@@ -425,7 +674,15 @@ export function resourcePages(ctx) {
             const priority = t("upstreamPriorityValue", {priority: formatNumber(modelPriority(item, model))});
             const weight = t("upstreamWeightValue", {weight: formatNumber(modelWeight(item, model))});
             return `${sourceName(item)}${alias} · ${priority} · ${weight}`;
-          })) || "—")]), [add]));
+          })) || "—"),
+        box("actions",
+          owner ? button(t("editSessionAffinity"), () => editSessionAffinity(model), "text-button") : null,
+          Object.hasOwn(ctx.active.config.model_traffic_limits || {}, model)
+            ? button(t("viewGlobalModelTraffic"), () => viewModelTraffic(model), "text-button") : null,
+          owner ? button(t("globalModelTrafficLimits"), () => editModelTrafficLimits(model), "text-button") : null,
+          owner ? button(t("publicModelRequestLimits"), () => editModelRequestLimits(model), "text-button") : null,
+          owner ? toggleTraffic(globallyPaused(ctx.draft, model), (next) => next, model) : null),
+      ]), [add]));
       return;
     }
     const published = new Map(sources(ctx.active.config).map((item) => [item.name || "default", item]));
@@ -452,6 +709,12 @@ export function resourcePages(ctx) {
     ]), [add]));
   }
 
+  const archiveMode = (metadataOnly) => t(metadataOnly ? "metadataOnly" : "archiveNodeDefault");
+  const archiveModeField = (metadataOnly, help) => field("archive_metadata_only", t("archiveMode"), {
+    choices: [["inherit", archiveMode(false)], ["enabled", archiveMode(true)]],
+    value: metadataOnly ? "enabled" : "inherit", help: t(help),
+  });
+
   async function clientEditor(item, position) {
     const inventory = await credentials();
     const expiryField = (name, label, expiry) => field(name, t(label), {
@@ -464,35 +727,68 @@ export function resourcePages(ctx) {
     const modelChoices = choices("model", t("availableModels"), knownModels, item.models || []);
     const modelFields = knownModels.map((model, index) => {
       const suffix = "_" + index;
+      const bodySize = "model_body_size" + suffix;
       const output = "model_output" + suffix;
+      const attempts = "model_attempts" + suffix;
+      const jsonDuration = "model_json_duration" + suffix;
+      const jsonResponseBytes = "model_json_response_bytes" + suffix;
       const streamDuration = "model_stream_duration" + suffix;
       const firstOutput = "model_first_output" + suffix;
+      const outputIdle = "model_output_idle" + suffix;
+      const responseBytes = "model_stream_response_bytes" + suffix;
       const rate = "model_rate" + suffix;
       const concurrent = "model_concurrent" + suffix;
       const grant = "model_protocol" + suffix;
+      const generationMode = "model_generation_mode" + suffix;
       const upstream = "model_upstream" + suffix;
       const policy = Object.hasOwn(item.model_traffic || {}, model) ? item.model_traffic[model] : {};
       const panel = el("details");
       const selectedUpstreams = Object.hasOwn(item.model_upstreams || {}, model) ? item.model_upstreams[model] : [];
-      const routes = choices(upstream, t("allowedUpstreams"), upstreamChoices(ctx.draft, model, selectedUpstreams), selectedUpstreams);
+      const overrides = Object.hasOwn(item.model_upstream_priorities || {}, model) ? item.model_upstream_priorities[model] : {};
+      const options = upstreamChoices(ctx.draft, model, [...selectedUpstreams, ...Object.keys(overrides)]);
+      const routes = choices(upstream, t("allowedUpstreams"), options, selectedUpstreams);
       routes.append(el("small", t("clientUpstreamPolicyHelp")));
+      const priorities = priorityFields(ctx.draft, model, options, overrides, `client_priority_${index}`);
+      const prioritySection = el("details");
+      prioritySection.open = Object.keys(overrides).length > 0;
+      prioritySection.addEventListener("invalid", () => { prioritySection.open = true; }, true);
+      prioritySection.append(el("summary", t("tenantUpstreamPriorities")), box("stack",
+        el("small", t("clientUpstreamPriorityHelp"), "muted"), box("field-row", ...priorities.map(({wrapper}) => wrapper))));
       const tenantProtocols = el("small", "", "muted");
       panel.append(el("summary", t("modelTrafficFor", {model})), box("stack",
         choices(grant, t("allowedModelProtocols"), protocols, policy.protocols ?? protocols.map(([key]) => key)),
         tenantProtocols,
-        routes,
+        field(generationMode, t("generationMode"), {
+          choices: translatedOptions(generationModes),
+          value: Object.hasOwn(item.model_generation_modes || {}, model) ? item.model_generation_modes[model] : "",
+        }),
+        routes, prioritySection,
         box("field-row", digits(rate, t("requestsPerSecond"), policy.requests_per_second, false, t("modelTrafficInherited")),
           digits(concurrent, t("concurrencyLimit"), policy.max_concurrent_requests, false, t("modelTrafficInherited"))),
-        box("field-row", digits(output, t("modelOutputLimitFor", {model}),
-          Object.hasOwn(item.model_output_limits || {}, model) ? item.model_output_limits[model] : null),
-        digits(streamDuration, t("modelStreamDurationFor", {model}),
+        box("field-row", digits(bodySize, t("modelBodyLimitFor", {model}),
+          Object.hasOwn(item.model_request_body_limits || {}, model) ? item.model_request_body_limits[model] : null),
+          digits(output, t("modelOutputLimitFor", {model}),
+            Object.hasOwn(item.model_output_limits || {}, model) ? item.model_output_limits[model] : null)),
+        box("field-row", digits(jsonDuration, t("modelJsonDurationFor", {model}),
+          Object.hasOwn(item.model_json_duration_limits || {}, model) ? item.model_json_duration_limits[model] : null),
+          digits(jsonResponseBytes, t("jsonResponseBytesLimit"),
+            Object.hasOwn(item.model_json_response_limits || {}, model) ? item.model_json_response_limits[model] : null)),
+        digits(attempts, t("upstreamAttemptLimit"),
+          Object.hasOwn(item.model_upstream_attempt_limits || {}, model) ? item.model_upstream_attempt_limits[model] : null),
+        box("field-row", digits(streamDuration, t("modelStreamDurationFor", {model}),
           Object.hasOwn(item.model_stream_duration_limits || {}, model) ? item.model_stream_duration_limits[model] : null,
-          false, t("modelTrafficInherited"))),
-        digits(firstOutput, t("modelStreamFirstOutputFor", {model}),
-          Object.hasOwn(item.model_stream_first_output_limits || {}, model) ? item.model_stream_first_output_limits[model] : null,
-          false, t("modelTrafficInherited"))));
+          false, t("modelTrafficInherited")),
+          digits(firstOutput, t("modelStreamFirstOutputFor", {model}),
+            Object.hasOwn(item.model_stream_first_output_limits || {}, model) ? item.model_stream_first_output_limits[model] : null,
+            false, t("modelTrafficInherited"))),
+        box("field-row", digits(outputIdle, t("modelStreamOutputIdleFor", {model}),
+          Object.hasOwn(item.model_stream_output_idle_limits || {}, model) ? item.model_stream_output_idle_limits[model] : null,
+          false, t("modelTrafficInherited")),
+          digits(responseBytes, t("streamResponseBytesLimit"),
+            Object.hasOwn(item.model_stream_response_limits || {}, model) ? item.model_stream_response_limits[model] : null,
+            false, t("modelTrafficInherited")))));
       panel.addEventListener("invalid", () => { panel.open = true; }, true);
-      return {model, panel, output, streamDuration, firstOutput, rate, concurrent, grant, upstream, tenantProtocols};
+      return {model, panel, bodySize, output, attempts, jsonDuration, jsonResponseBytes, streamDuration, firstOutput, outputIdle, responseBytes, rate, concurrent, grant, generationMode, upstream, routes, priorities, prioritySection, tenantProtocols};
     });
     ctx.drawer(position == null ? t("addClient") : t("editClient"), [
       field("name", t("clientName"), {value: item.name, required: true}),
@@ -503,7 +799,12 @@ export function resourcePages(ctx) {
         value: rotationRef(item), help: t("rotationCredentialHelp"),
       }),
       rotationExpiry,
+      field("allowed_source_cidrs", t("allowedSourceCidrs"), {
+        value: (item.allowed_source_cidrs || []).join(", "), placeholder: "192.0.2.0/24, 2001:db8::/32",
+        help: t("allowedSourceCidrsHelp"),
+      }),
       field("tenant", t("assignedTenant"), {choices: [["", t("noTenant")], ...tenantNames()], value: item.tenant || ""}),
+      archiveModeField(item.archive_metadata_only, "clientArchiveModeHelp"),
       modelChoices,
       field("traffic_scope", t("trafficLimitScope"), {
         choices: translatedOptions([["node", "trafficScopeNode"], ["cluster", "trafficScopeCluster"]]),
@@ -513,8 +814,14 @@ export function resourcePages(ctx) {
         digits("concurrency", t("concurrencyLimit"), item.max_concurrent_requests, false, t("blankUnlimited"))),
       box("field-row", digits("body_size", t("requestBodyBytesLimit"), item.max_request_body_bytes, false, t("requestBodyLimitHelp")),
         digits("output_limit", t("requestOutputTokenLimit"), item.max_output_tokens, false, t("requestOutputTokenLimitHelp"))),
+      digits("max_request_upload_secs", t("requestUploadLimit"), item.max_request_upload_secs, false, t("requestUploadLimitHelp")),
+      digits("json_duration", t("jsonDurationLimit"), item.max_json_duration_secs, false, t("jsonDurationLimitHelp")),
+      digits("max_json_response_bytes", t("jsonResponseBytesLimit"), item.max_json_response_bytes, false, t("jsonResponseBytesHelp")),
+      digits("max_upstream_attempts", t("upstreamAttemptLimit"), item.max_upstream_attempts, false, t("upstreamAttemptLimitHelp")),
       digits("stream_duration", t("streamDurationLimit"), item.max_stream_duration_secs, false, t("streamDurationLimitHelp")),
       digits("stream_first_output", t("streamFirstOutputLimit"), item.max_stream_first_output_secs, false, t("streamFirstOutputHelp")),
+      digits("stream_output_idle", t("streamOutputIdleLimit"), item.max_stream_output_idle_secs, false, t("streamOutputIdleHelp")),
+      digits("max_stream_response_bytes", t("streamResponseBytesLimit"), item.max_stream_response_bytes, false, t("streamResponseBytesHelp")),
       box("stack", ...modelFields.map(({panel}) => panel)),
     ], async (form) => {
       const input = read(form);
@@ -530,34 +837,61 @@ export function resourcePages(ctx) {
       };
       const next = clone();
       const clients = access(next).clients ??= [];
+      const sourceCidrs = readSourceNetworks(input);
       const value = {name: validName(input.get("name"), t("clientName")), ...reference(input.get("credential")),
         rotation_api_key_env: rotationReference.api_key_env || undefined,
         rotation_credential_id: rotationReference.credential_id,
         primary_key_expires_at: timestamp("primary_key_expires_at"),
         rotation_key_expires_at: rotation ? timestamp("rotation_key_expires_at") : undefined,
+        allowed_source_cidrs: sourceCidrs.length ? sourceCidrs : undefined,
         tenant: input.get("tenant") || undefined, models: input.all("model"),
+        archive_metadata_only: input.get("archive_metadata_only") === "enabled" || undefined,
         suspended: item.suspended || undefined,
         requests_per_second: integer(input.get("rate")), max_concurrent_requests: integer(input.get("concurrency")),
         traffic_scope: input.get("traffic_scope") === "cluster" ? "cluster" : undefined,
         max_request_body_bytes: integer(input.get("body_size")) ?? undefined,
+        max_request_upload_secs: integer(input.get("max_request_upload_secs")) ?? undefined,
         max_output_tokens: integer(input.get("output_limit")) ?? undefined,
+        max_upstream_attempts: integer(input.get("max_upstream_attempts")) ?? undefined,
+        max_json_duration_secs: integer(input.get("json_duration")) ?? undefined,
+        max_json_response_bytes: integer(input.get("max_json_response_bytes")) ?? undefined,
         max_stream_duration_secs: integer(input.get("stream_duration")) ?? undefined,
-        max_stream_first_output_secs: integer(input.get("stream_first_output")) ?? undefined};
+        max_stream_first_output_secs: integer(input.get("stream_first_output")) ?? undefined,
+        max_stream_output_idle_secs: integer(input.get("stream_output_idle")) ?? undefined,
+        max_stream_response_bytes: integer(input.get("max_stream_response_bytes")) ?? undefined};
+      const suspendedModels = (item.suspended_models || []).filter((model) => value.models.includes(model));
+      if (suspendedModels.length) value.suspended_models = suspendedModels;
+      const bodyLimits = [];
       const outputLimits = [];
+      const attemptLimits = [];
+      const jsonDurationLimits = [];
+      const jsonResponseLimits = [];
       const streamDurationLimits = [];
       const streamFirstOutputLimits = [];
+      const streamOutputIdleLimits = [];
+      const streamResponseLimits = [];
       const modelTraffic = [];
+      const modelModes = [];
       const upstreamPolicies = [];
+      const upstreamPriorities = [];
       const tenant = ctx.draft.access?.tenants?.[value.tenant];
       const tenantRoutes = tenant?.model_upstreams || {};
       const tenantProtocols = tenant?.model_protocols || {};
-      for (const {model, panel, output, streamDuration, firstOutput, rate, concurrent, grant, upstream} of modelFields) {
+      const tenantModes = tenant?.model_generation_modes || {};
+      for (const {model, panel, bodySize, output, attempts, jsonDuration, jsonResponseBytes, streamDuration, firstOutput, outputIdle, responseBytes, rate, concurrent, grant, generationMode, upstream, priorities, prioritySection} of modelFields) {
         if (panel.hidden) continue;
         const allowed = input.all(grant);
         const selectedUpstreams = input.all(upstream);
+        const mode = input.get(generationMode);
+        const bodyLimit = integer(input.get(bodySize));
         const outputLimit = integer(input.get(output));
+        const attemptLimit = integer(input.get(attempts));
+        const jsonLimit = integer(input.get(jsonDuration));
+        const jsonResponseLimit = integer(input.get(jsonResponseBytes));
         const durationLimit = integer(input.get(streamDuration));
         const firstOutputLimit = integer(input.get(firstOutput));
+        const idleLimit = integer(input.get(outputIdle));
+        const responseLimit = integer(input.get(responseBytes));
         const rateLimit = integer(input.get(rate));
         const concurrencyLimit = integer(input.get(concurrent));
         if (!allowed.length) {
@@ -568,20 +902,53 @@ export function resourcePages(ctx) {
           panel.open = true;
           problem(t("clientProtocolsOutsideTenant", {model}));
         }
+        if (mode && Object.hasOwn(tenantModes, model) && mode !== tenantModes[model]) {
+          panel.open = true;
+          problem(t("generationModeOutsideTenant", {model}), generationMode);
+        }
         if (Object.hasOwn(tenantRoutes, model) && selectedUpstreams.some((name) => !tenantRoutes[model].includes(name))) {
           panel.open = true;
           problem(t("clientUpstreamOutsideTenant", {model}));
         }
-        for (const [name, limit] of [[output, outputLimit], [streamDuration, durationLimit], [firstOutput, firstOutputLimit], [rate, rateLimit], [concurrent, concurrencyLimit]]) {
+        for (const [name, limit] of [[output, outputLimit], [attempts, attemptLimit], [streamDuration, durationLimit], [firstOutput, firstOutputLimit], [rate, rateLimit], [concurrent, concurrencyLimit]]) {
           if (limit === 0) {
             panel.open = true;
             problem(t("positiveValueOrBlank"), name);
           }
         }
+        if (bodyLimit === 0 || bodyLimit > 2097152) {
+          panel.open = true;
+          problem(t("requestBodyLimitOutOfRange"), bodySize);
+        }
+        if (jsonLimit === 0 || jsonLimit > 4294967295) {
+          panel.open = true;
+          problem(t("tenantRequestSecondsOutOfRange"), jsonDuration);
+        }
+        if (jsonResponseLimit === 0 || jsonResponseLimit > maxJsonResponseBytes) {
+          panel.open = true;
+          problem(t("jsonResponseBytesOutOfRange"), jsonResponseBytes);
+        }
+        if (idleLimit === 0 || idleLimit > 4294967295) {
+          panel.open = true;
+          problem(t("tenantRequestSecondsOutOfRange"), outputIdle);
+        }
+        if (responseLimit === 0 || responseLimit > 4294967295) {
+          panel.open = true;
+          problem(t("streamResponseBytesOutOfRange"), responseBytes);
+        }
+        if (bodyLimit != null) bodyLimits.push([model, bodyLimit]);
         if (outputLimit != null) outputLimits.push([model, outputLimit]);
+        if (attemptLimit != null) attemptLimits.push([model, attemptLimit]);
+        if (jsonLimit != null) jsonDurationLimits.push([model, jsonLimit]);
+        if (jsonResponseLimit != null) jsonResponseLimits.push([model, jsonResponseLimit]);
         if (durationLimit != null) streamDurationLimits.push([model, durationLimit]);
         if (firstOutputLimit != null) streamFirstOutputLimits.push([model, firstOutputLimit]);
+        if (idleLimit != null) streamOutputIdleLimits.push([model, idleLimit]);
+        if (responseLimit != null) streamResponseLimits.push([model, responseLimit]);
+        if (mode) modelModes.push([model, mode]);
         if (selectedUpstreams.length) upstreamPolicies.push([model, selectedUpstreams]);
+        const preferred = readPriorities(input, priorities, prioritySection);
+        if (preferred.length) upstreamPriorities.push([model, Object.fromEntries(preferred)]);
         if (allowed.length < protocols.length || rateLimit != null || concurrencyLimit != null) {
           modelTraffic.push([model, {
             protocols: allowed.length < protocols.length ? allowed : undefined,
@@ -590,20 +957,44 @@ export function resourcePages(ctx) {
           }]);
         }
       }
+      if (bodyLimits.length) value.model_request_body_limits = Object.fromEntries(bodyLimits);
       if (outputLimits.length) value.model_output_limits = Object.fromEntries(outputLimits);
+      if (attemptLimits.length) value.model_upstream_attempt_limits = Object.fromEntries(attemptLimits);
+      if (jsonDurationLimits.length) value.model_json_duration_limits = Object.fromEntries(jsonDurationLimits);
+      if (jsonResponseLimits.length) value.model_json_response_limits = Object.fromEntries(jsonResponseLimits);
       if (streamDurationLimits.length) value.model_stream_duration_limits = Object.fromEntries(streamDurationLimits);
       if (streamFirstOutputLimits.length) value.model_stream_first_output_limits = Object.fromEntries(streamFirstOutputLimits);
+      if (streamOutputIdleLimits.length) value.model_stream_output_idle_limits = Object.fromEntries(streamOutputIdleLimits);
+      if (streamResponseLimits.length) value.model_stream_response_limits = Object.fromEntries(streamResponseLimits);
       if (modelTraffic.length) value.model_traffic = Object.fromEntries(modelTraffic);
+      if (modelModes.length) value.model_generation_modes = Object.fromEntries(modelModes);
       if (upstreamPolicies.length) value.model_upstreams = Object.fromEntries(upstreamPolicies);
+      if (upstreamPriorities.length) value.model_upstream_priorities = Object.fromEntries(upstreamPriorities);
       if (clients.some((c, index) => index !== position && c.name === value.name)) problem(t("clientExists"), "name");
       if (value.requests_per_second === 0) problem(t("positiveRequestRate"), "rate");
       if (value.max_concurrent_requests === 0) problem(t("positiveConcurrency"), "concurrency");
       if (value.max_request_body_bytes === 0 || value.max_request_body_bytes > 2097152) {
         problem(t("requestBodyLimitOutOfRange"), "body_size");
       }
+      if (value.max_request_upload_secs === 0 || value.max_request_upload_secs > 4294967295) {
+        problem(t("tenantRequestSecondsOutOfRange"), "max_request_upload_secs");
+      }
       if (value.max_output_tokens === 0) problem(t("positiveValueOrBlank"), "output_limit");
+      if (value.max_upstream_attempts === 0) problem(t("positiveValueOrBlank"), "max_upstream_attempts");
+      if (value.max_json_duration_secs === 0 || value.max_json_duration_secs > 4294967295) {
+        problem(t("tenantRequestSecondsOutOfRange"), "json_duration");
+      }
+      if (value.max_json_response_bytes === 0 || value.max_json_response_bytes > maxJsonResponseBytes) {
+        problem(t("jsonResponseBytesOutOfRange"), "max_json_response_bytes");
+      }
       if (value.max_stream_duration_secs === 0) problem(t("positiveValueOrBlank"), "stream_duration");
       if (value.max_stream_first_output_secs === 0) problem(t("positiveValueOrBlank"), "stream_first_output");
+      if (value.max_stream_output_idle_secs === 0 || value.max_stream_output_idle_secs > 4294967295) {
+        problem(t("tenantRequestSecondsOutOfRange"), "stream_output_idle");
+      }
+      if (value.max_stream_response_bytes === 0 || value.max_stream_response_bytes > 4294967295) {
+        problem(t("streamResponseBytesOutOfRange"), "max_stream_response_bytes");
+      }
       if (position == null) clients.push(value);
       else clients[position] = value;
       await ctx.commitDraft(next);
@@ -624,10 +1015,25 @@ export function resourcePages(ctx) {
       const sync = () => {
         const values = read(form);
         const selected = new Set(values.all("model"));
-        const ceiling = ctx.draft.access?.tenants?.[values.get("tenant")]?.model_protocols || {};
-        for (const {model, panel, tenantProtocols} of modelFields) {
+        const tenant = ctx.draft.access?.tenants?.[values.get("tenant")];
+        const ceiling = tenant?.model_protocols || {};
+        const modes = tenant?.model_generation_modes || {};
+        for (const {model, panel, tenantProtocols, generationMode, routes, priorities, prioritySection} of modelFields) {
           panel.hidden = !selected.has(model);
-          for (const input of panel.querySelectorAll("input")) input.disabled = panel.hidden;
+          for (const input of panel.querySelectorAll("input, select")) input.disabled = panel.hidden;
+          const granted = Object.hasOwn(tenant?.model_upstreams || {}, model) ? tenant.model_upstreams[model] : null;
+          const requested = Array.from(routes.querySelectorAll("input:checked"), (input) => input.value);
+          const tenantPriorities = Object.hasOwn(tenant?.model_upstream_priorities || {}, model)
+            ? tenant.model_upstream_priorities[model] : {};
+          for (const {name, wrapper, input, inherited} of priorities) {
+            wrapper.hidden = (granted !== null && !granted.includes(name)) || (requested.length > 0 && !requested.includes(name));
+            input.disabled = panel.hidden || wrapper.hidden;
+            input.placeholder = Object.hasOwn(tenantPriorities, name) ? String(tenantPriorities[name]) : inherited;
+          }
+          prioritySection.hidden = priorities.every(({wrapper}) => wrapper.hidden);
+          form.elements.namedItem(generationMode).options[0].textContent = Object.hasOwn(modes, model)
+            ? t("inheritedGenerationMode", {mode: generationModeName(modes[model])})
+            : t("bothGenerationModes");
           tenantProtocols.hidden = !Object.hasOwn(ceiling, model);
           if (!tenantProtocols.hidden) tenantProtocols.textContent = t("clientTenantProtocols", {
             protocols: formatList(ceiling[model].map((protocol) => words(protocols, protocol))),
@@ -636,6 +1042,7 @@ export function resourcePages(ctx) {
       };
       modelChoices.addEventListener("change", sync);
       form.elements.namedItem("tenant").addEventListener("change", sync);
+      for (const {routes} of modelFields) routes.addEventListener("change", sync);
       sync();
     }});
   }
@@ -677,6 +1084,256 @@ export function resourcePages(ctx) {
     }});
   }
 
+  function showEffectivePolicy(entries, draftUpdate) {
+    const output = box("stack");
+    const live = box("stack");
+    const grants = new Map(entries);
+    const clientChoices = entries.map(([name]) => name);
+    const controls = [
+      field("client", t("client"), {choices: clientChoices, value: clientChoices[0]}),
+      field("model", t("model"), {choices: grants.get(clientChoices[0]), value: grants.get(clientChoices[0])[0]}),
+    ];
+    ctx.drawer(t(draftUpdate ? "draftPolicyComparison" : "activeModelPolicy"), [box("field-row", ...controls), output], null, {onRender(form) {
+      const client = form.elements.namedItem("client");
+      const model = form.elements.namedItem("model");
+      let query = 0;
+      let trafficQuery = 0;
+      const selected = () => new URLSearchParams({client: client.value, model: model.value});
+      const readTraffic = async () => {
+        const selection = ++trafficQuery;
+        live.replaceChildren(el("p", t("loadingClientTraffic"), "muted"));
+        try {
+          const sample = await ctx.api("/clients/traffic?" + selected());
+          if (selection === trafficQuery) live.replaceChildren(clientTrafficCard(sample));
+        } catch (error) {
+          if (selection === trafficQuery) live.replaceChildren(el("p", error.message, "notice"));
+        }
+      };
+      const readButton = draftUpdate ? null : button(t("readClientTraffic"), readTraffic);
+      const load = async () => {
+        const selection = ++query;
+        ++trafficQuery;
+        live.replaceChildren();
+        output.replaceChildren(el("p", t(draftUpdate ? "loadingDraftPolicy" : "loadingActivePolicy"), "muted"));
+        const selectionQuery = {client: client.value, model: model.value};
+        try {
+          if (draftUpdate) {
+            const comparison = await ctx.api("/config/policy-preview", {
+              method: "POST", data: {...draftUpdate, ...selectionQuery},
+            });
+            if (selection === query) output.replaceChildren(...draftPolicyCards(comparison));
+          } else {
+            const snapshot = await ctx.api("/clients/effective-policy?" + selected());
+            if (selection === query) output.replaceChildren(
+              box("actions", readButton), live, ...effectivePolicyCards(snapshot),
+            );
+          }
+        } catch (error) {
+          if (selection === query) output.replaceChildren(el("p", error.message, "notice"));
+        }
+      };
+      client.addEventListener("change", () => {
+        model.replaceChildren(...grants.get(client.value).map((name) => new Option(name, name)));
+        void load();
+      });
+      model.addEventListener("change", load);
+      void load();
+    }});
+  }
+
+  function draftPolicyAction() {
+    if (!ctx.can("editor") || !ctx.changed) return null;
+    const entries = policyEntries(ctx.active.config, ctx.draft);
+    return entries.length ? button(t("previewDraftPolicy"), () => showEffectivePolicy(entries, {
+      expected_revision: ctx.active.revision, config: clone(),
+    })) : null;
+  }
+
+  const policyTrafficStatus = (policy) => t(policy.suspension === "tenant" ? "trafficTenantPaused"
+    : policy.suspension === "global_model" ? "trafficGlobalModelPaused"
+    : policy.suspension === "tenant_model" ? "trafficTenantModelPaused"
+    : policy.suspension === "client_model" ? "trafficClientModelPaused"
+    : policy.suspension === "client" ? "trafficPaused" : "trafficEnabled");
+  const policyCounterScope = (scope) => t(scope === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
+  const policyLimitValue = (value) => value == null ? t("notSet") : formatNumber(value);
+
+  function clientTrafficCard({node_id, revision, blocked_revision, sampled_at_ms, usage, limits, tenant_model_limits}) {
+    const value = (used, limit) => `${formatNumber(used)} / ${limit == null ? t("unlimited") : formatNumber(limit)}`;
+    const rows = [
+      ["client", usage.client, limits.client],
+      ["clientModelScope", usage.client_model, limits.client_model],
+      ["tenant", usage.tenant, limits.tenant],
+      ["tenantModelScope", usage.tenant_model, tenant_model_limits],
+    ].filter(([, counts]) => counts).map(([label, counts, limit]) => [
+      t(label),
+      value(counts.requests_in_window, limit?.requests_per_second),
+      value(counts.active_requests, limit?.max_concurrent_requests),
+    ]);
+    return card(t("clientTrafficReadings"),
+      metrics([
+        [t("node"), node_id],
+        [t("requestConfigRevision"), `r${revision}`],
+        [t("trafficLimitScope"), policyCounterScope(limits.scope)],
+      ]),
+      el("p", t("tenantTrafficSampledAt", {time: time(sampled_at_ms)}), "muted"),
+      blocked_revision == null ? null : el("p", t("activePolicyBlocked", {revision: blocked_revision}), "notice"),
+      grid([t("scope"), t("tenantWindowRequests"), t("tenantActiveRequests")], rows));
+  }
+
+  function draftPolicyCards({node_id, revision, blocked_revision, active, draft}) {
+    const rows = [];
+    const sections = [];
+    let message;
+    if (!active || !draft) {
+      message = t(active ? "draftRemovesModelAccess" : "draftAddsModelAccess");
+    } else {
+      const before = active.policy;
+      const after = draft.policy;
+      const compare = (label, current, proposed) => {
+        if (current !== proposed) rows.push([label, current, proposed]);
+      };
+      compare(t("tenant"), before.tenant ?? t("none"), after.tenant ?? t("none"));
+      compare(t("clientSourceNetworks"), sourceNetworksLabel(before.allowed_source_cidrs), sourceNetworksLabel(after.allowed_source_cidrs));
+      compare(t("tenantSourceNetworks"), sourceNetworksLabel(before.tenant_allowed_source_cidrs), sourceNetworksLabel(after.tenant_allowed_source_cidrs));
+      compare(t("trafficAccess"), policyTrafficStatus(before), policyTrafficStatus(after));
+      compare(t("archiveMode"), archiveMode(before.archive_metadata_only), archiveMode(after.archive_metadata_only));
+      compare(t("sessionAffinity"), t(before.session_affinity ? "enabled" : "disabled"), t(after.session_affinity ? "enabled" : "disabled"));
+      compare(t("generationMode"), generationModeName(before.generation_mode ?? ""), generationModeName(after.generation_mode ?? ""));
+      compare(t("maxGenerationAttempts"), formatNumber(before.max_attempts), formatNumber(after.max_attempts));
+      compare(t("trafficLimitScope"), policyCounterScope(before.traffic_limits.scope), policyCounterScope(after.traffic_limits.scope));
+      for (const [key, label] of requestLimitFields) {
+        compare(t(label), policyLimitValue(before.request_limits[key]), policyLimitValue(after.request_limits[key]));
+      }
+      for (const [label, current, proposed] of [
+        ["client", before.traffic_limits.client, after.traffic_limits.client],
+        ["clientModelScope", before.traffic_limits.client_model, after.traffic_limits.client_model],
+        ["tenant", before.traffic_limits.tenant, after.traffic_limits.tenant],
+        ["tenantModelScope", active.tenant_model_limits, draft.tenant_model_limits],
+        ["globalModelScope", active.global_model_limits, draft.global_model_limits],
+      ]) {
+        compare(`${t(label)} · ${t("requestsPerSecond")}`, policyLimitValue(current?.requests_per_second), policyLimitValue(proposed?.requests_per_second));
+        compare(`${t(label)} · ${t("concurrencyLimit")}`, policyLimitValue(current?.max_concurrent_requests), policyLimitValue(proposed?.max_concurrent_requests));
+      }
+      for (const [label, current, proposed] of [
+        ["activePolicyRoutes", before.endpoints, after.endpoints],
+        ["quotaRules", before.quota_rules, after.quota_rules],
+        ["modelPricing", before.price, after.price],
+      ]) {
+        if (encode(current) !== encode(proposed)) sections.push(t(label));
+      }
+      if (!rows.length && !sections.length) message = t("noDraftPolicyChanges");
+    }
+
+    const panels = [];
+    if (active) {
+      const current = el("details");
+      current.append(el("summary", t("activeRevisionNumber", {revision})),
+        box("stack", ...effectivePolicyCards({node_id, revision, blocked_revision, ...active})));
+      panels.push(current);
+    }
+    if (draft) {
+      const proposed = el("details");
+      proposed.open = !active;
+      proposed.append(el("summary", t("proposedModelPolicy")),
+        box("stack", ...effectivePolicyCards({node_id, ...draft})));
+      panels.push(proposed);
+    }
+    return [
+      card(t("draftPolicyChanges"),
+        message ? el("p", message) : null,
+        rows.length ? grid([t("field"), t("currentValue"), t("draftValue")], rows) : null,
+        sections.length ? el("p", t("draftPolicySectionsChanged", {sections: formatList(sections)})) : null),
+      ...panels,
+    ];
+  }
+
+  function effectivePolicyCards({node_id, revision, blocked_revision, policy, tenant_model_limits, global_model_limits}) {
+    const traffic = policy.traffic_limits;
+    const scopes = [[t("client"), traffic.client], [t("clientModelScope"), traffic.client_model]];
+    if (policy.tenant) scopes.push(
+      [t("tenant"), traffic.tenant],
+      [t("tenantModelScope"), tenant_model_limits],
+    );
+    if (global_model_limits) scopes.push([t("globalModelScope"), global_model_limits]);
+    const price = policy.price;
+    return [
+      card(null, metrics([
+        [t("node"), node_id],
+        ...(revision == null ? [] : [[t("requestConfigRevision"), `r${revision}`]]),
+        [t("tenant"), policy.tenant],
+        [t("trafficAccess"), policyTrafficStatus(policy)],
+        ...(policy.allowed_source_cidrs?.length ? [[t("clientSourceNetworks"), sourceNetworksLabel(policy.allowed_source_cidrs)]] : []),
+        ...(policy.tenant_allowed_source_cidrs?.length ? [[t("tenantSourceNetworks"), sourceNetworksLabel(policy.tenant_allowed_source_cidrs)]] : []),
+        [t("generationMode"), generationModeName(policy.generation_mode ?? "")],
+        [t("archiveMode"), archiveMode(policy.archive_metadata_only)],
+        [t("sessionAffinity"), t(policy.session_affinity ? "enabled" : "disabled")],
+        [t("maxGenerationAttempts"), formatNumber(policy.max_attempts)],
+      ]), blocked_revision == null ? null : el("p", t("activePolicyBlocked", {revision: blocked_revision}), "notice")),
+      card(t("perRequestLimits"), grid([t("limit"), t("value")], requestLimitFields.map(([key, label]) =>
+        [t(label), policy.request_limits[key] == null ? t("notSet") : formatNumber(policy.request_limits[key])]))),
+      card(t("activePolicyTrafficLimits"), metrics([[t("trafficLimitScope"), policyCounterScope(traffic.scope)]]),
+        grid([t("scope"), t("requestsPerSecond"), t("concurrencyLimit")], scopes.map(([scope, limits]) =>
+          [scope, limits?.requests_per_second == null ? t("notSet") : formatNumber(limits.requests_per_second),
+            limits?.max_concurrent_requests == null ? t("notSet") : formatNumber(limits.max_concurrent_requests)]))),
+      card(t("activePolicyRoutes"), grid([t("endpoint"), t("instance"), t("providerModelId"), t("upstreamPriority"), t("activePolicyWeight"), t("status")],
+        policy.endpoints.flatMap(({endpoint, upstreams}) => upstreams.map((upstream) => [
+          endpointName(endpoint), upstream.instance === "default" ? t("defaultInstance") : upstream.instance,
+          upstream.provider_model, formatNumber(upstream.priority), formatNumber(upstream.weight),
+          t(upstream.suspended ? "trafficPaused" : "trafficEnabled"),
+        ])))),
+      card(t("quotaRules"), grid([t("rule"), t("period"), t("handling"), t("aggregation"), t("limit")],
+        policy.quota_rules.map(({index, rule}) => [
+          rule.name || t("numberedRule", {number: index + 1}), t(rule.period), words(quotaModes, rule.mode),
+          words(aggregations, rule.aggregation), box("stack",
+            rule.requests == null ? null : el("div", t("quotaRequestCount", {count: formatNumber(rule.requests)})),
+            rule.tokens == null ? null : el("div", `${tokenCategoryName(rule.token_category)} · ${formatNumber(rule.tokens)}`),
+            rule.cost_micros == null ? null : el("div", `${rule.currency} ${amount(rule.cost_micros)}`)),
+        ]), t("noRules"))),
+      price ? card(t("modelPricing"), metrics([
+        [t("currency"), price.currency],
+        [t("inputPricePerMillion"), amount(price.input_micros_per_million)],
+        [t("cachedPricePerMillion"), amount(price.cached_input_micros_per_million ?? price.input_micros_per_million)],
+        [t("cacheWritePricePerMillion"), amount(price.cache_write_input_micros_per_million ?? price.input_micros_per_million)],
+        [t("cacheWrite1hPricePerMillion"), amount(price.cache_write_1h_input_micros_per_million ?? price.cache_write_input_micros_per_million ?? price.input_micros_per_million)],
+        [t("outputPricePerMillion"), amount(price.output_micros_per_million)],
+      ])) : null,
+    ].filter(Boolean);
+  }
+
+  function clientModelAccess(client, published, position) {
+    const editor = ctx.can("editor");
+    const rows = client.models.map((model, index) => {
+      let status = clientTrafficStatus(ctx.active.config, published);
+      if (!published?.models.includes(model)) status = "trafficUnpublished";
+      if (status === "trafficEnabled") {
+        const tenant = ctx.active.config.access?.tenants?.[published.tenant];
+        if (globallyPaused(ctx.active.config, model)) status = "trafficGlobalModelPaused";
+        else if (tenant?.suspended_models?.includes(model)) status = "trafficTenantModelPaused";
+        else if (published.suspended_models?.includes(model)) status = "trafficClientModelPaused";
+      }
+      const active = tag(t(status), status === "trafficEnabled" ? "ok" : "warn");
+      if (!editor) return [model, active];
+      const setting = el("select");
+      setting.name = "model_access_" + index;
+      setting.setAttribute("aria-label", t("clientModelAccessFor", {model}));
+      setting.append(new Option(t("trafficEnabled"), "enabled"), new Option(t("trafficPaused"), "paused"));
+      setting.value = client.suspended_models?.includes(model) ? "paused" : "enabled";
+      return [model, active, setting];
+    });
+    const save = editor ? async (form) => {
+      const values = read(form);
+      const paused = client.models.filter((_, index) => values.get("model_access_" + index) === "paused");
+      const next = clone();
+      const target = access(next).clients[position];
+      if (paused.length) target.suspended_models = paused;
+      else delete target.suspended_models;
+      await ctx.commitDraft(next);
+    } : null;
+    ctx.drawer(t("clientModelAccessTitle", {client: client.name}), [
+      grid([t("model"), t("activeValue"), ...(editor ? [t("clientModelDraftOverride")] : [])], rows),
+    ], save);
+  }
+
   async function clients(view) {
     const inventory = await credentials();
     if (!view.current()) return;
@@ -695,29 +1352,61 @@ export function resourcePages(ctx) {
       link.setAttribute("aria-label", t("requestsForCredential", {name}));
       return link;
     };
-    view.heading(t("client"), ctx.can("editor") ? button(t("addClient"), () => clientEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null);
+    const policies = policyEntries(ctx.active.config);
+    view.heading(t("client"), box("actions",
+      policies.length ? button(t("viewActiveModelPolicy"), () => showEffectivePolicy(policies)) : null,
+      draftPolicyAction(),
+      ctx.can("editor") ? button(t("addClient"), () => clientEditor({}).catch((error) => ctx.notify(error.message, true)), "primary") : null));
     const rows = (ctx.draft.access?.clients || []).map((value, index) => [
       value.name, value.tenant, trafficStatus(clientTrafficStatus(ctx.active.config, published.get(value.name)), clientTrafficStatus(ctx.draft, value)),
-      value.models?.length ? formatList(value.models) : t("none"),
+      value.models?.length ? box("stack", el("span", formatList(value.models)),
+        button(t("clientModelAccess"), () => clientModelAccess(value, published.get(value.name), index), "text-button")) : t("none"),
       box("stack",
         credentialActivity(value.name, value.credential_id, value.api_key_env),
         expirySummary(value.primary_key_expires_at),
         rotationRef(value) ? credentialActivity(
           value.name, value.rotation_credential_id, value.rotation_api_key_env, true) : null,
-        expirySummary(value.rotation_key_expires_at)),
+        expirySummary(value.rotation_key_expires_at),
+        value.allowed_source_cidrs?.length ? el("small", t("sourceCidrSummary", {count: formatNumber(value.allowed_source_cidrs.length)})) : null),
       t(value.traffic_scope === "cluster" ? "trafficScopeCluster" : "trafficScopeNode"),
       value.requests_per_second, value.max_concurrent_requests,
-      value.max_request_body_bytes || value.max_output_tokens || value.model_output_limits || value.max_stream_duration_secs ||
-        value.model_stream_duration_limits || value.model_traffic || value.model_upstreams ? box("stack",
+      value.max_request_body_bytes || value.model_request_body_limits || value.max_output_tokens || value.model_output_limits || value.max_stream_duration_secs ||
+        value.max_stream_output_idle_secs || value.model_stream_output_idle_limits ||
+        value.max_stream_response_bytes || value.model_stream_response_limits ||
+        value.max_json_response_bytes || value.model_json_response_limits ||
+        value.max_request_upload_secs || value.max_upstream_attempts || value.model_upstream_attempt_limits ||
+        value.model_stream_duration_limits || value.max_json_duration_secs || value.model_json_duration_limits ||
+        value.model_traffic || value.model_generation_modes || value.model_upstreams || value.model_upstream_priorities ? box("stack",
         value.max_request_body_bytes ? el("span", t("clientBodyLimitSummary", {count: formatNumber(value.max_request_body_bytes)})) : null,
+        value.max_request_upload_secs ? el("span", t("requestUploadSummary", {seconds: formatNumber(value.max_request_upload_secs)})) : null,
+        ...Object.entries(value.model_request_body_limits || {}).map(([model, count]) => el("span",
+          t("clientModelBodyLimitSummary", {model, count: formatNumber(count)}))),
         value.max_output_tokens ? el("span", t("clientOutputLimitSummary", {count: formatNumber(value.max_output_tokens)})) : null,
         ...Object.entries(value.model_output_limits || {}).map(([model, count]) => el("span",
           t("clientModelOutputLimitSummary", {model, count: formatNumber(count)}))),
+        value.max_upstream_attempts ? el("span", t("upstreamAttemptSummary", {count: formatNumber(value.max_upstream_attempts)})) : null,
+        ...Object.entries(value.model_upstream_attempt_limits || {}).map(([model, count]) => el("span",
+          `${model} · ${t("upstreamAttemptSummary", {count: formatNumber(count)})}`)),
+        value.max_json_duration_secs ? el("span", t("jsonDurationSummary", {seconds: formatNumber(value.max_json_duration_secs)})) : null,
+        ...Object.entries(value.model_json_duration_limits || {}).map(([model, seconds]) => el("span",
+          t("modelJsonDurationSummary", {model, seconds: formatNumber(seconds)}))),
+        value.max_json_response_bytes ? el("span", t("jsonResponseBytesSummary", {count: formatNumber(value.max_json_response_bytes)})) : null,
+        ...Object.entries(value.model_json_response_limits || {}).map(([model, count]) => el("span",
+          `${model} · ${t("jsonResponseBytesSummary", {count: formatNumber(count)})}`)),
         value.max_stream_duration_secs ? el("span", t("streamDurationSummary", {seconds: formatNumber(value.max_stream_duration_secs)})) : null,
         ...Object.entries(value.model_stream_duration_limits || {}).map(([model, seconds]) => el("span",
           t("modelStreamDurationSummary", {model, seconds: formatNumber(seconds)}))),
+        value.max_stream_output_idle_secs ? el("span", t("streamOutputIdleSummary", {seconds: formatNumber(value.max_stream_output_idle_secs)})) : null,
+        ...Object.entries(value.model_stream_output_idle_limits || {}).map(([model, seconds]) => el("span",
+          `${model} · ${t("streamOutputIdleSummary", {seconds: formatNumber(seconds)})}`)),
+        value.max_stream_response_bytes ? el("span", t("streamResponseBytesSummary", {count: formatNumber(value.max_stream_response_bytes)})) : null,
+        ...Object.entries(value.model_stream_response_limits || {}).map(([model, count]) => el("span",
+          `${model} · ${t("streamResponseBytesSummary", {count: formatNumber(count)})}`)),
         value.model_traffic ? el("span", t("clientModelTrafficCount", {count: formatNumber(Object.keys(value.model_traffic).length)})) : null,
-        value.model_upstreams ? el("span", t("clientUpstreamPolicyCount", {count: formatNumber(Object.keys(value.model_upstreams).length)})) : null) : null,
+        ...Object.entries(value.model_generation_modes || {}).map(([model, mode]) =>
+          el("span", t("modelGenerationModeSummary", {model, mode: generationModeName(mode)}))),
+        value.model_upstreams ? el("span", t("clientUpstreamPolicyCount", {count: formatNumber(Object.keys(value.model_upstreams).length)})) : null,
+        ...Object.keys(value.model_upstream_priorities || {}).map((model) => el("span", `${model} · ${t("tenantUpstreamPriorities")}`))) : null,
       ctx.can("editor") ? box("actions", button(t("edit"), () => clientEditor(value, index).catch((error) => ctx.notify(error.message, true)), "text-button"),
         toggleTraffic(value.suspended, (next) => access(next).clients[index]),
         rotationRef(value) && published.has(value.name) && rotationRef(published.get(value.name)) === rotationRef(value)
@@ -842,24 +1531,23 @@ export function resourcePages(ctx) {
     const current = ctx.draft.access.tenants[tenant];
     const upstreams = current.model_upstreams || {};
     const allowed = current.model_protocols || {};
+    const modes = current.model_generation_modes || {};
     const priorities = current.model_upstream_priorities || {};
-    const names = [...new Set([...models(ctx.draft), ...Object.keys(upstreams), ...Object.keys(allowed), ...Object.keys(priorities)])];
+    const names = [...new Set([...models(ctx.draft), ...Object.keys(upstreams), ...Object.keys(allowed), ...Object.keys(modes), ...Object.keys(priorities)])];
     const groups = names.map((model, index) => {
       const selected = Object.hasOwn(upstreams, model) ? upstreams[model] : [];
       const enabled = Object.hasOwn(allowed, model) ? allowed[model] : protocols.map(([key]) => key);
       const overrides = Object.hasOwn(priorities, model) ? priorities[model] : {};
       const options = upstreamChoices(ctx.draft, model, [...selected, ...Object.keys(overrides)]);
       const upstreamChoice = `tenant_upstream_${index}`;
-      const overridesFields = options.map(([name, label], upstreamIndex) => {
-        const id = `tenant_priority_${index}_${upstreamIndex}`;
-        const source = sources(ctx.draft).find((source) => (source.name || "default") === name);
-        const wrapper = field(id, label, {pattern: "[0-9]+", placeholder: source ? String(modelPriority(source, model)) : undefined,
-          value: Object.hasOwn(overrides, name) ? overrides[name] : undefined});
-        return {name, id, wrapper};
-      });
+      const overridesFields = priorityFields(ctx.draft, model, options, overrides, `tenant_priority_${index}`);
       const grants = choices(upstreamChoice, t("allowedUpstreams"), options, selected);
       const panel = box("stack", el("h3", model),
         choices(`tenant_protocol_${index}`, t("allowedModelProtocols"), protocols, enabled),
+        field(`tenant_generation_mode_${index}`, t("generationMode"), {
+          choices: translatedOptions(generationModes),
+          value: Object.hasOwn(modes, model) ? modes[model] : "",
+        }),
         grants, options.length ? el("strong", t("tenantUpstreamPriorities")) : null,
         options.length ? el("small", t("tenantUpstreamPriorityHelp"), "muted") : null,
         options.length ? box("field-row", ...overridesFields.map(({wrapper}) => wrapper)) : null);
@@ -876,19 +1564,18 @@ export function resourcePages(ctx) {
         if (!selected.length) problem(t("modelProtocolRequired", {model}));
         return [model, selected];
       }).filter(([, selected]) => selected.length < protocols.length);
+      const modelModes = names.map((model, index) => [model, input.get(`tenant_generation_mode_${index}`)])
+        .filter(([, mode]) => mode);
       const preferred = groups.flatMap(({model, overridesFields}) => {
-        const configured = overridesFields.flatMap(({name, id}) => {
-          const priority = integer(input.get(id));
-          if (priority == null) return [];
-          if (priority > 65535) problem(t("priorityOutOfRange"), id);
-          return [[name, priority]];
-        });
+        const configured = readPriorities(input, overridesFields);
         return configured.length ? [[model, Object.fromEntries(configured)]] : [];
       });
       if (scoped.length) settings.model_upstreams = Object.fromEntries(scoped);
       else delete settings.model_upstreams;
       if (enabled.length) settings.model_protocols = Object.fromEntries(enabled);
       else delete settings.model_protocols;
+      if (modelModes.length) settings.model_generation_modes = Object.fromEntries(modelModes);
+      else delete settings.model_generation_modes;
       if (preferred.length) settings.model_upstream_priorities = Object.fromEntries(preferred);
       else delete settings.model_upstream_priorities;
       await ctx.commitDraft(next);
@@ -896,10 +1583,10 @@ export function resourcePages(ctx) {
       for (const {upstreamChoice, grants, overridesFields} of groups) {
         const sync = () => {
           const selected = read(form).all(upstreamChoice);
-          for (const {name, wrapper} of overridesFields) {
+          for (const {name, wrapper, input} of overridesFields) {
             const hidden = selected.length > 0 && !selected.includes(name);
             wrapper.hidden = hidden;
-            wrapper.querySelector("input").disabled = hidden;
+            input.disabled = hidden;
           }
         };
         grants.addEventListener("change", sync);
@@ -960,42 +1647,50 @@ export function resourcePages(ctx) {
     const current = ctx.draft.access.tenants[tenant].request_limits || {};
     const byModel = current.models || {};
     const names = [...new Set([...models(ctx.draft), ...Object.keys(byModel)])];
-    const inputs = (limits, fields, suffix = "") => fields.map(([key, label]) =>
+    const fieldsFor = (suffix) => suffix ? modelRequestLimitFields : tenantRequestLimitFields;
+    const inputs = (limits, suffix = "") => fieldsFor(suffix).map(([key, label]) =>
       digits(key + suffix, t(label), limits[key], false,
-        !suffix && key === "max_output_tokens" ? t("requestOutputTokenLimitHelp") : undefined));
+        !suffix && key === "max_output_tokens" ? t("requestOutputTokenLimitHelp") :
+        key === "max_request_upload_secs" ? t("requestUploadLimitHelp") :
+        !suffix && key === "max_json_response_bytes" ? t("jsonResponseBytesHelp") :
+        !suffix && key === "max_stream_output_idle_secs" ? t("streamOutputIdleHelp") :
+        !suffix && key === "max_stream_response_bytes" ? t("streamResponseBytesHelp") :
+        !suffix && key === "max_upstream_attempts" ? t("upstreamAttemptLimitHelp") : undefined));
     const panels = names.map((model, index) => {
       const panel = el("details");
       const limits = Object.hasOwn(byModel, model) ? byModel[model] : {};
       panel.append(el("summary", t("tenantModelRequestLimitsFor", {model})),
-        box("stack", ...inputs(limits, modelRequestFields, "_" + index)));
+        box("stack", ...inputs(limits, "_" + index)));
       panel.addEventListener("invalid", () => { panel.open = true; }, true);
       return panel;
     });
     ctx.drawer(t("editTenantRequestLimits"), [
       el("p", t("tenantRequestLimitsHelp"), "muted"),
-      box("field-row", ...inputs(current, tenantRequestFields)),
+      box("field-row", ...inputs(current)),
       ...panels,
     ], async (form) => {
       const values = read(form);
-      const collect = (fields, suffix = "", panel) => Object.fromEntries(fields.flatMap(([key]) => {
-        const name = key + suffix;
-        const value = integer(values.get(name));
-        if (key === "max_request_body_bytes" && (value === 0 || value > 2097152)) {
-          problem(t("requestBodyLimitOutOfRange"), name);
-        }
-        if (value === 0 || (key.endsWith("_secs") && value > 4294967295)) {
-          if (panel) panel.open = true;
-          problem(t(value === 0 ? "positiveValueOrBlank" : "tenantRequestSecondsOutOfRange"), name);
-        }
-        return value == null ? [] : [[key, value]];
-      }));
-      const limits = collect(tenantRequestFields);
-      const modelLimits = names.map((model, index) => [model, collect(modelRequestFields, "_" + index, panels[index])])
+      const limits = readRequestLimits(values, tenantRequestLimitFields);
+      const modelLimits = names.map((model, index) => [model, readRequestLimits(values, modelRequestLimitFields, "_" + index, panels[index])])
         .filter(([, settings]) => Object.keys(settings).length);
       if (modelLimits.length) limits.models = Object.fromEntries(modelLimits);
       const next = clone();
       if (Object.keys(limits).length) next.access.tenants[tenant].request_limits = limits;
       else delete next.access.tenants[tenant].request_limits;
+      await ctx.commitDraft(next);
+    });
+  }
+
+  function editTenantSourceNetworks(tenant, settings) {
+    ctx.drawer(t("editTenantSourceNetworks"), [field("allowed_source_cidrs", t("allowedSourceCidrs"), {
+      value: (settings.allowed_source_cidrs || []).join(", "), placeholder: "192.0.2.0/24, 2001:db8::/32",
+      help: t("tenantSourceNetworksHelp"),
+    })], async (form) => {
+      const next = clone();
+      const target = next.access.tenants[tenant];
+      const cidrs = readSourceNetworks(read(form));
+      if (cidrs.length) target.allowed_source_cidrs = cidrs;
+      else delete target.allowed_source_cidrs;
       await ctx.commitDraft(next);
     });
   }
@@ -1036,6 +1731,39 @@ export function resourcePages(ctx) {
         if (members.length) problem(t("tenantHasClients"));
         delete next.access.tenants[tenant];
       }), "danger") : null)));
+    const activeTenant = ctx.active.config.access?.tenants?.[tenant];
+    view.main.append(card(null, cardHead(t("tenantSourceNetworks"), edit
+      ? button(t("editTenantSourceNetworks"), () => editTenantSourceNetworks(tenant, settings)) : null), metrics([
+      [t("activeValue"), activeTenant ? sourceNetworksLabel(activeTenant.allowed_source_cidrs) : t("trafficUnpublished")],
+      [t("draftValue"), sourceNetworksLabel(settings.allowed_source_cidrs)],
+    ])));
+    view.main.append(card(null, cardHead(t("archiveMode"), edit ? button(t("editArchiveMode"), () => {
+      ctx.drawer(t("editArchiveMode"), [archiveModeField(settings.archive_metadata_only, "tenantArchiveModeHelp")], async (form) => {
+        const next = clone();
+        const target = next.access.tenants[tenant];
+        if (read(form).get("archive_metadata_only") === "enabled") target.archive_metadata_only = true;
+        else delete target.archive_metadata_only;
+        await ctx.commitDraft(next);
+      });
+    }) : null), metrics([
+      [t("activeValue"), activeTenant ? archiveMode(activeTenant.archive_metadata_only) : t("trafficUnpublished")],
+      [t("draftValue"), archiveMode(settings.archive_metadata_only)],
+    ])));
+    const activeModels = new Set(models(ctx.active.config));
+    const draftModels = new Set(models(ctx.draft));
+    const modelRows = [...new Set([...draftModels, ...(settings.suspended_models || [])])].sort().map((model) => {
+      const paused = settings.suspended_models?.includes(model);
+      const publishedStatus = !activeTenant || !activeModels.has(model) ? "trafficUnpublished"
+        : activeTenant.suspended ? "trafficTenantPaused"
+          : globallyPaused(ctx.active.config, model) ? "trafficGlobalModelPaused"
+          : activeTenant.suspended_models?.includes(model) ? "trafficPaused" : "trafficEnabled";
+      const draftStatus = settings.suspended ? "trafficTenantPaused"
+        : globallyPaused(ctx.draft, model) ? "trafficGlobalModelPaused" : paused ? "trafficPaused" : "trafficEnabled";
+      return [model, trafficStatus(publishedStatus, draftStatus),
+        edit ? toggleTraffic(paused, (next) => next.access.tenants[tenant], model) : null];
+    });
+    if (modelRows.length) view.main.append(listFilter(t("tenantModelAccess"),
+      [t("model"), t("trafficAccess"), t("actions")], modelRows));
     const traffic = settings.traffic_limits || {};
     const perModel = Object.entries(settings.model_traffic_limits || {});
     const liveTraffic = button(t("viewTenantTraffic"), () => tenantTrafficStatus(tenant));
@@ -1053,8 +1781,8 @@ export function resourcePages(ctx) {
     const requestRows = [[t("allModels"), requestLimits], ...Object.entries(requestLimits.models || {})];
     view.main.append(card(null, cardHead(t("tenantRequestLimits"),
       edit ? button(t("editTenantRequestLimits"), () => tenantRequestEditor(tenant)) : null),
-      grid([t("scope"), ...tenantRequestFields.map(([, label]) => t(label))],
-        requestRows.map(([scope, limits]) => [scope, ...tenantRequestFields.map(([key]) =>
+      grid([t("scope"), ...tenantRequestLimitFields.map(([, label]) => t(label))],
+        requestRows.map(([scope, limits]) => [scope, ...tenantRequestLimitFields.map(([key]) =>
           limits[key] == null ? t("notSet") : formatNumber(limits[key]))]))));
     const checkStatus = button(t("viewActiveQuotas"), () => quotaStatus(tenant));
     checkStatus.disabled = !Object.hasOwn(ctx.active.config.access?.tenants || {}, tenant);
@@ -1062,11 +1790,13 @@ export function resourcePages(ctx) {
     overview.disabled = checkStatus.disabled;
     const upstreams = settings.model_upstreams || {};
     const allowed = settings.model_protocols || {};
+    const modes = settings.model_generation_modes || {};
     const priorities = settings.model_upstream_priorities || {};
-    const restrictedModels = [...new Set([...Object.keys(upstreams), ...Object.keys(allowed), ...Object.keys(priorities)])].sort();
+    const restrictedModels = [...new Set([...Object.keys(upstreams), ...Object.keys(allowed), ...Object.keys(modes), ...Object.keys(priorities)])].sort();
     const routes = restrictedModels.map((model) => [
       model,
       Object.hasOwn(allowed, model) ? list(allowed[model].map((protocol) => words(protocols, protocol))) : t("all"),
+      generationModeName(Object.hasOwn(modes, model) ? modes[model] : ""),
       Object.hasOwn(upstreams, model) ? list(upstreams[model]) : t("all"),
       Object.hasOwn(priorities, model) ? box("stack", ...Object.entries(priorities[model]).sort(([, a], [, b]) => a - b)
         .map(([name, priority]) => el("div", `${name === "default" ? t("defaultInstance") : name} · ${t("upstreamPriorityValue", {priority: formatNumber(priority)})}`)))
@@ -1074,7 +1804,7 @@ export function resourcePages(ctx) {
     ]);
     view.main.append(card(null, cardHead(t("tenantRouting"),
       edit ? button(t("editTenantRouting"), () => tenantRoutingEditor(tenant)) : null),
-      grid([t("model"), t("allowedModelProtocols"), t("allowedUpstreams"), t("tenantUpstreamPriorities")], routes, t("tenantRoutingUnrestricted"))));
+      grid([t("model"), t("allowedModelProtocols"), t("generationMode"), t("allowedUpstreams"), t("tenantUpstreamPriorities")], routes, t("tenantRoutingUnrestricted"))));
     view.main.append(card(null, cardHead(t("quotaRules"), overview, checkStatus, edit ? button(t("addQuota"), () => quotaEditor(tenant, {}, undefined), "primary") : null),
       grid([t("rule"), t("limit"), t("period"), t("scope"), t("handling"), t("actions")], rules.map((rule, index) => [
         rule.name || t("numberedRule", {number: index + 1}),
@@ -1159,8 +1889,8 @@ export function resourcePages(ctx) {
     }, {label: t("queryUsage")});
   }
 
-  function quotaOverviewRows(buckets) {
-    return buckets.map(({name, mode, aggregation, clients, models: scopedModels, limits, status}) => {
+  function quotaOverviewRows(tenant, revision, buckets) {
+    return buckets.map(({name, mode, aggregation, clients, models: scopedModels, limits, status}, index) => {
       const dimensions = [
         [t("requests"), limits.requests, status.requests_used, status.requests_reserved, formatNumber],
         [tokenCategoryName(limits.token_category), limits.tokens, status.tokens_used, status.tokens_reserved, formatNumber],
@@ -1176,7 +1906,11 @@ export function resourcePages(ctx) {
         box("stack", ...dimensions.map(([dimension, limit, used, reserved, format]) => el("span",
           t("quotaBalance", {dimension, used: format(used), reserved: format(reserved), limit: format(limit)})))),
         box("stack", tag(t(label), status.exceeded ? "bad" : near ? "warn" : "ok"),
-          el("small", `${status.window_start} → ${status.window_end}`)),
+          el("small", `${status.window_start} → ${status.window_end}`),
+          button(t("viewQuotaReservations"), () => {
+            ctx.closeDrawer();
+            quotaReservations(tenant, revision, index, buckets[index]);
+          }, "text-button")),
       ];
     });
   }
@@ -1202,7 +1936,7 @@ export function resourcePages(ctx) {
         nextOffset = page.next_offset;
         buckets = more ? buckets.concat(page.buckets) : page.buckets;
         result.replaceChildren(box("actions", tag(t("activeRevisionNumber", {revision}))),
-          grid([t("rule"), t("scope"), t("limit"), t("status")], quotaOverviewRows(buckets), t("noMatchingQuotas")));
+          grid([t("rule"), t("scope"), t("limit"), t("status")], quotaOverviewRows(tenant, revision, buckets), t("noMatchingQuotas")));
         if (nextOffset != null) {
           result.append(box("actions", button(t("loadMore"), async (event) => {
             const control = event.currentTarget;
@@ -1221,12 +1955,82 @@ export function resourcePages(ctx) {
       {label: t("refresh"), onRender(form) { form.requestSubmit(); }});
   }
 
+  function quotaReservations(tenant, revision, bucket, entry) {
+    const {name, status, clients, models, limits} = entry;
+    const result = box("stack");
+    const states = {awaiting_dispatch: "quotaAwaitingDispatch", awaiting_settlement: "quotaAwaitingSettlement",
+      usage_unverified: "quotaUsageUnverified"};
+    const scope = new URLSearchParams({tenant, revision, bucket, window_start: status.window_start});
+    const canRelease = ctx.can("owner");
+    const release = (row) => {
+      ctx.closeDrawer();
+      ctx.drawer(t("releaseQuotaReservation"), [
+        metrics([[t("tenant"), tenant], [t("requestId"), row.request_id], [t("client"), row.client], [t("model"), row.model]]),
+        el("p", t("releaseQuotaReservationHelp"), "muted"),
+        field("reason", t("quotaReleaseReason"), {required: true}),
+      ], async (form) => {
+        const reason = read(form).get("reason").trim();
+        if (!reason || [...reason].length > 500) problem(t("quotaReleaseReasonRequired"), "reason");
+        await ctx.api(`/quotas/reservations/${encodeURIComponent(row.request_id)}/release`, {method: "POST", data: {tenant, reason}});
+        ctx.closeDrawer();
+        ctx.notify(t("quotaReservationReleased"));
+        quotaReservations(tenant, revision, bucket, entry);
+      }, {label: t("confirmQuotaReservationRelease")});
+    };
+    let after;
+    let reservations = [];
+    let loading = false;
+    async function load(form, feedback, more) {
+      if (loading) return;
+      loading = true;
+      try {
+        const query = new URLSearchParams(scope);
+        if (more) query.set("after", after);
+        const page = await ctx.api("/quotas/reservations?" + query);
+        if (!form.isConnected) return;
+        after = page.next_after;
+        reservations = more ? reservations.concat(page.reservations) : page.reservations;
+        result.replaceChildren(grid([t("requestId"), t("client"), t("model"), t("quotaAdmissionDay"), t("status"),
+          ...(limits.requests == null ? [] : [t("quotaRequestsReserved")]),
+          ...(limits.tokens == null ? [] : [tokenCategoryName(limits.token_category)]),
+          ...(limits.cost_micros == null ? [] : [t("costReserved")]),
+          ...(canRelease ? [t("actions")] : [])], reservations.map((row) => {
+          const id = el(row.log_available ? "a" : "span", row.request_id, "mono");
+          if (row.log_available) id.href = "#requests/" + encodeURIComponent(row.request_id);
+          return [id, row.client, row.model, row.day, t(states[row.state] ?? row.state),
+            ...(limits.requests == null ? [] : [formatNumber(row.requests_reserved)]),
+            ...(limits.tokens == null ? [] : [formatNumber(row.tokens_reserved)]),
+            ...(limits.cost_micros == null ? [] : [row.cost_reserved == null ? "—" : `${row.currency} ${row.cost_reserved}`]),
+            ...(canRelease ? [row.state === "usage_unverified" ? button(t("releaseQuotaReservation"), () => release(row), "text-button") : null] : [])];
+        }), t("noQuotaReservations")));
+        if (after) result.append(button(t("loadMore"), async (event) => {
+          const control = event.currentTarget;
+          control.disabled = true;
+          try { await load(form, feedback, true); }
+          catch (error) { if (form.isConnected) ctx.notify(error.message, true, feedback); }
+          finally { control.disabled = false; }
+        }));
+      } finally {
+        loading = false;
+      }
+    }
+    ctx.drawer(t("quotaReservationsFor", {name: name || t("numberedRule", {number: status.rule + 1})}), [
+      metrics([[t("tenant"), tenant], [t("periodUtc"), `${status.window_start} → ${status.window_end}`],
+        [t("client"), list(clients)], [t("model"), list(models)]]), result,
+    ], (form, feedback) => load(form, feedback, false), {
+      label: t("refresh"), onRender(form) { form.requestSubmit(); },
+      secondary: [[t("quotaOverview"), () => { ctx.closeDrawer(); tenantQuotaOverview(tenant); }]],
+    });
+  }
+
   function priceEditor(model, tenant, value) {
     ctx.drawer(tenant ? t("editTenantModelPrice", {model, tenant}) : t("editModelPrice", {model}), [
       el("p", t("priceUnitHelp"), "muted"),
       field("currency", t("currency"), {value: value.currency || "CNY", required: true, pattern: "[A-Z]{3}"}),
       field("input", t("inputPrice"), {value: amount(value.input_micros_per_million), required: true}),
       field("cached", t("cachedInputPrice"), {value: amount(value.cached_input_micros_per_million), help: t("cachedInputPriceHelp")}),
+      field("cache_write", t("cacheWriteInputPrice"), {value: amount(value.cache_write_input_micros_per_million), help: t("cacheWriteInputPriceHelp")}),
+      field("cache_write_1h", t("cacheWrite1hInputPrice"), {value: amount(value.cache_write_1h_input_micros_per_million), help: t("cacheWrite1hInputPriceHelp")}),
       field("output", t("outputPrice"), {value: amount(value.output_micros_per_million), required: true}),
     ], async (form) => {
       const input = read(form);
@@ -1238,6 +2042,8 @@ export function resourcePages(ctx) {
       Object.defineProperty(prices, model, {enumerable: true, configurable: true, writable: true, value: {
         currency: input.get("currency"), input_micros_per_million: micros(input.get("input")),
         cached_input_micros_per_million: micros(input.get("cached")), output_micros_per_million: micros(input.get("output")),
+        cache_write_input_micros_per_million: micros(input.get("cache_write")) ?? undefined,
+        cache_write_1h_input_micros_per_million: micros(input.get("cache_write_1h")) ?? undefined,
       }});
       await ctx.commitDraft(next);
     });
@@ -1255,13 +2061,16 @@ export function resourcePages(ctx) {
     view.main.append(box("toolbar", scope));
     const defaults = ctx.draft.access?.model_prices || {};
     const scoped = tenant ? ctx.draft.access.tenants[tenant].model_prices || {} : defaults;
-    view.main.append(listFilter(t("pricesPerMillion"), [t("model"), t("currency"), t("input"), t("cacheHitInput"), t("output"), t("pricingSource"), t("actions")],
+    view.main.append(listFilter(t("pricesPerMillion"), [t("model"), t("currency"), t("input"), t("cacheHitInput"), t("output"),
+      t("inputCacheWrite"), t("inputCacheWrite1h"), t("pricingSource"), t("actions")],
       [...new Set([...models(ctx.draft), ...Object.keys(defaults), ...Object.keys(scoped)])].sort().map((model) => {
         const own = priceAt(scoped, model);
         const price = own || priceAt(defaults, model);
         return [model, price?.currency, price ? amount(price.input_micros_per_million) : null,
           price ? price.cached_input_micros_per_million == null ? t("sameAsInput") : amount(price.cached_input_micros_per_million) : null,
           price ? amount(price.output_micros_per_million) : null,
+          price ? amount(price.cache_write_input_micros_per_million ?? price.input_micros_per_million) : null,
+          price ? amount(price.cache_write_1h_input_micros_per_million ?? price.cache_write_input_micros_per_million ?? price.input_micros_per_million) : null,
           price ? t(tenant && own ? "tenantPricingOverride" : "defaultPricing") : null,
           ctx.can("editor") ? box("actions",
             button(t(own ? "editPrice" : tenant ? "setTenantPrice" : "setPrice"), () => priceEditor(model, tenant, price || {}), "text-button"),
@@ -1272,5 +2081,5 @@ export function resourcePages(ctx) {
               }), "text-button") : null) : null];
       })));
   }
-  return {upstreams, clients, tenants, prices};
+  return {upstreams, clients, tenants, prices, draftPolicyAction};
 }

@@ -1,7 +1,7 @@
-import {$, el, box, button, tag, card, grid, amount, encode, parse, utcDateTime} from "/admin/components.js";
-import {t, locale, languages, setLocale, endpointName, formatList, formatNumber, tokenCategoryName} from "/admin/i18n.js";
+import {$, el, box, button, tag, card, cardHead, grid, amount, encode, parse, utcDateTime} from "/admin/components.js";
+import {t, locale, languages, setLocale, endpointName, formatList, formatNumber, tokenCategoryName, generationModeName} from "/admin/i18n.js";
 import {resourcePages} from "/admin/resources.js";
-import {operationPages} from "/admin/operations.js";
+import {nodeRollout, operationPages} from "/admin/operations.js";
 
 let session;
 let active;
@@ -9,7 +9,6 @@ let draft;
 let verified;
 let nodes;
 let pageRun = 0;
-let editing = false;
 
 const context = {
   get active() { return active; },
@@ -28,8 +27,8 @@ const context = {
   async refreshNodes() {
     const original = session;
     const r = await api("/nodes");
-    if (session !== original) return r;
-    nodes = r.nodes;
+    if (session !== original || r.sampled_at_ms < nodes?.sampled_at_ms) return r;
+    nodes = r;
     paintHeader();
     return r;
   },
@@ -64,9 +63,10 @@ function paintHeader() {
   $("revision-status").textContent = active ? t("activeRevisionNumber", {revision: active.revision}) : "";
   $("draft-status").hidden = !context.changed;
   $("draft-status").textContent = context.changed ? t("unpublishedChanges") : "";
-  const total = nodes?.length ?? 0;
-  const ready = nodes?.filter((node) => node.online && node.revision === active?.revision && !node.blocked_revision).length ?? 0;
-  $("node-status").textContent = total ? t("nodesSynced", {ready, total}) : nodes === null ? t("nodeStatusUnavailable") : "";
+  const total = nodes?.nodes.length ?? 0;
+  const ready = nodes?.nodes.filter((node) => node.config_status === "applied").length ?? 0;
+  $("node-status").textContent = total ? t("nodesSynced", {ready, total, revision: nodes.published_revision})
+    : nodes === null ? t("nodeStatusUnavailable") : "";
 }
 
 function refreshNodeStatus() {
@@ -95,7 +95,10 @@ async function request(path, {method = "GET", data, signal} = {}) {
   const body = await response.json().catch(() => ({}));
   const messages = {400: "invalidRequest", 401: "invalidAdminKey", 403: "forbidden", 404: "resourceNotFound",
     409: "revisionConflict", 503: "serviceUnavailable"};
-  const key = body.error?.code === "duplicate_operator" ? "duplicateOperator" : messages[response.status];
+  const errorKeys = {duplicate_operator: "duplicateOperator", quota_window_changed: "quotaWindowChanged",
+    quota_reservation_not_releasable: "quotaReservationNotReleasable"};
+  const code = body.error?.code;
+  const key = Object.hasOwn(errorKeys, code) ? errorKeys[code] : messages[response.status];
   const detail = body.error?.message || body.message;
   const summary = key ? t(key) : t("requestFailed", {status: response.status});
   const error = new Error(detail && (!key || response.status === 400) ? `${summary} ${detail}` : summary);
@@ -114,14 +117,12 @@ function closeDrawer() {
 $("editor").addEventListener("close", () => {
   if (!$("editor").open) {
     $("editor-content").replaceChildren();
-    editing = false;
   }
 });
 $("close-editor").addEventListener("click", closeDrawer);
 
 function drawer(title, controls, submit, {label = t("saveDraft"), secondary = [], onRender} = {}) {
-  if (editing) return;
-  editing = true;
+  if ($("editor").open) return;
   const form = el("form");
   const feedback = el("div", "", "notice");
   feedback.setAttribute("role", "status");
@@ -191,6 +192,10 @@ function changes(prior, edit) {
   const sources = (config) => index(config.upstream ? [config.upstream] : config.upstreams);
   const groups = [
     [t("upstreamInstances"), sources(prior), sources(edit)],
+    [t("modelRouting"), {[t("modelRouting")]: {suspended_models: prior.suspended_models, session_affinity_models: prior.session_affinity_models}},
+      {[t("modelRouting")]: {suspended_models: edit.suspended_models, session_affinity_models: edit.session_affinity_models}}],
+    [t("globalModelTrafficLimits"), prior.model_traffic_limits, edit.model_traffic_limits],
+    [t("publicModelRequestLimits"), prior.model_request_limits, edit.model_request_limits],
     [t("client"), index(prior.access?.clients), index(edit.access?.clients)],
     [t("tenantsAndQuotas"), prior.access?.tenants, edit.access?.tenants],
     [t("modelPricing"), prior.access?.model_prices, edit.access?.model_prices],
@@ -208,6 +213,7 @@ function changes(prior, edit) {
     isolate_model_failures: t("isolateModelFailures"),
     fallback_on_rate_limit: t("fallbackOnRateLimit"),
     retry_after_max_secs: t("retryAfterLimit"),
+    retry_after_by_model: t("retryAfterScope"),
     api_key_env: t("credentialEnvironmentVariable"), credential_id: t("credentialReference"), without_credential: t("explicitlyDisableCredential"), protocols: t("protocol"), timeout_secs: t("requestTimeout"),
     rotation_api_key_env: t("rotationCredential"), rotation_credential_id: t("rotationCredential"),
     primary_key_expires_at: t("primaryKeyExpiresAt"), rotation_key_expires_at: t("rotationKeyExpiresAt"),
@@ -215,16 +221,27 @@ function changes(prior, edit) {
     traffic_scope: t("trafficLimitScope"),
     traffic_limits: t("tenantTrafficLimits"),
     model_traffic_limits: t("tenantModelTrafficLimits"),
+    provider_model_traffic_limits: t("providerModelTrafficLimits"),
     request_limits: t("tenantRequestLimits"),
+    allowed_source_cidrs: t("allowedSourceCidrs"),
     model_prices: t("tenantPricingOverride"),
     max_request_body_bytes: t("requestBodyBytesLimit"), max_output_tokens: t("requestOutputTokenLimit"),
+    max_request_upload_secs: t("requestUploadLimit"), max_upstream_attempts: t("upstreamAttemptLimit"),
+    max_stream_output_idle_secs: t("streamOutputIdleLimit"), max_stream_response_bytes: t("streamResponseBytesLimit"),
     model_output_limits: t("modelOutputLimits"),
+    max_json_duration_secs: t("jsonDurationLimit"),
+    max_json_response_bytes: t("jsonResponseBytesLimit"),
+    model_json_response_limits: t("modelJsonResponseLimits"),
+    model_json_duration_limits: t("modelJsonDurationLimits"),
     max_stream_duration_secs: t("streamDurationLimit"),
     model_stream_duration_limits: t("modelStreamDurationLimits"),
     max_stream_first_output_secs: t("streamFirstOutputLimit"),
     model_stream_first_output_limits: t("modelStreamFirstOutputLimits"),
     model_traffic: t("modelTrafficPolicies"),
     model_protocols: t("tenantModelProtocols"),
+    suspended_models: t("pausedModels"),
+    session_affinity_models: t("sessionAffinity"),
+    model_generation_modes: t("modelGenerationModes"),
     model_upstreams: t("allowedUpstreams"),
     model_upstream_priorities: t("tenantUpstreamPriorities"),
     quotas: t("quotaRules"), input_micros_per_million: t("inputPricePerMillion"),
@@ -234,6 +251,7 @@ function changes(prior, edit) {
   const rows = [];
   const display = (value, key) => {
     if (key === "isolate_model_failures" || key === "fallback_on_rate_limit") return t(value ? "enabled" : "disabled");
+    if (key === "retry_after_by_model") return t(value ? "providerModelId" : "retryAfterInstanceScope");
     if (key === "suspended") return t(value ? "trafficPaused" : "trafficEnabled");
     if (key === "traffic_scope") return t(value === "cluster" ? "trafficScopeCluster" : "trafficScopeNode");
     if (key === "weight") return formatNumber(value ?? 1);
@@ -243,7 +261,7 @@ function changes(prior, edit) {
       `${t("requestsPerSecond")} · ${value.requests_per_second ?? t("unlimited")}`,
       `${t("concurrencyLimit")} · ${value.max_concurrent_requests ?? t("unlimited")}`,
     ].join("\n");
-    if (key === "model_traffic_limits") return Object.entries(value).map(([model, limits]) =>
+    if (key === "model_traffic_limits" || key === "provider_model_traffic_limits") return Object.entries(value).map(([model, limits]) =>
       `${model}\n${display(limits, "traffic_limits")}`).join("\n");
     if (key === "request_limits") {
       const {models, ...defaults} = value;
@@ -261,12 +279,18 @@ function changes(prior, edit) {
       ).join("\n")}`).join("\n");
     if (key === "model_protocols") return Object.entries(value).map(([model, names]) =>
       `${model} · ${formatList(names.map(endpointName))}`).join("\n");
+    if (key === "model_generation_modes") return Object.entries(value).map(([model, mode]) =>
+      t("modelGenerationModeSummary", {model, mode: generationModeName(mode)})).join("\n");
     if (key === "model_priorities") return Object.entries(value).map(([model, priority]) =>
       `${model} · ${t("upstreamPriorityValue", {priority: formatNumber(priority)})}`).join("\n");
     if (key === "model_weights") return Object.entries(value).map(([model, weight]) =>
       `${model} · ${t("upstreamWeightValue", {weight: formatNumber(weight)})}`).join("\n");
     if (key === "model_stream_duration_limits") return Object.entries(value).map(([model, seconds]) =>
       t("modelStreamDurationSummary", {model, seconds: formatNumber(seconds)})).join("\n");
+    if (key === "model_json_duration_limits") return Object.entries(value).map(([model, seconds]) =>
+      t("modelJsonDurationSummary", {model, seconds: formatNumber(seconds)})).join("\n");
+    if (key === "model_json_response_limits") return Object.entries(value).map(([model, count]) =>
+      `${model} · ${t("jsonResponseBytesSummary", {count: formatNumber(count)})}`).join("\n");
     if (key === "model_stream_first_output_limits") return Object.entries(value).map(([model, seconds]) =>
       t("modelStreamFirstOutputSummary", {model, seconds: formatNumber(seconds)})).join("\n");
     if (key === "quotas") return value.map((rule, index) => [
@@ -314,7 +338,7 @@ async function release(view) {
       verified = null;
       nodes = undefined;
       paintHeader();
-      refreshNodeStatus();
+      if (!view.current()) refreshNodeStatus();
       notify(t("publishedRevision", {revision: result.revision}));
       await navigate();
     } catch (error) {
@@ -354,9 +378,30 @@ async function release(view) {
     notify(t("draftDiscarded"));
   }, {label: t("confirmDiscardDraft")}));
   reset.disabled = !context.changed;
-  view.heading(t("releasesAndHistory"), refresh, ...(context.can("editor") ? [reset, validate, publish] : []));
+  view.heading(t("releasesAndHistory"), refresh, ...(context.can("editor") ? [draftPolicyAction(), reset, validate, publish] : []));
   view.main.append(card(t("pendingChanges"), grid([t("resource"), t("name"), t("field"), t("currentValue"), t("draftValue")],
     changes(active.config, draft), t("noPendingChanges"))));
+  const rollout = box("stack", el("p", t("loadingRollout"), "muted"));
+  let poll;
+  const loadRollout = async () => {
+    clearTimeout(poll);
+    refreshRollout.disabled = true;
+    try {
+      const snapshot = await context.refreshNodes();
+      if (!view.current()) return;
+      rollout.replaceChildren(nodeRollout(snapshot));
+      if (snapshot.nodes.some((node) => node.config_status === "pending")) {
+        poll = setTimeout(() => { if (view.current()) void loadRollout(); }, 2000);
+      }
+    } catch (error) {
+      if (view.current()) rollout.replaceChildren(el("p", error.message, "notice"));
+    } finally {
+      refreshRollout.disabled = false;
+    }
+  };
+  const refreshRollout = button(t("refreshRollout"), loadRollout);
+  view.main.append(card(null, cardHead(t("configurationRollout"), refreshRollout), rollout));
+  void loadRollout();
   const {revisions} = await api("/config/revisions");
   if (!view.current()) return;
   view.main.append(card(t("revisionHistory"), grid([t("revision"), t("time"), t("source"), t("actions")], revisions.map((revision) => [
@@ -383,7 +428,8 @@ async function release(view) {
   ]))));
 }
 
-const pages = {...resourcePages(context), ...operationPages(context), release};
+const {draftPolicyAction, ...resourceViews} = resourcePages(context);
+const pages = {...resourceViews, ...operationPages(context), release};
 
 const filterSelector = ".filters :is(input, select)[name]";
 

@@ -2,6 +2,7 @@ mod access;
 mod api;
 mod archive;
 mod cluster_traffic;
+mod network;
 mod observe;
 mod quota;
 mod recovery;
@@ -13,20 +14,24 @@ mod upstream;
 mod usage;
 
 pub use access::{
-    AccessControl, ClientAccess, ClientSuspension, ModelTrafficPolicy, TenantRequestLimits,
+    AccessControl, ClientAccess, ClientSuspension, GenerationMode, ModelRequestLimits,
+    ModelTrafficPolicy, TenantRequestLimits,
 };
-pub use cluster_traffic::{ClusterAdmission, ClusterTrafficStore, CLUSTER_LEASE_SECONDS};
+pub use cluster_traffic::{
+    ClusterAdmission, ClusterTrafficStore, UpstreamClusterAdmission, CLUSTER_LEASE_SECONDS,
+};
+pub use network::{AllowedSourceNetworks, TrustedProxies};
 pub use observe::{
     ArchiveConfig, ArchivedExchange, Observer, PersistenceMetrics, PersistenceSinks,
 };
 pub use quota::{
-    ModelPrice, QuotaAggregation, QuotaMode, QuotaPeriod, QuotaReservation, QuotaRule, QuotaUsage,
-    TenantAccess, TokenCategory,
+    ModelPrice, QuotaAggregation, QuotaBlock, QuotaDenial, QuotaMode, QuotaPeriod,
+    QuotaReservation, QuotaRule, QuotaUsage, TenantAccess, TokenCategory,
 };
 pub use recovery::{PendingWrite, RecoverySpool};
 pub use resilience::ResiliencePolicy;
 pub use routing::{UpstreamInstance, UpstreamPool};
-pub use traffic::{ClientLimits, TrafficDenied, TrafficRegistry};
+pub use traffic::{ClientLimits, TrafficDenied, TrafficRegistry, TrafficRejection};
 pub use upstream::{Protocol, Upstream};
 
 pub fn app() -> axum::Router {
@@ -39,10 +44,9 @@ pub fn app_with_upstream(upstream: Upstream) -> axum::Router {
 }
 
 pub fn app_with_access(upstream: Upstream, access: AccessControl) -> axum::Router {
-    app().merge(api::protected_upstream_routes(
-        UpstreamPool::single(upstream),
-        access,
-    ))
+    let pool = UpstreamPool::single(upstream);
+    let access = std::sync::Arc::new(access.with_upstream_routes(&pool));
+    app().merge(api::protected_upstream_routes(pool, access))
 }
 
 pub fn observed_app(upstream: Upstream, access: AccessControl, observer: Observer) -> axum::Router {
@@ -50,9 +54,22 @@ pub fn observed_app(upstream: Upstream, access: AccessControl, observer: Observe
 }
 
 pub fn routed_app(pool: UpstreamPool, access: AccessControl, observer: Observer) -> axum::Router {
-    app().merge(api::protected_upstream_routes(pool, access).route_layer(
-        axum::middleware::from_fn_with_state(observer, observe::request),
-    ))
+    routed_app_with_access(pool, access, observer).0
+}
+
+/// Returns the authenticated router and the same compiled policies it uses for dispatch.
+pub fn routed_app_with_access(
+    pool: UpstreamPool,
+    access: AccessControl,
+    observer: Observer,
+) -> (axum::Router, std::sync::Arc<AccessControl>) {
+    let access = std::sync::Arc::new(access.with_upstream_routes(&pool));
+    let router = app().merge(
+        api::protected_upstream_routes(pool, access.clone()).route_layer(
+            axum::middleware::from_fn_with_state(observer, observe::request),
+        ),
+    );
+    (router, access)
 }
 
 #[cfg(test)]

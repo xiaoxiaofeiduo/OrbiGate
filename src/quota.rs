@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc};
+use std::{borrow::Cow, collections::BTreeMap, num::NonZeroU64, sync::Arc};
 
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,49 @@ pub struct ModelPrice {
     pub input_micros_per_million: u64,
     pub output_micros_per_million: u64,
     pub cached_input_micros_per_million: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_micros_per_million: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_input_micros_per_million: Option<u64>,
+}
+
+impl ModelPrice {
+    pub(crate) fn for_protocol(&self, protocol: crate::Protocol) -> Cow<'_, Self> {
+        if protocol == crate::Protocol::Messages
+            || (self.cache_write_input_micros_per_million.is_none()
+                && self.cache_write_1h_input_micros_per_million.is_none())
+        {
+            return Cow::Borrowed(self);
+        }
+        Cow::Owned(Self {
+            cache_write_input_micros_per_million: None,
+            cache_write_1h_input_micros_per_million: None,
+            ..self.clone()
+        })
+    }
+}
+
+#[derive(Deserialize)]
+pub struct QuotaDenial {
+    pub retry_after_seconds: u64,
+    pub rules: Vec<QuotaBlock>,
+}
+
+#[derive(Deserialize)]
+pub struct QuotaBlock {
+    pub rule: usize,
+    pub retry_after_seconds: u64,
+    #[serde(default)]
+    pub balance: Option<serde_json::Value>,
+}
+
+impl QuotaDenial {
+    fn without_rules(retry_after_seconds: u64) -> Self {
+        Self {
+            retry_after_seconds,
+            rules: Vec::new(),
+        }
+    }
 }
 
 pub trait QuotaUsage: Send + Sync {
@@ -154,6 +197,22 @@ pub trait QuotaUsage: Send + Sync {
         self.retry_after(tenant, client, model, rules)
     }
 
+    /// Return the matched rule positions along with the retry interval when available.
+    fn denial_at_revision<'a>(
+        &'a self,
+        tenant: &'a str,
+        client: &'a str,
+        model: &'a str,
+        rules: &'a [QuotaRule],
+        revision: i64,
+    ) -> BoxFuture<'a, Result<Option<QuotaDenial>, ()>> {
+        Box::pin(async move {
+            self.retry_after_at_revision(tenant, client, model, rules, revision)
+                .await
+                .map(|denial| denial.map(QuotaDenial::without_rules))
+        })
+    }
+
     /// Whether a request without local enforcement must wait for a newer quota policy.
     fn needs_newer_policy<'a>(
         &'a self,
@@ -169,6 +228,17 @@ pub trait QuotaUsage: Send + Sync {
         _request: QuotaReservation<'a>,
     ) -> BoxFuture<'a, Result<Option<u64>, ()>> {
         Box::pin(async { Err(()) })
+    }
+
+    fn reserve_with_denial<'a>(
+        &'a self,
+        request: QuotaReservation<'a>,
+    ) -> BoxFuture<'a, Result<Option<QuotaDenial>, ()>> {
+        Box::pin(async move {
+            self.reserve(request)
+                .await
+                .map(|denial| denial.map(QuotaDenial::without_rules))
+        })
     }
 
     /// Confirm the reservation before forwarding the first attempt.
@@ -227,14 +297,14 @@ impl TenantAccess {
         self.rules.iter().any(|rule| rule.enforces(client, model))
     }
 
-    pub(crate) async fn retry_after(
+    pub(crate) async fn denial(
         &self,
         client: &str,
         model: &str,
         revision: i64,
-    ) -> Result<Option<u64>, ()> {
+    ) -> Result<Option<QuotaDenial>, ()> {
         self.usage
-            .retry_after_at_revision(&self.name, client, model, &self.rules, revision)
+            .denial_at_revision(&self.name, client, model, &self.rules, revision)
             .await
     }
 }

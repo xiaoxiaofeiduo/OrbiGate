@@ -129,6 +129,12 @@ pre { margin: 9px 0 0; padding: 11px; background: #f4f6f9; border-radius: 6px; w
 .token-0 { background: #0958d9; }
 .token-1 { background: #91caff; }
 .token-2 { background: #546981; }
+.token-3 { background: #2f7c72; }
+.usage-trend-toolbar { display: flex; align-items: end; flex-wrap: wrap; gap: 8px 20px; }
+.usage-trend { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 2px; height: 130px; margin-top: 12px; border-bottom: 1px solid var(--input-line); }
+.usage-trend-column { display: flex; align-items: end; }
+.usage-trend-bar { width: 100%; border-radius: 3px 3px 0 0; background: var(--primary); }
+.usage-trend-dates { display: flex; justify-content: space-between; margin: 3px 0 12px; }
 .diff-value { max-width: 430px; font-family: var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; }
 @media (max-width: 1000px) { body { grid-template-columns: 185px minmax(0, 1fr); } }
 @media (max-width: 680px) {

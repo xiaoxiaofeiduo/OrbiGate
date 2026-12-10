@@ -1,7 +1,8 @@
 """Run the management console browser flow against an isolated PostgreSQL test database."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, suppress
+from http.client import HTTPConnection
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import socket
 import subprocess
 from tempfile import TemporaryDirectory
 from threading import Event, Thread
+from time import sleep
 
 from benchmark_gateway import CASES, Fixture, MODEL, Upstream
 from verify_ha import ADMIN_KEY, CLIENT_KEY, eventually, request
@@ -19,17 +21,32 @@ BROWSER_TEST = Path(__file__).with_name("console-browser") / "verify.mjs"
 
 
 class ConsoleUpstream(Upstream):
+    def json_reply(self, reply, request):
+        if (request.get("messages") or [{}])[0].get("content") == "leave reservation unverified":
+            return {key: value for key, value in reply.items() if key != "usage"}
+        if self.path == "/v1/messages" and request["messages"][0].get("content") == "exercise cache write usage":
+            usage = dict(reply["usage"], cache_creation_input_tokens=3,
+                cache_creation={"ephemeral_5m_input_tokens": 2, "ephemeral_1h_input_tokens": 1})
+            if request["max_tokens"] == 0:
+                return dict(reply, content=[], stop_reason="max_tokens", usage=dict(usage, output_tokens=0))
+            return dict(reply, usage=usage)
+        return reply
+
     def do_POST(self):
         if self.path not in ("/v1/responses/input_tokens", "/v1/messages/count_tokens"):
             return super().do_POST()
         request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-        assert request["model"] == "fixture-provider-model", request
+        fallback = self.path == "/v1/responses/input_tokens" and request["input"] == "exercise archived fallback"
+        expected_models = {"fixture-provider-model", "fixture-backup-model"} if fallback else {"fixture-provider-model"}
+        assert request["model"] in expected_models, request
         status = 200
         retry_after = None
         reply = {"input_tokens": 19}
         if self.path == "/v1/responses/input_tokens":
             reply["object"] = "response.input_tokens"
-            if request["input"] == "exercise active recovery":
+            if fallback and request["model"] == "fixture-provider-model":
+                status, reply = 503, {"error": {"message": "fixture primary unavailable"}}
+            elif request["input"] == "exercise active recovery":
                 self.server.ejected.set()
                 status, reply = 503, {"error": {"message": "fixture unavailable"}}
             elif request["input"] == "exercise upstream rate limit":
@@ -47,6 +64,11 @@ class ConsoleUpstream(Upstream):
             self.send_header("Retry-After", retry_after)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
+        if request.get("input") == "exercise JSON forwarding deadline":
+            sleep(1.5)
+            with suppress(BrokenPipeError, ConnectionResetError):
+                self.wfile.write(body)
+            return
         self.wfile.write(body)
 
 
@@ -84,9 +106,9 @@ def run(binary, database_url, upstream, directory):
     env = dict(os.environ, ORBIGATE_CONFIG=str(config), ORBIGATE_LISTEN=f"127.0.0.1:{gateway_port}",
                ORBIGATE_DATABASE_URL=database_url, ORBIGATE_ADMIN_API_KEY=ADMIN_KEY,
                ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY, ORBIGATE_CREDENTIAL_KEY=token_hex(32),
-               ORBIGATE_NODE_ID="console-test-node", RUST_LOG="warn")
-    for name in ("ORBIGATE_UPSTREAM_API_KEY", "ORBIGATE_NODE_STATE_DIR"):
-        env.pop(name, None)
+               ORBIGATE_NODE_ID="console-test-node", ORBIGATE_NODE_STATE_DIR=str(directory / "node"),
+               RUST_LOG="warn")
+    env.pop("ORBIGATE_UPSTREAM_API_KEY", None)
 
     with subprocess.Popen([str(binary.resolve())], env=env) as gateway:
         try:
@@ -110,11 +132,45 @@ def run(binary, database_url, upstream, directory):
             eventually("request archive", archive_ready)
             subprocess.run(
                 ["node", str(BROWSER_TEST), f"http://127.0.0.1:{admin_port}", request_id, MODEL,
-                 f"http://127.0.0.1:{gateway_port}"],
+                 f"http://127.0.0.1:{gateway_port}", str(directory / "archives" / "orbigate-http")],
                 env=dict(os.environ, ORBIGATE_CONSOLE_TEST_ADMIN=ADMIN_KEY, ORBIGATE_CONSOLE_TEST_CLIENT=CLIENT_KEY),
                 check=True, timeout=90,
             )
             assert upstream.probed.is_set(), "No recovery probe reached the ejected counting endpoint"
+        finally:
+            gateway.terminate()
+            try:
+                gateway.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                gateway.kill()
+                gateway.wait()
+
+    with subprocess.Popen([str(binary.resolve())], env=env) as gateway:
+        try:
+            def strict_revision_active():
+                if gateway.poll() is not None:
+                    raise RuntimeError(f"gateway exited with {gateway.returncode}")
+                status, _, settings = request(admin_port, "/v1/admin/system", key=ADMIN_KEY)
+                return (status == 200 and settings["active"].get("require_current_revision") is True
+                        and settings["active"].get("trusted_proxy_cidrs") == ["127.0.0.1/32"]
+                        and settings["pending"] is None)
+
+            eventually("node settings applied after restart", strict_revision_active)
+            assert request(gateway_port, "/readyz")[0] == 200
+            status, _, active = request(admin_port, "/v1/admin/config", key=ADMIN_KEY)
+            assert status == 200
+            active["config"]["access"]["clients"][0]["allowed_source_cidrs"] = ["192.0.2.0/24"]
+            status, _, _ = request(admin_port, "/v1/admin/config", key=ADMIN_KEY, method="PUT",
+                                   data={"expected_revision": active["revision"], "config": active["config"]})
+            assert status == 200
+            for forwarded, expected in [(None, 403), ("192.0.2.6", 200), ("192.0.2.6, 198.51.100.8", 403)]:
+                headers = {"Authorization": f"Bearer {CLIENT_KEY}"}
+                if forwarded:
+                    headers["X-Forwarded-For"] = forwarded
+                with closing(HTTPConnection("127.0.0.1", gateway_port, timeout=5)) as connection:
+                    connection.request("GET", "/v1/models", headers=headers)
+                    response = connection.getresponse()
+                    assert response.status == expected, (forwarded, response.status)
         finally:
             gateway.terminate()
             try:

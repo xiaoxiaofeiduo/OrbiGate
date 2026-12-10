@@ -12,6 +12,7 @@ use std::{
 
 use axum::{
     body::{to_bytes, Body, Bytes},
+    extract::ConnectInfo,
     http::{header, HeaderMap, Request, StatusCode},
     response::{Redirect, Response},
     routing::post,
@@ -19,9 +20,10 @@ use axum::{
 };
 use futures_util::{stream, StreamExt};
 use orbigate::{
-    app_with_access, app_with_upstream, routed_app, AccessControl, ClientAccess, ClientLimits,
-    ClientSuspension, ModelTrafficPolicy, Observer, Protocol, ResiliencePolicy, Upstream,
-    UpstreamInstance, UpstreamPool,
+    app_with_access, app_with_upstream, observed_app, routed_app, AccessControl, ClientAccess,
+    ClientLimits, ClientSuspension, GenerationMode, ModelTrafficPolicy, Observer, PersistenceSinks,
+    Protocol, ResiliencePolicy, TenantRequestLimits, TrustedProxies, Upstream, UpstreamInstance,
+    UpstreamPool,
 };
 use serde_json::{json, Value};
 use tokio::{sync::mpsc, time::timeout};
@@ -71,6 +73,150 @@ async fn protected_gateway(mock: Router) -> Router {
         upstream(mock, Duration::from_secs(2), Some("upstream-key")).await,
         access,
     )
+}
+
+#[tokio::test]
+async fn source_network_restrictions_apply_before_forwarding_to_both_client_keys() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let client = ClientAccess::new("client".into(), "caller-key", vec![MODEL.into()])
+        .unwrap()
+        .with_rotation_key("rotation-key")
+        .unwrap()
+        .with_allowed_source_cidrs(&["192.0.2.0/24".into()])
+        .unwrap();
+    let gateway = app_with_access(
+        upstream(mock, Duration::from_secs(2), None).await,
+        AccessControl::new(vec![client]).unwrap(),
+    );
+
+    for (method, path, name, key) in [
+        ("GET", "/v1/models", "authorization", "Bearer caller-key"),
+        ("POST", CHAT, "authorization", "Bearer rotation-key"),
+        ("POST", RESPONSES, "authorization", "Bearer caller-key"),
+        ("POST", MESSAGES, "x-api-key", "rotation-key"),
+        (
+            "POST",
+            "/v1/responses/input_tokens",
+            "authorization",
+            "Bearer rotation-key",
+        ),
+        (
+            "POST",
+            "/v1/messages/count_tokens",
+            "x-api-key",
+            "caller-key",
+        ),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .header(name, key)
+            .header("x-forwarded-for", "192.0.2.7")
+            .header("forwarded", "for=192.0.2.7")
+            .extension(ConnectInfo(
+                "198.51.100.1:5000".parse::<SocketAddr>().unwrap(),
+            ))
+            .body(Body::empty())
+            .unwrap();
+        let response = gateway.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN, "{path}");
+        let body: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 2048).await.unwrap()).unwrap();
+        if path.starts_with(MESSAGES) {
+            assert_eq!(body["error"]["type"], "permission_error");
+        } else {
+            assert_eq!(body["error"]["code"], "client_source_denied");
+        }
+    }
+    let mut request = chat_request(payload().to_string());
+    assert_eq!(
+        gateway
+            .clone()
+            .oneshot(chat_request(payload().to_string()))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    request.extensions_mut().insert(ConnectInfo(
+        "[::ffff:192.0.2.7]:5000".parse::<SocketAddr>().unwrap(),
+    ));
+    assert_eq!(
+        gateway.oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn source_restrictions_use_the_first_untrusted_hop_behind_configured_proxies() {
+    assert!(TrustedProxies::new(&["0.0.0.0/0".into()]).is_err());
+    assert!(TrustedProxies::new(&["2001:db8::8/64".into()]).is_err());
+    let proxies = TrustedProxies::new(&["10.0.0.0/24".into(), "fd00::/64".into()]).unwrap();
+    let client = ClientAccess::new("client".into(), "caller-key", vec![MODEL.into()])
+        .unwrap()
+        .with_allowed_source_cidrs(&["192.0.2.0/24".into(), "2001:db8::/64".into()])
+        .unwrap();
+    let gateway = app_with_access(
+        upstream(Router::new(), Duration::from_secs(2), None).await,
+        AccessControl::new(vec![client]).unwrap(),
+    )
+    .layer(axum::Extension(proxies));
+
+    for (peer, fields, expected) in [
+        ("192.0.2.8:5000", &["198.51.100.7"][..], StatusCode::OK),
+        ("198.51.100.8:5000", &["192.0.2.7"], StatusCode::FORBIDDEN),
+        (
+            "10.0.0.8:5000",
+            &["unknown, 192.0.2.7", "fd00::2"],
+            StatusCode::OK,
+        ),
+        (
+            "[fd00::3]:5000",
+            &["2001:db8::7, ::ffff:10.0.0.2"],
+            StatusCode::OK,
+        ),
+        (
+            "10.0.0.8:5000",
+            &["192.0.2.7", "198.51.100.9, fd00::2"],
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            "10.0.0.8:5000",
+            &["192.0.2.7, invalid"],
+            StatusCode::FORBIDDEN,
+        ),
+        ("10.0.0.8:5000", &["fd00::2"], StatusCode::FORBIDDEN),
+        ("10.0.0.8:5000", &[], StatusCode::FORBIDDEN),
+    ] {
+        let mut request = Request::get("/v1/models")
+            .header(header::AUTHORIZATION, "Bearer caller-key")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        for field in fields {
+            request = request.header("x-forwarded-for", *field);
+        }
+        let response = gateway
+            .clone()
+            .oneshot(request.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            expected,
+            "peer {peer}, fields {fields:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -244,6 +390,15 @@ async fn routes_native_token_counting_with_provider_aliases_and_client_permissio
         .with_token_counting(&[Protocol::Responses, Protocol::Messages])
         .unwrap()
         .with_priority(10);
+    let paused = UpstreamPool::new_with_suspended_models(
+        vec![UpstreamInstance {
+            name: "counting".into(),
+            upstream: counting.clone(),
+            protocols: Protocol::ALL.to_vec(),
+        }],
+        vec![MODEL.into()],
+    )
+    .unwrap();
     let pool = UpstreamPool::new(vec![
         UpstreamInstance {
             name: "primary".into(),
@@ -278,6 +433,25 @@ async fn routes_native_token_counting_with_provider_aliases_and_client_permissio
                 ..Default::default()
             })
             .unwrap(),
+        ClientAccess::new("streaming-only".into(), "streaming-key", vec![MODEL.into()])
+            .unwrap()
+            .with_model_generation_modes(&[(MODEL.into(), GenerationMode::Streaming)].into())
+            .unwrap(),
+        ClientAccess::new(
+            "paused-model".into(),
+            "paused-model-key",
+            vec![MODEL.into()],
+        )
+        .unwrap()
+        .with_tenant_suspended_models(&[MODEL.into()]),
+        ClientAccess::new(
+            "client-paused-model".into(),
+            "client-paused-model-key",
+            vec![MODEL.into()],
+        )
+        .unwrap()
+        .with_client_suspended_models(&[MODEL.into()])
+        .unwrap(),
         ClientAccess::new("restricted".into(), "restricted-key", vec![MODEL.into()])
             .unwrap()
             .with_model_traffic(
@@ -372,6 +546,34 @@ async fn routes_native_token_counting_with_provider_aliases_and_client_permissio
     };
     let counted = send(messages("caller-key")).await.unwrap();
     assert_eq!(response_json(counted).await["input_tokens"], 34);
+    let streaming_only_count = send(messages("streaming-key")).await.unwrap();
+    assert_eq!(
+        response_json(streaming_only_count).await["input_tokens"],
+        34
+    );
+    for (key, reason) in [
+        ("paused-model-key", "tenant_model_suspended"),
+        ("client-paused-model-key", "client_model_suspended"),
+    ] {
+        assert_eq!(
+            send(messages(key)).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let paused_response_count = send(
+            Request::post(responses_count)
+                .header(header::AUTHORIZATION, format!("Bearer {key}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(paused_response_count.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            response_json(paused_response_count).await["error"]["code"],
+            reason
+        );
+    }
     assert_eq!(
         send(messages("restricted-key")).await.unwrap().status(),
         403
@@ -386,6 +588,43 @@ async fn routes_native_token_counting_with_provider_aliases_and_client_permissio
     let default = protected_gateway(Router::new()).await;
     let disabled = default.oneshot(messages("caller-key")).await.unwrap();
     assert_eq!(disabled.status(), 404);
+
+    let paused = routed_app(
+        paused,
+        AccessControl::new(vec![ClientAccess::new(
+            "test".into(),
+            "caller-key",
+            vec![MODEL.into()],
+        )
+        .unwrap()])
+        .unwrap(),
+        Observer::new(None).unwrap(),
+    );
+    let denied_count = paused
+        .clone()
+        .oneshot(messages("caller-key"))
+        .await
+        .unwrap();
+    assert_eq!(denied_count.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(denied_count).await["error"]["type"],
+        "permission_error"
+    );
+    let denied_count = paused
+        .oneshot(
+            Request::post(responses_count)
+                .header(header::AUTHORIZATION, "Bearer caller-key")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(denied_count.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        response_json(denied_count).await["error"]["code"],
+        "model_suspended"
+    );
 }
 
 #[tokio::test]
@@ -465,6 +704,81 @@ async fn requests_chat_stream_usage_only_when_enabled_and_unspecified() {
 }
 
 #[tokio::test]
+async fn slow_upload_uses_the_stricter_upload_limit_before_forwarding() {
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpStream,
+    };
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mock = Router::new().route(
+        CHAT,
+        post({
+            let calls = calls.clone();
+            move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"ok": true}))
+            }
+        }),
+    );
+    let tenant_limits = serde_json::from_value(json!({"max_request_upload_secs": 1})).unwrap();
+    let client = ClientAccess::new("allowed".into(), "caller-key", vec![MODEL.into()])
+        .unwrap()
+        .with_request_upload_limit(NonZeroU32::new(5))
+        .with_tenant_request_limits(&tenant_limits);
+    let (logs, mut recorded) = mpsc::channel(8);
+    let (exchanges, _archives) = mpsc::channel(1);
+    let gateway = observed_app(
+        upstream(mock, Duration::from_secs(2), None).await,
+        AccessControl::new(vec![client]).unwrap(),
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap(),
+    );
+    let address = serve(gateway.clone()).await;
+    let paths = [
+        CHAT,
+        RESPONSES,
+        MESSAGES,
+        "/v1/responses/input_tokens",
+        "/v1/messages/count_tokens",
+    ];
+    futures_util::future::join_all(paths.map(|path| async move {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let request = format!("POST {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer caller-key\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n1\r\n{{\r\n");
+        socket.write_all(request.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        timeout(Duration::from_secs(3), socket.read_to_end(&mut raw)).await.unwrap().unwrap();
+        let response = String::from_utf8(raw).unwrap();
+        assert!(response.starts_with("HTTP/1.1 408 "), "{path}: {response}");
+        let error = if path.starts_with(MESSAGES) {
+            r#""type":"invalid_request_error""#
+        } else {
+            r#""code":"request_upload_timeout""#
+        };
+        assert!(response.contains(error), "{path}: {response}");
+    })).await;
+    for _ in paths {
+        let rejected = timeout(Duration::from_secs(2), recorded.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(rejected["outcome"], "request_upload_timeout");
+        assert_eq!(rejected["request_limit"]["metric"], "request_upload_ms");
+        assert_eq!(rejected["request_limit"]["limit"], 1000);
+        assert!(rejected["request_limit"]["observed"].as_u64().unwrap() >= 1000);
+        assert_eq!(rejected["quota_reservation"], false);
+        assert_eq!(rejected["upstream_attempts"], json!([]));
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let response = gateway
+        .oneshot(chat_request(payload().to_string()))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
 async fn client_body_limit_applies_to_chunked_requests_and_preserves_authentication() {
     let body = payload().to_string();
     let calls = Arc::new(AtomicUsize::new(0));
@@ -489,7 +803,15 @@ async fn client_body_limit_applies_to_chunked_requests_and_preserves_authenticat
         ClientAccess::new("general".into(), "general-key", vec![MODEL.into()]).unwrap(),
     ])
     .unwrap();
-    let gateway = app_with_access(upstream(mock, Duration::from_secs(2), None).await, access);
+    let (logs, mut records) = mpsc::channel(8);
+    let (exchanges, _archives) = mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = observed_app(
+        upstream(mock, Duration::from_secs(2), None).await,
+        access,
+        observer,
+    );
 
     let chunked = Body::from_stream(stream::iter([
         Ok::<_, Infallible>(Bytes::from(body.clone())),
@@ -504,6 +826,30 @@ async fn client_body_limit_applies_to_chunked_requests_and_preserves_authenticat
     assert_eq!(
         response_json(response).await["error"]["code"],
         "request_body_limit_exceeded"
+    );
+    assert_eq!(
+        records.try_recv().unwrap()["request_limit"],
+        json!({
+            "metric": "body_bytes", "limit": body.len(), "observed": null,
+        })
+    );
+
+    let default_excess = Request::post(CHAT)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, "Bearer general-key")
+        .body(Body::from(" ".repeat(2 * 1024 * 1024 + 1)))
+        .unwrap();
+    let response = gateway.clone().oneshot(default_excess).await.unwrap();
+    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(
+        response_json(response).await["error"]["code"],
+        "invalid_json"
+    );
+    assert_eq!(
+        records.try_recv().unwrap()["request_limit"],
+        json!({
+            "metric": "body_bytes", "limit": 2 * 1024 * 1024, "observed": null,
+        })
     );
 
     let unauthorized = Request::post(CHAT)
@@ -543,6 +889,113 @@ async fn client_body_limit_applies_to_chunked_requests_and_preserves_authenticat
 }
 
 #[tokio::test]
+async fn model_body_limits_count_raw_bytes_before_forwarding_generation_and_counting_requests() {
+    const OTHER: &str = "wide-model";
+    let body =
+        json!({"model": MODEL, "input": "你好", "messages": [{"role": "user", "content": "你好"}]})
+            .to_string();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut mock = Router::new();
+    let routes = [
+        (CHAT, CHAT),
+        (RESPONSES, RESPONSES),
+        (MESSAGES, "/anthropic/v1/messages"),
+        ("/v1/responses/input_tokens", "/v1/responses/input_tokens"),
+        (
+            "/v1/messages/count_tokens",
+            "/anthropic/v1/messages/count_tokens",
+        ),
+    ];
+    for (_, upstream_path) in routes {
+        let calls = calls.clone();
+        mock = mock.route(
+            upstream_path,
+            post(move || async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                Json(json!({"input_tokens": 12}))
+            }),
+        );
+    }
+    let address = serve(mock).await;
+    let upstream = Upstream::with_models(
+        format!("http://{address}/v1").parse().unwrap(),
+        Some(format!("http://{address}/anthropic/v1").parse().unwrap()),
+        vec![MODEL.into(), OTHER.into()],
+        Duration::from_secs(2),
+        None,
+    )
+    .unwrap()
+    .with_token_counting(&[Protocol::Responses, Protocol::Messages])
+    .unwrap();
+    let tenant: TenantRequestLimits = serde_json::from_value(json!({
+        "max_request_body_bytes": body.len() + 16,
+        "models": {(MODEL): {"max_request_body_bytes": body.len()}}
+    }))
+    .unwrap();
+    let client = ClientAccess::new(
+        "client".into(),
+        "caller-key",
+        vec![MODEL.into(), OTHER.into()],
+    )
+    .unwrap()
+    .with_model_request_body_limits(
+        [(MODEL.into(), NonZeroUsize::new(body.len() + 8).unwrap())].into(),
+    )
+    .unwrap()
+    .with_tenant_request_limits(&tenant);
+    let (logs, mut records) = mpsc::channel(16);
+    let (exchanges, _archives) = mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = observed_app(
+        upstream,
+        AccessControl::new(vec![client]).unwrap(),
+        observer,
+    );
+    let send = |path, body: Body| {
+        gateway.clone().oneshot(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, "Bearer caller-key")
+                .body(body)
+                .unwrap(),
+        )
+    };
+    for (path, _) in routes {
+        let chunked = Body::from_stream(stream::iter([
+            Ok::<_, Infallible>(Bytes::from(body.clone())),
+            Ok(Bytes::from_static(b" ")),
+        ]));
+        let denied = send(path, chunked).await.unwrap();
+        assert_eq!(denied.status(), StatusCode::PAYLOAD_TOO_LARGE, "{path}");
+        response_json(denied).await;
+        assert_eq!(
+            records.try_recv().unwrap()["request_limit"],
+            json!({
+                "metric": "body_bytes", "limit": body.len(), "observed": body.len() + 1,
+            })
+        );
+    }
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for (path, _) in routes {
+        assert_eq!(
+            send(path, Body::from(body.clone())).await.unwrap().status(),
+            StatusCode::OK,
+            "{path}"
+        );
+    }
+    let larger_other_model = body.replace(MODEL, OTHER) + " ";
+    assert_eq!(
+        send(CHAT, Body::from(larger_other_model))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), routes.len() + 1);
+}
+
+#[tokio::test]
 async fn client_output_limit_checks_all_protocols_before_contacting_upstream() {
     let echo = |Json(request): Json<Value>| async move { Json(request) };
     let mock = Router::new()
@@ -562,7 +1015,15 @@ async fn client_output_limit_checks_all_protocols_before_contacting_upstream() {
     )
     .unwrap()])
     .unwrap();
-    let gateway = app_with_access(upstream(mock, Duration::from_secs(2), None).await, access);
+    let (logs, mut records) = mpsc::channel(24);
+    let (exchanges, _archives) = mpsc::channel(1);
+    let observer =
+        Observer::with_persistence(None, Some(PersistenceSinks { logs, exchanges })).unwrap();
+    let gateway = observed_app(
+        upstream(mock, Duration::from_secs(2), None).await,
+        access,
+        observer,
+    );
     let send = |path, options: Value| {
         let mut body = if path == RESPONSES {
             json!({"model": MODEL, "input": "hi"})
@@ -635,6 +1096,30 @@ async fn client_output_limit_checks_all_protocols_before_contacting_upstream() {
             .unwrap()
             .status(),
         StatusCode::OK
+    );
+    let observations: Vec<_> = std::iter::from_fn(|| records.try_recv().ok())
+        .map(|record| record["request_limit"].clone())
+        .filter(|details| !details.is_null())
+        .collect();
+    let largest = u128::from(u64::MAX) * u128::from(u64::MAX);
+    let detail =
+        |observed: Value| json!({"metric": "output_tokens", "limit": 64, "observed": observed});
+    assert_eq!(
+        observations,
+        [
+            detail(json!(65)),
+            detail(json!(65)),
+            detail(json!(65)),
+            detail(json!(65)),
+            detail(Value::Null),
+            detail(Value::Null),
+            detail(Value::Null),
+            detail(Value::Null),
+            detail(Value::Null),
+            detail(Value::Null),
+            detail(json!(66)),
+            detail(json!(largest.to_string())),
+        ]
     );
 }
 

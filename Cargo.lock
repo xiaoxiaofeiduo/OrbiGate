@@ -1152,6 +1152,7 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httpdate",
+ "ipnet",
  "prometheus",
  "reqwest",
  "serde",

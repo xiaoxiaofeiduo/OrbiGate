@@ -23,7 +23,7 @@ use crate::{
     archive::Leg, observe::Exchange, traffic::Traffic, usage::UsageAccumulator, ClusterTrafficStore,
 };
 
-const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_JSON_RESPONSE_BYTES: u32 = 16 * 1024 * 1024;
 const SHARED_RETRY_AFTER_TIMEOUT: Duration = Duration::from_millis(250);
 pub(crate) const UPSTREAM_REQUEST_ID: &str = "x-upstream-request-id";
 const RETRY_AFTER_MS: &str = "retry-after-ms";
@@ -63,6 +63,7 @@ const ANTHROPIC_RATE_HEADERS: &[&str] = &[
 
 pub(crate) struct RetryAfterRecorder<'a> {
     pub(crate) upstream: &'a str,
+    pub(crate) provider_model: Option<&'a str>,
     pub(crate) local: &'a Traffic,
     pub(crate) shared: Option<&'a dyn ClusterTrafficStore>,
 }
@@ -74,12 +75,11 @@ impl RetryAfterRecorder<'_> {
         }
         let started = Instant::now();
         if let Some(store) = self.shared {
-            match timeout(
-                SHARED_RETRY_AFTER_TIMEOUT,
-                store.defer_upstream(self.upstream, delay),
-            )
-            .await
-            {
+            let result = match self.provider_model {
+                Some(model) => store.defer_upstream_model(self.upstream, model, delay),
+                None => store.defer_upstream(self.upstream, delay),
+            };
+            match timeout(SHARED_RETRY_AFTER_TIMEOUT, result).await {
                 Ok(Ok(())) => return,
                 Ok(Err(_)) => {}
                 Err(_) => tracing::warn!(
@@ -89,7 +89,7 @@ impl RetryAfterRecorder<'_> {
             }
         }
         self.local
-            .extend_upstream_cooldown(delay.saturating_sub(started.elapsed()));
+            .extend_upstream_cooldown(self.provider_model, delay.saturating_sub(started.elapsed()));
     }
 }
 
@@ -173,10 +173,12 @@ pub struct Upstream {
     responses_token_count_url: Option<Url>,
     messages_token_count_url: Option<Url>,
     request_chat_stream_usage: bool,
+    pub(crate) messages_cache_warmup: bool,
     pub(crate) recovery_probe_model: Option<String>,
     pub(crate) isolate_model_failures: bool,
     pub(crate) fallback_on_rate_limit: bool,
     pub(crate) retry_after_max_secs: Option<NonZeroU32>,
+    pub(crate) retry_after_by_model: bool,
     forward_rate_limit_headers: bool,
     api_key: Option<HeaderValue>,
     bearer: Option<HeaderValue>,
@@ -188,6 +190,7 @@ pub struct Upstream {
     model_priorities: BTreeMap<String, u16>,
     pub(crate) max_concurrent_requests: Option<NonZeroUsize>,
     pub(crate) requests_per_second: Option<NonZeroU32>,
+    pub(crate) provider_model_traffic_limits: BTreeMap<String, crate::ClientLimits>,
     pub(crate) shared_concurrency: bool,
     pub(crate) suspended: bool,
     timeout: Duration,
@@ -236,10 +239,12 @@ impl Upstream {
             responses_token_count_url: None,
             messages_token_count_url: None,
             request_chat_stream_usage: false,
+            messages_cache_warmup: false,
             recovery_probe_model: None,
             isolate_model_failures: false,
             fallback_on_rate_limit: false,
             retry_after_max_secs: None,
+            retry_after_by_model: false,
             forward_rate_limit_headers: false,
             api_key,
             bearer,
@@ -251,6 +256,7 @@ impl Upstream {
             model_priorities: BTreeMap::new(),
             max_concurrent_requests: None,
             requests_per_second: None,
+            provider_model_traffic_limits: BTreeMap::new(),
             shared_concurrency: false,
             suspended: false,
             timeout,
@@ -295,16 +301,51 @@ impl Upstream {
         self
     }
 
+    /// Limits an upstream model across all public aliases and protocols on this instance.
+    pub fn with_provider_model_traffic_limits(
+        mut self,
+        limits: BTreeMap<String, crate::ClientLimits>,
+    ) -> Result<Self, String> {
+        for (model, limit) in &limits {
+            if !self
+                .models
+                .iter()
+                .any(|public| self.provider_model(public) == model)
+            {
+                return Err(format!("provider_model_traffic_limits references an upstream model {model:?} not served by this instance"));
+            }
+            if limit.is_empty() {
+                return Err(format!(
+                    "provider model {model:?} requires at least one traffic limit"
+                ));
+            }
+            limit.validate()?;
+        }
+        self.provider_model_traffic_limits = limits;
+        Ok(self)
+    }
+
     /// Allows a different eligible instance to handle a request rejected with HTTP 429.
     pub fn with_rate_limit_fallback(mut self, enabled: bool) -> Self {
         self.fallback_on_rate_limit = enabled;
         self
     }
 
-    /// Honors Retry-After on rate limits up to this instance-wide wait.
+    /// Caps the wait recorded from an upstream Retry-After hint.
     pub fn with_retry_after_limit(mut self, limit: Option<NonZeroU32>) -> Self {
         self.retry_after_max_secs = limit;
         self
+    }
+
+    /// Applies new Retry-After waits only to the provider model that returned them.
+    pub fn with_model_retry_after(mut self, enabled: bool) -> Self {
+        self.retry_after_by_model = enabled;
+        self
+    }
+
+    pub(crate) fn retry_after_model<'a>(&'a self, model: &'a str) -> Option<&'a str> {
+        self.retry_after_by_model
+            .then(|| self.provider_model(model))
     }
 
     pub fn with_rate_limit_headers(mut self, forward: bool) -> Self {
@@ -334,7 +375,8 @@ impl Upstream {
             }
         }
         self.model_aliases = aliases;
-        Ok(self)
+        let limits = std::mem::take(&mut self.provider_model_traffic_limits);
+        Ok(self.with_provider_model_traffic_limits(limits)?)
     }
 
     /// Lower values are preferred. Instances with the same priority share traffic.
@@ -424,6 +466,11 @@ impl Upstream {
         self
     }
 
+    pub fn with_messages_cache_warmup(mut self, enabled: bool) -> Self {
+        self.messages_cache_warmup = enabled;
+        self
+    }
+
     pub(crate) fn url(&self, endpoint: Endpoint) -> Option<&Url> {
         match endpoint {
             Endpoint::ChatCompletions => Some(&self.chat_url),
@@ -434,7 +481,7 @@ impl Upstream {
         }
     }
 
-    fn provider_model<'a>(&'a self, public: &'a str) -> &'a str {
+    pub(crate) fn provider_model<'a>(&'a self, public: &'a str) -> &'a str {
         self.model_aliases
             .get(public)
             .map_or(public, String::as_str)
@@ -480,7 +527,7 @@ impl Upstream {
         };
         match timeout(
             Duration::from_secs(8),
-            self.forward(endpoint, &body, None, false, None, retry_after),
+            self.forward(endpoint, &body, None, false, None, None, retry_after),
         )
         .await
         {
@@ -498,6 +545,7 @@ impl Upstream {
         request: &Value,
         incoming_headers: Option<&HeaderMap>,
         stream: bool,
+        json_response_limit: Option<NonZeroU32>,
         observation: Option<&Exchange>,
         retry_after: Option<RetryAfterRecorder<'_>>,
     ) -> Result<UpstreamResponse, UpstreamError> {
@@ -636,11 +684,12 @@ impl Upstream {
 
         let is_rate_limited = status == StatusCode::TOO_MANY_REQUESTS;
         let body = if stream {
-            timeout(self.timeout, read_json(response, observation))
+            timeout(self.timeout, read_json(response, observation, None))
                 .await
                 .map_err(|_| UpstreamError::Timeout)?
         } else {
-            read_json(response, observation).await
+            let limit = json_response_limit.filter(|_| status.is_success());
+            read_json(response, observation, limit).await
         };
         if is_rate_limited {
             return match body {
@@ -685,7 +734,7 @@ impl Upstream {
 
     async fn capture_rejected(&self, response: Response, observation: Option<&Exchange>) {
         if let Some(observation) = observation.filter(|observation| observation.capturing()) {
-            let _ = timeout(self.timeout, read_json(response, Some(observation))).await;
+            let _ = timeout(self.timeout, read_json(response, Some(observation), None)).await;
         }
     }
 }
@@ -693,15 +742,32 @@ impl Upstream {
 async fn read_json(
     mut response: Response,
     observation: Option<&Exchange>,
+    configured_limit: Option<NonZeroU32>,
 ) -> Result<Vec<u8>, UpstreamError> {
     let leg = observation.map_or(Leg::UpstreamResponse(1), Exchange::upstream_response_leg);
+    let limit = configured_limit.map_or(MAX_JSON_RESPONSE_BYTES, NonZeroU32::get) as usize;
     let mut body = Vec::new();
     while let Some(chunk) = response.chunk().await? {
+        let remaining = limit - body.len();
+        let capped = chunk.len() > remaining;
         if let Some(observation) = observation.filter(|observation| observation.capturing()) {
-            observation.body(leg, chunk.clone());
+            let archive_len = if configured_limit.is_some() {
+                chunk.len().min(remaining)
+            } else {
+                chunk.len()
+            };
+            if archive_len > 0 {
+                observation.body(leg, chunk.slice(..archive_len));
+            }
         }
-        if chunk.len() > MAX_RESPONSE_BYTES - body.len() {
-            return Err(UpstreamError::BadGateway);
+        if capped {
+            return Err(match configured_limit {
+                Some(limit) => UpstreamError::JsonResponseLimit {
+                    limit,
+                    observed: body.len() + chunk.len(),
+                },
+                None => UpstreamError::BadGateway,
+            });
         }
         body.extend_from_slice(&chunk);
     }
@@ -808,6 +874,7 @@ pub(crate) enum UpstreamError {
     Connect,
     Transport,
     BadGateway,
+    JsonResponseLimit { limit: NonZeroU32, observed: usize },
     Unavailable,
 }
 
